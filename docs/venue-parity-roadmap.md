@@ -4446,3 +4446,38 @@ ports beyond the cluster (host-side) and four design decisions:
 
 These are product decisions, not defects; the mirror implements a defensible default for
 each and the roadmap records which.
+
+## 2026-11-23 — the published order door, and what the first external Unified book measured
+
+**The client's "no order path" was discoverability, not publication.** The venue surface has been
+live on the tailnet all along: `POST https://venue.tail50019d.ts.net/info` → 200 with the full
+`spotMeta`, `POST …/exchange` → 422 on an empty body (validating). Every failed probe went to the
+gateway host, which has no order route by design. The gateway now publishes the door on
+`GET /v1/config` as `venue.info_url` / `venue.exchange_url` (from `DALOC_VENUE_PUBLIC_URL`,
+distinct from the private in-cluster `HL_INFO_API_URL`), so a client reads the address instead of
+guessing a second hostname. Unset omits the block.
+
+**First external-wallet Unified lifecycle, measured 2026-11-23 12:18–12:28Z (idx22):**
+key-setup (`agent_wallet` answered) → wallet signs `ConfirmMpcAgent` → `POST …/mpc/agent` → account
+exists → `create-unified` (1 WHYPE, 26.920464 USDC, 900 bps) → **Active in ~13 s** → spot order on
+the agent's own account filled (`@107` HYPE/USDC, 0.2 @ 63.738, fee 0.00014 HYPE in the received
+token) → close → **Closed**, collateral returned. This is the first Unified book an external wallet
+could open, and it uses the venue.
+
+**Three findings from that run:**
+
+1. **A pre-funding venue tick produced a false `breach`.** The position became Active at 12:19:27;
+   the principal landed at the venue at 12:19:26–29; the enforced fold consumed the 12:19:25 tick
+   (spot USDC 0), netted the whole note and reported **HF 0.967, `breach_verdict=breach`** for ~5 s.
+   The 12:19:29 tick carried 26.92 USDC and the same book read **HF 1.97**. Fixed in the operator:
+   a venue observation older than the current status began is refused (the existing
+   `VenueTermUnavailable` skip, visible and counted), so a solvent book is never frozen at birth.
+2. **The principal lands in the spot class; a perp order cannot use it.** The agent shows
+   `spot_usdc = 26.92`, `account_value (perp) = 0`. Perp IOC orders were refused/no-match; a spot
+   order filled. Trading perps therefore needs `usdClassTransfer` (CoreWriter action 7), which is
+   API-refused today — the design question already on the list, now with a live consequence.
+3. **Spot IOC no-match is reported as an internal error.** A marketable spot IOC returned
+   `order produced neither a fill nor a rest (an internal state)` where the venue's own vocabulary
+   is `Order could not immediately match …`. The same order as `Gtc` filled. The venue should map
+   `(no fill, no rest)` for an IOC to the no-match string, and a marketable IOC should take the
+   visible book. Recorded; not yet patched.
