@@ -3782,3 +3782,37 @@ Two refusals seen and both correct: a cancel of the already-filled remainder
 answers `Order was never placed, already canceled, or filled.`, and an
 over-sized cross is refused for insufficient balance rather than partially
 reserved. Account cleared (`removed: true`, balances `[]`) at the end.
+
+## 2026-11-23 — the earlier control-plane recommendation is implemented, and the
+## host supervisors that were fighting each other are separated
+
+The 2026-11-22 audit recommended "expose 8091 as a NodePort (additive) or
+document the forward". Implemented: `venue-sim-nodeport` now carries
+`control 8091 → nodePort 31091` beside `/info`'s 31090, and the three Services
+moved to `k8s/base/diorama-venue/venue-sim-services.yaml` so the apply-safe
+objects stand apart from the workload that mounts the overlay's hash-suffixed
+instance ConfigMap. Proven in full on one disposable account through 31091
+only: `clock`, `deal`, IOC order (fee 0.03885075 USDC on 86.335 notional =
+4.5 bp exact), GTC rest, `openOrders`, `cancel` (true), `clear_account`.
+
+**What "lots of k8s friction" actually was, measured:** nine leaked host
+`while true; do kubectl port-forward ... 8091` loops (16 MB log, 98 965
+bind failures), and two supervisors owning the same port. `anvil-v-portforward
+.service` stood at **38 846 restarts** and `indexer-portforward.service` at
+**25 217** — the keeper script killed the listening port when its probe failed,
+systemd respawned its unit (`Restart=always`), repeat, for days. Fix: one owner
+per port. A port named by a `unit` in `rpc-forwards.json` is now restarted
+*through* systemd, never killed; kill-by-port remains only for ports the keeper
+itself owns. A leaked orphan holding 32011 was removed, and the 32011 flapping
+stopped. After the change: all four units `active`, restarts 0, and chains
+answer on every port (30545/31546 → 1, 31545 → 999, guards 18545/18546 →
+1/999).
+
+**Two schedulers on one job were also found:** `chain1-feed-refresh.service`
+still named `tools/mirror/refresh-chain1-price-feeds.sh`, which no longer
+exists — every tick logged "No such file or directory" into a `|| true`, so
+that refresher had been dead while a duplicate cron line did the work. The unit
+now runs `k8s/scripts/refresh-chain1-price-feeds.sh` (the cron line retired, one
+owner), verified running. **This is the price source caveat that belongs in the
+soundness section:** the chain-1 mirror's oracle answers are *written by this
+script* from live venue values — test control, not Chainlink's own feed.
