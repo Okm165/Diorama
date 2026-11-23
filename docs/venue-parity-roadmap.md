@@ -4149,3 +4149,20 @@ Three releases this pass: `30c3c204`, `e0420f66`, `c8689bb8`.
   rewind reads behind again; a stale read catches up); the fresher of the two is
   published, one extra read only when the first looks behind. Restart after the
   fix: **0 regressions (was 16)**.
+
+## 2026-11-23 (fourth roll) — a risk refu sal that named a feed it had not read
+
+`local-20261123-4f74a0ec`.
+
+- The risk engine raised, once per roll:
+  `GARCH calibration cannot heal this identity — every member's fit window is
+  frozen … freshest member xyz:XYZ100: 8100s (… fetch failed: circuit breaker
+  open)`. The identity has **one member**, its fetch failed because the indexer
+  was restarting, and the 8 100 s was the **freshness bound standing in for an
+  age nobody measured** (`freshest = None → bound_secs`). The caller renders
+  `FrozenWindow` as an ERROR that says the feed's window froze, so a restart
+  sent an operator to a feed that was never read.
+- Fixed: an unread or empty window is `WindowUnreadable` — it names each member
+  and says no bucket age was measured; only a measured age is `FrozenWindow`
+  (and an empty series no longer prints `i64::MAX` as its age). 180 risk-engine
+  tests pass. Restart after the fix: no `cannot heal` ERROR, no fabricated age.
