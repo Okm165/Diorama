@@ -3816,3 +3816,49 @@ now runs `k8s/scripts/refresh-chain1-price-feeds.sh` (the cron line retired, one
 owner), verified running. **This is the price source caveat that belongs in the
 soundness section:** the chain-1 mirror's oracle answers are *written by this
 script* from live venue values — test control, not Chainlink's own feed.
+
+## 2026-11-23 — one account, three venues at once: perp + HIP-3 + spot, with the
+## PnL identity exact on every ledger
+
+The missing runtime shape was a **multi-market book open simultaneously**, not
+three separate drills. Drilled on one disposable account, then cleared:
+
+| leg | market | fill | fee | ledger |
+|---|---|---|---|---|
+| long 0.2 | `ETH` (default dex) | 1 724.2 | **0.155178 USDC = 4.50 bp** | default |
+| short 0.01 | `BTC` (default dex) | 61 532.0 | **0.276894 USDC = 4.50 bp** | default |
+| long 5 | `xyz:TSLA` (HIP-3, dex `xyz`) | 360.42 | **0.162189 USDC = 0.90 bp** | xyz |
+| buy 1 000 | `PURR/USDC` (spot) | 0.073222 | **0.700000 PURR = $0.0512 = 7.00 bp** | spot |
+
+Identity after a 45 s hold and a full flatten:
+
+- default dex: `1000 → 999.556315`, and the change decomposes exactly:
+  realised `+0.42` (ETH −0.30, BTC +0.72) `−` fees `0.863685` (0.432072 entry +
+  0.431613 exit) `= −0.443685`.
+- xyz dex: `400 → 399.875604` = realised `+0.20` `−` fees `0.324396` (0.162189
+  in + 0.162207 out).
+- Both to the last digit. Spot legs are their own ledger and were cleared with
+  the account (`removed: true`, balances `[]`).
+
+**Two behaviours worth naming as verified, not assumed:**
+
+1. **Cross-dex margin is isolated, like the real venue.** The default dex held
+   $1 000 and $960 notional; a `xyz:TSLA` order was refused
+   `Insufficient margin to place order.` until the xyz dex was funded through
+   the control door's `dex` parameter. One account, two independent margin
+   ledgers — the reason a HIP-3 position cannot lean on default-dex equity.
+2. **A spot sell is not a perp order.** Passing `reduce_only` on a spot sell was
+   refused with `Reduce-only is a perp order type; a spot sell spends the
+   balance` — the correct boundary, named rather than silently ignored.
+
+**The HIP-3 fee is 0.90 bp and that is the documented rule, not a discount
+bug:** `deployerFeeScale` 1.0 gives `2 × base` and `growthMode: enabled` pays
+10 % of it → `4.5 × 0.2`. The default dex pays the base 4.50 bp. Measured on the
+same account in the same minute, so the three tiers are distinguishable from a
+single fill set.
+
+**What this still is not:** the account was funded by the control door, not by a
+loan. The loan-keyed runtime (draw/resize/top-up while the book is open) remains
+blocked on borrower keys that are not on this host — the honest boundary
+between "the venue can carry a multi-market book and price it exactly" and "a
+live borrower's loan carried it".
