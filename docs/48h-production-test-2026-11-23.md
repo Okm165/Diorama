@@ -135,3 +135,92 @@ and it is the root cause of every "no order path" report.
 - **`usdClassTransfer` for unified**: venue-faithful (CoreWriter action 7) or API-refused?
 - **Spot L1** in pre-launch scope at all?
 - **Builder fees** pre-launch: charge or not?
+
+---
+
+# Addendum — measured 2026-11-23 12:18–12:30Z (supersedes three items above)
+
+This addendum exists because three "missing" items in §7 were resolved *after* the body was
+written, and one new defect was found while resolving them. Read this before filing any of them.
+
+## A. Unified margin, end to end, with an external wallet — **done**
+
+Wallet idx22 (`0x08135Da0…1BbE`), release `local-20261123-93dc3ef6`:
+
+| Step | Result |
+|---|---|
+| `GET …/unified/999:WHYPE…/mpc/key-setup` | 200, `agent_wallet 0x6c3ae049…5388`, `session_id 0x018b78d2…5904` |
+| wallet signs `ConfirmMpcAgent`, `POST …/mpc/agent` | 200, account created (CM `0xb3eaa24e…5832`, MA `0xe4042d5d…a2f6`) |
+| `create-unified` 1 WHYPE | principal **26.920464 USDC**, APR 900, intent `0x30752703…2236` |
+| confirm → Active | **~13 s** (PendingSettlement → MarginBridging → Active) |
+| spot order on the agent's own account | filled, `@107` HYPE/USDC, 0.2 @ 63.738, fee **0.00014 HYPE** in the received token |
+| close | **Closed**, `Settled`, collateral returned |
+
+This is the first Unified book an external wallet could open. The old blocker (mock key nobody
+held + quote-signer equality) is gone.
+
+## B. The order door was never missing — it was undiscoverable
+
+`POST https://venue.tail50019d.ts.net/info` → **200** with the full `spotMeta`;
+`POST …/exchange` → **422** on an empty body (validating). Every failed probe in the client report
+went to `daloc-1` (the gateway host), which has no order route by design. The gateway now publishes
+`venue.info_url` / `venue.exchange_url` on `GET /v1/config` (`DALOC_VENUE_PUBLIC_URL`, distinct from
+the private in-cluster `HL_INFO_API_URL`). A client no longer has to guess a second hostname.
+
+## C. New defect: a pre-funding venue tick produced a false breach
+
+The book became Active at 12:19:27; the principal landed at the venue at 12:19:26–29; the enforced
+fold consumed the **12:19:25** tick (spot USDC 0), netted the whole note, and reported
+**HF 0.967, `breach_verdict=breach` for ~5 s**. The 12:19:29 tick carried the 26.92 USDC and the same
+book read **HF 1.97** (persisted `portfolio_health`). Fixed in the operator: a venue observation older
+than the current status began is refused (the existing `VenueTermUnavailable` skip), so a solvent book
+is never frozen at birth. Unit-pinned.
+
+## D. The 2-of-2 is real in the library, not yet in the path — **the one big gap left**
+
+1. The mirror runs `MPC_BACKEND=mock`; the agent key is `keccak256("daloc-mpc-mock-v1" ‖ portfolio)` —
+   derivable by anyone reading the chain.
+2. The venue never learned the agent: `extraAgents` for the margin agent is `[]`, `userRole` is
+   `missing`. The creation row carries all three registration columns, but the filled order above went
+   through the **keyless devnet envelope**; a genuinely signed order would recover to an unmapped
+   address.
+3. `InteractiveBackend` is a genuine cait-sith 2-of-2, but `user-sim`'s interactive branch calls
+   `…/mpc/advance` once with `messages: []` and expects a completed key — a real keygen returns
+   `Waiting(messages)`. No real client has ever driven the 2-of-2.
+
+Fix order: add `MPC_STATE_KEY`, set `MPC_BACKEND=real`; implement the borrower side of cait-sith in
+user-sim (keygen → confirm → channel → presign → sign); sign a real HL action and post it **without**
+`user`; confirm the venue recovers the agent and fills; then delete `MockBackend`, the `mock` manifest
+arm and `ALLOW_MOCK_MPC`.
+
+## E. Spot class vs perp margin — a live contradiction
+
+The agent's principal sits in the **spot** class (`spot_usdc 26.92`, perp `account_value 0`). A perp
+order cannot be margined without `usdClassTransfer`, which the API refuses (CoreWriter action 7 only).
+So "trade perps on a unified book" is not usable today without a class-transfer lane. This is a product
+decision, not a bug: venue-faithful allow, or spot-only pre-launch.
+
+## F. Venue parity fix shipped
+
+A marketable-looking spot IOC on `@107` answered `order produced neither a fill nor a rest (an internal
+state)`; the same order as `Gtc` filled. `place_spot` now refuses a no-take IOC with the venue's own
+strings (`Order could not immediately match…` / `No liquidity available…`). Diorama `c626df0`,
+test-pinned.
+
+## G. Legacy removed today (monorepo)
+
+`deployment_posture`, `hf_compatible_additional_debt_usd`, `binding` (identical duplicates);
+user-sim's `GATEWAY_URL` / `BORROWER_KEY_FILE` / `REFERRAL_CODE` fallbacks and the retired four-field
+`AcceptBorrowRFQ` schema; two stale no-key messages that pointed at the relay instead of
+`key-setup → ConfirmMpcAgent → …/mpc/agent`.
+
+## H. Revised "still missing"
+
+1. **Real 2-of-2 signing** (D) — the single highest-value item; everything else about Unified is now
+   observable, but the signature is still the mock.
+2. **Live liquidation drill with a real venue position** (composition audited; never drilled live).
+3. **`usdClassTransfer` decision + perp order on a unified book** (E).
+4. Cross-chain lifecycle e2e on the current generation.
+5. Spot L1 e2e or explicit out-of-scope.
+6. Real gas, path stress, USDC-depeg row, self-lending refusal, maturity penalty.
+7. A book that runs to maturity and pays interest (LP realized return still 0.000 %).
