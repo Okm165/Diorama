@@ -4166,3 +4166,33 @@ Three releases this pass: `30c3c204`, `e0420f66`, `c8689bb8`.
   and says no bucket age was measured; only a measured age is `FrozenWindow`
   (and an empty series no longer prints `i64::MAX` as its age). 180 risk-engine
   tests pass. Restart after the fix: no `cannot heal` ERROR, no fabricated age.
+
+### 2026-11-23 drill — a fresh account, two dexes and spot, moved prices, exact identities
+
+One control-door account, funded `/control/deal` (perp 5 000, `xyz` dex 2 000,
+spot 2 000), two market orders into the live books, one **−2.013 %** control
+move on BTC and one **+2 %** on `xyz:TSLA`, flattened into the bid, disposed,
+cleared. Every number from the venue's own surfaces:
+
+- **uPnL identity exact**: BTC 0.02 × (60 139.66 − 61 376.00) = **−24.7268**,
+  venue reports **−24.7268**; `xyz:TSLA` 1 × (368.9238 − 361.70) = **+7.2238**,
+  venue reports **+7.2238**.
+- **Account-value identity exact after flatten**: BTC leg 5 000 → **4 974.1404**
+  (price −24.766, taker fees 0.5524 + 0.5412); TSLA leg 2 000 → **2 007.1478**
+  (price +7.2136, growth fees 0.0326 + 0.0332 at 0.90 bp). Both reconcile to
+  1e-4.
+- **Slippage is real**: the close filled into the bid, 1.96 below the mark on
+  BTC and 0.0102 below on TSLA — the PnL identity holds *including* that, not
+  against a mid.
+- **Cross-dex margin isolated**: the `xyz` clearinghouse reports its own
+  `marginSummary`/`withdrawable`; the default dex's account value never moves
+  with the HIP-3 leg.
+- **Refusals are the venue's own rules, worded as such**: `reduce_only` refused
+  on a spot sell ("a spot sell spends the balance it owns"), a spot deal
+  refused to overdraw ("a spot balance is a holding and cannot go negative"),
+  and a 12.6 PURR dust sweep refused on `szDecimals` ("more than 0 decimals
+  for PURR/USDC"). Round-trip spot cost: 7 bp in, 4 bp out plus spread —
+  2 000 → 1 998.669 on 148 notional.
+- Hygiene: negative deals dispose to exactly `0.0`, `clear_account` removes the
+  account; a leftover position from a prior drill was found first and flattened
+  before the attributed run.
