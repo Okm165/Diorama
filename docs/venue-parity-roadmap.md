@@ -4344,3 +4344,45 @@ Replaced with the simple protocol, no backwards compatibility:
 Client flow is now: `key-setup` (read agent) → sign `ConfirmMpcAgent` → quote
 with `agent_confirmation` → confirm → Active. The old 2-of-2 relay ceremony
 remains for the interactive backend only.
+
+## 2026-11-23 — liquidation is ZK-gated, not 2-of-2-gated (audited at source)
+
+Requirement audited: on enforcement the agent key is revoked, every fund is reachable by the
+protocol, no 2-of-2 signature is involved, PnL (realized and unrealized) joins the escrow in
+the unwind, and the flash loan is repaid — financially sound in loss and in profit.
+
+Verdict: **the shipped design does exactly this**, in one composed order:
+
+1. `MA.setFrozen(true)` (PE-only) — `whenNotFrozenForOwner` then blocks every owner
+   fund-positioning call; the owner has *no* withdrawal surface at all
+   (`UnifiedMarginAgent.sol` access model, three tiers PE > LE > owner).
+2. `MA.revokeAgentWallets(name)` (PE-only) — every tracked venue key name is pointed at
+   `DEAD_ADDRESS`, so the 2-of-2/agent key cannot trade the book during the unwind.
+3. `MA.cancelAllOrders` → `MA.closeAllPositions` — the protocol flattens the venue book
+   itself (CoreWriter, PE-gated), which **realizes the PnL into account value**; the
+   borrower's key is not needed and is already dead.
+4. `MA.recallFundsFromCore(venue-read amount)` → `MA.push(proven balance → PE)` — proven
+   figures, never a live sweep, never a signature.
+5. `PE.storeRecovery(exposure cap)`; the LiquidationExecutor claims
+   `min(allowance, held, PE balance)` and sizes the flash on **what was actually
+   delivered** (`cost − maRecovered`), so positive venue PnL reduces the flash to zero.
+6. The seizure is valued at the enforcement pin price (`_seizeValueAtRecordedPrice`) and
+   summed with the MA recovery; escrow value from the collateral side and venue value from
+   the principal side add into the same settlement pool.
+7. The flash is repaid in the same transaction (`flashAmount + flashFee`, fee bounded by
+   `MAX_FLASH_FEE_BPS`), with the pre-funded loss reserve as the last leg and a
+   revert-only shortfall (`UnpreparedShortfall`) — never an IOU.
+8. A **negative** venue value (`settlementVenueDeficit`) is withheld from the liquidation
+   surplus and deposited back with `depositToCore` (agent whole) or credited to the UW
+   buffer when the agent is gone — measured `0x75b9` was the bug this closes.
+
+One liveness defect was found and fixed at the same seam: `recallAllFromCore()` reverted
+`ZeroAmount` when the pin's free-spot read raced the venue's projection and the Core was
+already drained (idx29, 2026-11-23: a close wedged `PendingCloseUnwind` with debt 0 and
+collateral locked). The sweep is best-effort — funding is the EVM-side `pushAllForDebt` and
+no proof binds its success — so "nothing to move" is now a no-op; a collapsed alignment
+(non-zero total below one aligned unit) stays loud.
+
+Still open on this axis: a live liquidation drill on the mirror with a real venue position
+(positive and negative PnL) to produce measured evidence, and the spot-class recall inside
+the same batch (`re_recall_all`) once a spot-funded unified book is originated.
