@@ -4150,7 +4150,7 @@ Three releases this pass: `30c3c204`, `e0420f66`, `c8689bb8`.
   published, one extra read only when the first looks behind. Restart after the
   fix: **0 regressions (was 16)**.
 
-## 2026-11-23 (fourth roll) — a risk refu sal that named a feed it had not read
+## 2026-11-23 (fourth roll) — a risk refusal that named a feed it had not read
 
 `local-20261123-4f74a0ec`.
 
