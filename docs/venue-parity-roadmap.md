@@ -4108,3 +4108,44 @@ the assets with a seeded/archive series have deep history. wstETH accumulates
 live accumulation. Until then their pairwise ρ is refused fail-closed — correct
 behaviour on a genuinely short sample, and exactly the kind of gap that must be
 named rather than papered over with a lowered floor.
+
+## 2026-11-23 (later still) — the boot-time scans: one is a query shape, the
+## others are restart contention; and a fake rewind on every restart
+
+Three releases this pass: `30c3c204`, `e0420f66`, `c8689bb8`.
+
+- **Boot price seed, rewritten twice — the second rewrite is the real one.**
+  The hydration query ranked every live price row (2.4 M here) with
+  `ROW_NUMBER()` to keep one per `(chain, asset)`: 6.4 s, growing with history.
+  A per-feed `LIMIT 1` probe replaced the window (5.86 s → 2.16 s, 0 rows
+  differing in one `REPEATABLE READ` snapshot) — but `EXPLAIN` showed the probe
+  still reading **52 k rows per feed** (1.3 M buffers): the pointer arm's
+  `OR` of a round test and a timestamp test is provable against neither partial
+  index. Split into two equality arms with `round_id > 1` (the unique index's
+  own definition of a round row): **6.37 s → 6.3 ms**, 50 rows, 0 missing /
+  0 extra, and the query left the slow-statement log.
+- **The supersede `UPDATE` was *not* rewritten, on measurement.** It plans as
+  one hash join over 2.43 M rows: 0.80 s standalone, 0 rows affected. The
+  three-armed form that looks like it should be index-driven measured **0.97 s**
+  (three scans) — worse. Recorded so it is not re-attempted as an obvious win.
+- **The remaining "slow statements" are restart contention, not shapes.**
+  Measured standalone vs at boot: `stored_price_coverage` 0.84 s vs 13.2 s (the
+  671 k-row feed), `price_data_summary` 2.6 s vs 15.9 s, `fresh_venue_oracle`
+  **0.27 ms** vs 13 s (it uses `idx_venue_book_snapshots_polled_at` and finds a
+  fresh row in the 30 newest; the boot cost is the 1.2 GB book table cold).
+  A roll restarts all 12 services at once against a cold DB, so every boot
+  query reads ~5–15× its warm cost. Honest consequence: **each roll is ~1 min
+  of degradation** — the operator logs `circuit breaker open → HF check
+  skipped` (12 lines) and the gateway carries an `operator` advisory until the
+  indexer's event spine catches up. Nothing executes while blind; it is a
+  monitor gap for seconds, but it is the price of the roll cadence, not a bug.
+- **A fake rewind fired on every restart: 16 chain-999 wrapper feeds.** Each
+  restart superseded one row per feed, with the incoming round exactly the round
+  the aggregator served **17 s earlier** and every value identical. Root cause
+  is the publish path, not the feed: `publish_latest_round` reads the chain and
+  then publishes, and a writer that stamps every second can land a newer row in
+  that gap — the older read then reaches the rewind arm and retires the fresher
+  row. Fix: **a suspected rewind is confirmed by a second read** (a genuine
+  rewind reads behind again; a stale read catches up); the fresher of the two is
+  published, one extra read only when the first looks behind. Restart after the
+  fix: **0 regressions (was 16)**.
