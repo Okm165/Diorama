@@ -1497,9 +1497,22 @@ pub(crate) enum ExchangeAction {
         #[serde(default)]
         from_sub_account: String,
     },
-    /// `{"type":"spotSend","destination":..,"token":"NAME:id","amount":..}`.
-    SpotSend {
+    /// `{"type":"agentSendAsset", ...}`: `sendAsset` signed by an agent for the
+    /// owner's own account. The docs require `destination` to match the source
+    /// address ("Destination must match the source address"), so this moves the
+    /// owner's funds between its own wallets only; the agent's authority is the
+    /// harness envelope's `user` (the sim does not verify signatures).
+    AgentSendAsset {
         destination: String,
+        source_dex: String,
+        destination_dex: String,
+        token: String,
+        amount: String,
+        #[serde(default)]
+        from_sub_account: String,
+    },
+    /// `{"type":"spotSend","destination":..,"token":"NAME:id","amount":..}`.
+    SpotSend {        destination: String,
         token: String,
         amount: String,
     },
@@ -1538,6 +1551,7 @@ impl ExchangeAction {
             self,
             Self::UsdClassTransfer { .. }
                 | Self::SendAsset { .. }
+                | Self::AgentSendAsset { .. }
                 | Self::SpotSend { .. }
                 | Self::UsdSend { .. }
                 | Self::Withdraw3

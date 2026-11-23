@@ -209,7 +209,7 @@ where
 /// dispatcher's and the order path's) carry the same list.
 const MODELED_ACTIONS: &str = "the modeled exchange actions are order, cancel, \
      cancelByCloid, modify, batchModify, updateLeverage, updateIsolatedMargin, \
-     scheduleCancel, noop, usdClassTransfer, sendAsset, spotSend, usdSend, approveAgent, \
+     scheduleCancel, noop, usdClassTransfer, sendAsset, agentSendAsset, spotSend, usdSend, approveAgent, \
      approveBuilderFee, userSetAbstraction and agentSetAbstraction. See docs/INTEGRATION.md.";
 
 /// The wire's optional `fast` flag, converted once for the cancel actions.
@@ -296,6 +296,34 @@ fn user_action(state: &Arc<ApiState>, owner: Address, action: &ExchangeAction) -
             amount,
             from_sub_account,
         } => match destination_of(destination) {
+            Ok(destination) => user_actions::send_asset(
+                state,
+                owner,
+                &SendAsset {
+                    destination,
+                    source_dex,
+                    destination_dex,
+                    token,
+                    amount,
+                    from_sub_account,
+                },
+            ),
+            Err(text) => err_envelope(text),
+        },
+        // An agent-signed transfer moves the owner's own funds: the docs require
+        // the destination to be the source account. Anything else is refused by
+        // name and moves nothing.
+        ExchangeAction::AgentSendAsset {
+            destination,
+            source_dex,
+            destination_dex,
+            token,
+            amount,
+            from_sub_account,
+        } => match destination_of(destination) {
+            Ok(destination) if destination != owner => err_envelope(format!(
+                "Agent send destination must match the source address ({owner:#x}); it was {destination:#x}"
+            )),
             Ok(destination) => user_actions::send_asset(
                 state,
                 owner,
@@ -1738,6 +1766,41 @@ mod tests {
         assert!(
             out["response"].as_str().unwrap().contains("unknown token"),
             "{out}"
+        );
+
+        // agentSendAsset: an agent moves the owner's own funds, so the
+        // destination must be the source account. Default dex -> spot, 10 USDC.
+        let n = nonce + 8;
+        let action = user_signed(
+            "agentSendAsset",
+            &format!(
+                r#""destination":"{me:#x}","sourceDex":"","destinationDex":"spot","token":"USDC","amount":"10","fromSubAccount":"","nonce":{n}"#
+            ),
+        );
+        ok(&post(&state, signed(&me_key, &action, n)).await);
+        assert_eq!(
+            (ledger(&state, me, ""), spot_usdc(&state, me)),
+            (dec("20"), dec("935"))
+        );
+        // To anyone else it is refused by name, and nothing moves.
+        let n = nonce + 9;
+        let action = user_signed(
+            "agentSendAsset",
+            &format!(
+                r#""destination":"{other:#x}","sourceDex":"","destinationDex":"spot","token":"USDC","amount":"5","fromSubAccount":"","nonce":{n}"#
+            ),
+        );
+        let out = post(&state, signed(&me_key, &action, n)).await;
+        assert!(
+            out["response"]
+                .as_str()
+                .unwrap()
+                .contains("must match the source address"),
+            "{out}"
+        );
+        assert_eq!(
+            (ledger(&state, me, ""), spot_usdc(&state, me)),
+            (dec("20"), dec("935"))
         );
     }
 
