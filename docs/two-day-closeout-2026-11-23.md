@@ -208,3 +208,20 @@ Two real blockers remain:
 Also fixed by the run: the venue's order action requires `grouping: "na"` (the
 signed-order client omitted it), and a case must fund the **gross** creation pull
 (`amount/0.99`).
+
+**Fix designs for the two blockers (both named, neither speculative):**
+
+- *Activation fee (operator/owner side, current epoch).* The 1 USDC HyperCore activation fee
+  is charged **once**, on an account's first outbound transfer. The close sweep composes the
+  no-arg `recallAllFromCore()`, which bridges the full free spot — `amount + 1 > free` on a
+  fresh account, so the bridge fails core-side and the close defers forever. Two ways out:
+  (a) the owner's extraction prep sends one small `recallFromCore` bridge first (any size —
+  it pays the activation), after which the sweep lands; (b) the next contract epoch gives
+  `recallAllFromCore` a fee reserve like `recallFromCore`'s. (a) is shippable now; the
+  gateway's `…/recall-venue` prep should compose it when the agent has never bridged out.
+- *Venue-side agent registration (contract epoch).* The mirror's deployed
+  `UnifiedMarginAgent` predates the source; the venue never received the `addApiWallet`
+  CoreWriter action (the bridge sees the account's other actions, never this one). The
+  deployed `registerAgentWallet` must be checked for the call, and the next epoch should
+  treat `addApiWallet` like `setUnifiedAccount`: a keeper follow-up in the block after the
+  creation batch (the contract's own doc names the same fresh-account race).
