@@ -4262,3 +4262,30 @@ depeg**, which no stress row models (α-0.99 is −1 %; the threshold is 80 %).
 Whether the same vault also *supplies* that capital (a circular book) is
 **unverified**: no surface exposes the underwriter's funding map, and the
 indexer tracks only the three vaults, not underwriter `0x015f…`.
+
+## 2026-11-23 — the live book is 5/6 past maturity, the interest clock stops at
+## maturity, and the largest book is the vault lending to itself
+
+Three measurements, each read from the running stack:
+
+- **Circular book (verified on chain).** `positionExposure(194bec1c…) = 5 000`
+  on vault `0xca58…`, and that same vault is the position's
+  `borrower_address`. It posts **USDC** as collateral, borrows **USDC** at
+  9.00 % APR with a 50 bp origination fee, and sits 3.04 % from liquidation on a
+  USDC depeg. `nav` is not double-counted (idle + exposure is conserved), so this
+  is not TVL inflation — it is a **fee-burning self-loan** that would never be
+  financed by a third party.
+- **Maturity is not enforced.** Five of the six live positions carry
+  `term_seconds = 3600` and have been `Active` for **2.4–4.8 days** past their
+  maturity (e.g. 194bec1c matured 2026-11-18 17:01, still Active). The maturity
+  watchdog escalates only when the HF monitor is down; a healthy-but-overdue
+  book is left open.
+- **Interest stops at maturity.** Two reads 61 s apart: `1baeb46d` (inside its
+  48 h term) moved `0.019138 → 0.019147` — exactly 9 % APR on 49.14 USDC;
+  `194bec1c` stayed at **`0.039812`** for the same minute, though its principal
+  has been outstanding 4.8 days at 9 % APR (~4.58 USDC owed, 0.87 % billed).
+
+Together that is an **unpriced perpetual**: the borrower keeps the lender's
+principal indefinitely for about one term's interest, and nothing in the system
+notices. It is the largest exposure in the demo book and it is denominated in
+the same stablecoin on both sides.
