@@ -3899,3 +3899,41 @@ risk view's HF is computed from the collateral ledger, which is correct. But
 observation"; the two are distinguishable only by `venue_source` being empty.
 Worth a representation fix (0 vs NULL vs blind) before a loan's venue leg can be
 audited from a single column.
+
+## 2026-11-23 — the escrow cost for WHYPE was a fallback, not a measurement;
+## the probe now covers the sale, and the residual is real pool basis
+
+The live loan `0x1baeb46d` (2 WHYPE collateral, 49.14 USDC debt) priced its exit
+at **4.7865 %**: fee 0.30 % + the market row's 4.50 % slippage *prior*, because
+the measured route's probe was **1 WHYPE** while the sale was 2 — the docs'
+exact-size exception ("a fresh route whose probe covers the whole sale bypasses
+the floor") could never fire. Every escrow close in this deployment was priced
+at a fallback.
+
+Measured on the mirrored pool with QuoterV2 (chain 999), same minute:
+
+| size | USDC out | average | vs 1-unit |
+|---|---|---|---|
+| 1 WHYPE | 62.151744 | 62.1517 | — |
+| 2 | 124.298445 | 62.1492 | −0.40 bp |
+| 5 | 310.708298 | 62.1417 | −1.61 bp |
+| 10 | 621.290588 | 62.1290 | −3.65 bp |
+
+Ten times the size costs 3.65 bp of impact, so the pool is deep and the 4.50 %
+"unknown size" prior is not what a 2-WHYPE sale costs. The probe is now **10
+WHYPE** (≈$621) in `env-facts.yaml` (one source; the operator's `swap_probe()`
+and the indexer's quoter both read it), regenerated into the per-service maps.
+
+**Result, same position, after the roll:** `escrow_realizable_usd` 127.775310 vs
+collateral 132.569850 → **3.617 %** (was 4.7865 %). The measured route now wins.
+It is **not** 0.3 % because the pool itself quotes ~3.3 % below the oracle at
+this minute — that is a genuine basis condition, now priced as a measurement
+instead of being hidden under a prior. The lever for the remaining gap is pool
+freshness/depth, not the cost formula.
+
+**Correction to my earlier reading:** I first called this prior "~50× too high"
+by comparing it to the HL order book's $275 k depth. That was the wrong venue —
+the escrow close sells into the HyperSwap pool on chain 999, not the HL book. The
+prior was evidence-based (1-WHYPE quote 2.2 % below oracle; forced sales realised
+13.7–15.5 % on a stale pool). The defect was never the number's calibration; it
+was that the measurement was structurally unable to compete with it.
