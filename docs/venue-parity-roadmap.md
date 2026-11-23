@@ -4229,3 +4229,36 @@ Prompted by "no tricks in fund management". Measured instead of assumed:
   three live vaults kept sampling on their 5-minute cadence throughout. The
   client list shows only the three live vaults — so this is registry debt, not a
   client-facing defect.
+
+## 2026-11-23 — distance to liquidation and a book that cannot be financed in production
+
+Measured from `position_health` + the feeds' own hourly series (zero-drift GBM,
+continuous monitoring, σ from our own hourly closes: WHYPE **5.90 %/day** over
+257 h, WETH **6.73 %/day** over 715 h):
+
+| book | collateral | HF | breach drawdown | P(touch) 7 d | 30 d |
+|---|---|---|---|---|---|
+| 194bec1c | USDC | 1.031 | **3.04 %** | depeg, not a GBM path | — |
+| 2e683c93 | WETH (Unified) | 1.498 | 33.2 % | 2.3 % | **27.3 %** |
+| 1baeb46d | WHYPE | 2.270 | 56.0 % | 0.0 % | 1.1 % |
+| 0cf0cda5 | WHYPE | 1.991 | 49.8 % | 0.0 % | 3.3 % |
+| 8dde6bdb | WHYPE (Unified) | 2.709 | 63.1 % | 0.0 % | 0.2 % |
+| 86a762e3 | WHYPE | 1.997 | 49.9 % | 0.0 % | 3.2 % |
+
+A −3σ day leaves every volatile-collateral book at HF ≥ 1.22. The model's
+caveats: no interest accrual, no close cost in the path (both make it slightly
+worse), no venue-leg credit for Unified (positive uPnL would make it better —
+and that is exactly the untested claim), σ measured from our own feeds, and
+WETH's chain-1 series is partly our writer's construction.
+
+**The largest exposure is the one that cannot exist in production.** Book
+194bec1c (debt 3 877.69, 43 % of the book) is
+`borrower_type = curator_vault`, `borrower_address = 0xca58…` — **the same
+curator vault that appears as a strategy** — borrowing **USDC against USDC** at
+9.00 % APR with a 50 bp origination fee and a **3 600 s** term, at 77.6 % LTV.
+Economically it is a fee sink: the borrower pays 1 % creation + 50 bp + 9 %/yr to
+hold the same asset it posted. And it is **3.04 % from liquidation on a USDC
+depeg**, which no stress row models (α-0.99 is −1 %; the threshold is 80 %).
+Whether the same vault also *supplies* that capital (a circular book) is
+**unverified**: no surface exposes the underwriter's funding map, and the
+indexer tracks only the three vaults, not underwriter `0x015f…`.
