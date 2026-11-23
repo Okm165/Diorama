@@ -445,8 +445,24 @@ async fn fresh_account_read(
         "userRole" => Some(serde_json::json!({"role": "user"})),
         "subAccounts" | "userToMultiSigSigners" => Some(serde_json::Value::Null),
         "isVip" => Some(serde_json::json!(false)),
-        "userVaultEquities" | "delegations" | "twapHistory" | "userTwapSliceFills"
-        | "extraAgents" => Some(serde_json::json!([])),
+        "userVaultEquities" | "delegations" | "twapHistory" | "userTwapSliceFills" => Some(serde_json::json!([])),
+        // The account's own registered API wallets (CoreWriter action 9 and the
+        // `approveAgent` lane): the venue-side half of the agent-key registration, and
+        // the read-back the registration follow-up verifies. A fixed `[]` made a live
+        // book's key unverifiable — the sim held the agent (it recovered its
+        // signatures) while every `extraAgents` read answered empty (measured
+        // 2026-11-23). `validUntil: 0` reads as "no expiry": the CoreWriter
+        // registration carries none.
+        "extraAgents" => Some(serde_json::json!(state
+            .sim
+            .agents_of(user)
+            .into_iter()
+            .map(|(wallet, name)| serde_json::json!({
+                "address": format!("{wallet:#x}"),
+                "name": name,
+                "validUntil": 0u64,
+            }))
+            .collect::<Vec<_>>())),
         _ => None,
     };
     if let Some(answer) = fixed {

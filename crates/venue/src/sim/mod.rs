@@ -817,6 +817,20 @@ impl Sim {
         })
     }
 
+    /// The account's registered API wallets, in registration order — the
+    /// `extraAgents` read's own source. Empty for an account that never
+    /// registered one, which is the account's state, not a read failure.
+    pub fn agents_of(&self, address: Address) -> Vec<(Address, String)> {
+        self.with_state(|state| {
+            Ok(state
+                .accounts
+                .get(&address)
+                .map(|account| account.agents.iter().map(|w| (w.wallet, w.name.clone())).collect())
+                .unwrap_or_default())
+        })
+        .unwrap_or_default()
+    }
+
     /// Record a builder-fee approval (CoreWriter action 12, the margin
     /// agent's `approveBuilderFee`): the account's approved maximum for
     /// `builder`, in tenths of a basis point. The venue *sets* the maximum, so

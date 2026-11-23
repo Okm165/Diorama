@@ -2420,4 +2420,46 @@ mod tests {
             "one l2Book read"
         );
     }
+    /// The `extraAgents` read serves the account's own registered API wallets — the
+    /// read-back the registration follow-up verifies. A fixed `[]` made a live
+    /// book's key unverifiable: the sim held the agent (it recovered its signatures)
+    /// while every read answered empty (measured 2026-11-23).
+    #[tokio::test]
+    async fn the_extra_agents_read_serves_the_registered_api_wallets() {
+        async fn info_post(state: &Arc<ApiState>, body: String) -> serde_json::Value {
+            let response =
+                crate::api::info::info(axum::extract::State(state.clone()), axum::body::Bytes::from(body))
+                    .await
+                    .unwrap();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+
+        let state = dex_state();
+        let account = alloy_primitives::Address::repeat_byte(0x42);
+        let wallet = alloy_primitives::Address::repeat_byte(0xbb);
+        // The read is account-scoped: the sim must hold the account, or the read
+        // passes through to the (absent) upstream.
+        fund(&state, account, crate::sim::DealClass::Spot, None, "10");
+        state.sim.note_agent(account, wallet, "trading").unwrap();
+
+        assert!(state.sim.account(account).unwrap().is_some(), "the sim must hold the account");
+        let probe = info_post(&state, format!(r#"{{"type":"userRole","user":"{account:#x}"}}"#)).await;
+        assert_eq!(probe, serde_json::json!({"role": "user"}), "{probe}");
+        assert!(state.sim.account(account).unwrap().is_some(), "the sim must hold the account");
+        let out = info_post(&state, format!(r#"{{"type":"extraAgents","user":"{account:#x}"}}"#)).await;
+        let agents = out.as_array().expect("extraAgents answers a list");
+        assert_eq!(agents.len(), 1, "{out}");
+        assert_eq!(agents[0]["address"], format!("{wallet:#x}"), "{out}");
+        assert_eq!(agents[0]["name"], "trading", "{out}");
+
+        // An account with no registration answers its own empty list, not an error.
+        // The stranger is funded so the read stays account-scoped (an unfunded
+        // account passes through to the upstream).
+        let stranger = alloy_primitives::Address::repeat_byte(0x43);
+        fund(&state, stranger, crate::sim::DealClass::Spot, None, "1");
+        let out = info_post(&state, format!(r#"{{"type":"extraAgents","user":"{stranger:#x}"}}"#)).await;
+        assert_eq!(out.as_array().map(Vec::len), Some(0), "{out}");
+    }
+
 }
