@@ -4386,3 +4386,34 @@ no proof binds its success — so "nothing to move" is now a no-op; a collapsed 
 Still open on this axis: a live liquidation drill on the mirror with a real venue position
 (positive and negative PnL) to produce measured evidence, and the spot-class recall inside
 the same batch (`re_recall_all`) once a spot-funded unified book is originated.
+
+## 2026-11-23 — UnifiedMarginAgent audit: every function, and the door it answers
+
+Requirement: the prime API must be reachable alongside **all** of the agent's Solidity
+functions — an external user or agent must be able to find what to call for each.
+
+| Function | Authority | Door |
+|---|---|---|
+| `initializePortfolio` | factory, once | creation proof (unified prepare → confirm) |
+| `registerAgentWallet` | PE, with owner confirmation + UW attestation | `GET …/mpc/key-setup` → `ConfirmMpcAgent` → prepare `agent_confirmation` (underwriter `POST /v1/mpc/agent`) |
+| `setFrozen` / `revokeAgentWallets` / `cancelAllOrders` / `closeAllPositions` | PE only | enforcement proof — no client door by design *and no signature needed* |
+| `depositToCore` | owner (unfrozen) / PE / LE | `POST /v1/me/loans/{id}/fund-venue` |
+| `recallFundsFromCore` / `recallFromCore` / `recallAllFromCore` | owner (unfrozen) / PE / LE | `POST /v1/me/loans/{id}/recall-venue` (no-arg sweep); proof batches use the exact figure |
+| `push` / `pushForDebt` / `pushAll` / `pushAllForDebt` | PE / LE only | lifecycle proofs (creation, close, enforcement, liquidation) |
+| `pushResidualToOwner` | **owner**, unfrozen, no live debt | **was missing** — `POST /v1/me/loans/{id}/residual` now prepares it (terminal books only) |
+| `approveBuilderFee` | owner (unfrozen) | **open product question**: the call is owner-only and needs no proof, but there is no route; do we charge venue builder fees at all pre-launch? |
+| `perpWithdrawable` / `freeSpotBalance` / `registeredAgentKeyNameCount` | view | folded into `GET /v1/market-data/venue-position-state` and the account view |
+
+Findings:
+- The **unified path is complete** after the residual route: every money-moving function is
+  either proof-only (protocol owns it), fund-positioning (two routes), or owner-signed and
+  now reachable.
+- `approveBuilderFee` is the one remaining owner surface with no route — left as a product
+  question rather than a guess, because it only matters if we charge builder fees.
+- The **simple-margin** `registerAgentWallet` still has no calldata/digest helper on the API
+  (the owner must build it), which is the simple-side mirror of the gap just closed on the
+  unified side. Not blocking unified; recorded for the simple surface.
+- The venue's trading door is confirmed alive in-cluster: `POST :31090/info`
+  (`meta`/`spotMeta` answer, full token table) and `POST :31090/exchange` (422 on an empty
+  body — the route exists and validates), control plane on `:31091`. The client's "no order
+  path" remains a **publication** gap (tailnet), not an absence.
