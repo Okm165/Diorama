@@ -19,6 +19,13 @@
 #
 # Not included by default on purpose: reth is a 400 Gi claim and a multi-hour
 # sync; the LAN source is the correct default until the local one is sourced.
+#
+# Disabling is a delete, not an un-apply: kustomize apply has no pruner, so a
+# component that was enabled once keeps running as unmanaged objects after the
+# overlay drops it (measured 2026-11-23: reth + lighthouse + their services ran
+# for two days against a LAN source that had already replaced them). The claims
+# survive (`mirror-retain`), so re-enabling resumes the existing sync:
+#   kubectl -n diorama-mainnet delete deploy,svc reth lighthouse
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 resources:
