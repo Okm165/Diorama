@@ -4289,3 +4289,27 @@ Together that is an **unpriced perpetual**: the borrower keeps the lender's
 principal indefinitely for about one term's interest, and nothing in the system
 notices. It is the largest exposure in the demo book and it is denominated in
 the same stablecoin on both sides.
+
+## 2026-11-23 — the LP's realized return is exactly zero, and the reason is structural
+
+Read from the vault's own series, not inferred:
+
+- **`nav` flat for five days.** Vault `0xca58…`: `nav = 99 949.494949` at
+  2026-11-18 23:55:18 and `99 949.494949` at 2026-11-23 10:58:35 — every sample
+  in between identical (idle 94 949.494949 + exposure 5 000.00).
+  **Realized LP return: 0.000 %.**
+- **Interest is only credited at close, and closes do not happen.** Accrual stops
+  at maturity (measured: 1-hour book frozen at `0.039812` while the in-term
+  48-hour book advanced `0.019138 → 0.019147` in 61 s = exactly 9 % APR);
+  5 of 6 live books are 2.4–4.8 days past maturity and stay `Active`; and the
+  close path is the one that already produces
+  `InstructionFailed(0, ZeroAmount()) → PendingCloseUnwind` on Unified.
+- **Paid interest across the entire history: 0.019870 USDC.** That is the sum
+  of `position_coupons` over every position the system has ever created
+  (~200 rows) — the protocol has never actually paid a lender.
+
+So the demo's "healthy, solvent, 0 advisories" surface is compatible with an
+investment product that **cannot produce a return**: the clock stops at
+maturity, the realization requires a close that either is not triggered or is
+broken, and the largest exposure is the vault lending to itself. That is the
+single clearest thing a beta mirror can tell us before launch.
