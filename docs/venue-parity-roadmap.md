@@ -3981,3 +3981,19 @@ mirror live in the only honest way (a participant trading the gap), instead of
 re-pinning the fork — which the anvil driver deliberately refuses because it
 would replace history and strand confirmed settlements. It does not make the
 pool deep: depth is still the seeded liquidity, and a large sale still walks it.
+
+### Addendum — what the arbitrageur fixed, and the residual it did not
+
+After the keeper ran (2 swaps, both status 1), the loan's priced exit moved
+**4.7865 % → 3.617 % (probe fix) → 3.152 %** as the pool basis closed. The pool
+now sits 0.33–0.43 % below the mark and the keeper idles inside its 60 bp band.
+
+**The remaining 3.15 % is not yet decomposed, and one measurement disagrees with
+another — stated rather than smoothed:** the indexer's stored WHYPE→USDC rate
+(a 10-WHYPE probe, refreshed 1 s earlier) implies **62.69 USDC/WHYPE**, while a
+direct 1-whype quoter call at the same minute reads **63.10**. A 0.65 %
+disagreement between two reads of the same pool is either (a) the fee/size
+convention of the stored `rate_wad` (a 10-unit average net of the 30 bp fee),
+or (b) a second pool/route. Until that is settled, the escrow cost carries an
+unexplained ~0.6 %, and the next step is to instrument the three terms — mark,
+sell rate, fee — against one position and print them together.
