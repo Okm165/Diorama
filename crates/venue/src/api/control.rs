@@ -802,6 +802,77 @@ pub(crate) async fn clear_fixture(
     }))
 }
 
+// ---- agent ----------------------------------------------------------------
+
+/// `POST /control/agent`'s body: the account plus the agent wallet to register
+/// on it. The fields are spelled out and unknown ones refused, like every
+/// control: a typo'd address must not silently register on the wrong account.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentRequest {
+    /// The account the agent operates (the unified margin agent's address).
+    pub address: Address,
+    /// The agent wallet (the key's derived address).
+    pub agent: Address,
+    /// The key name HyperCore carries (`trading valid_until …`). Empty means
+    /// the real venue's `approveAgent` default (no name).
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct AgentResponse {
+    pub address: Address,
+    pub agent: Address,
+    pub name: String,
+    /// The account's agents after the write, in the `extraAgents` shape —
+    /// the read-back the caller verifies.
+    pub agents: Vec<serde_json::Value>,
+}
+
+/// Register one agent wallet on one account — the operations door for the
+/// fresh-account CoreWriter race. A creation batch that funds a brand-new
+/// unified agent sends its `addApiWallet` in the account's first block, and
+/// HyperCore refuses a CoreWriter action from an account that did not exist
+/// before the block; the venue never learns the key and every signed order is
+/// refused. The real repair is the contract's permissionless
+/// `sendAgentRegistration` follow-up (the keeper retries it with an
+/// `extraAgents` read-back); on a deployment whose implementation predates that
+/// function, this control is the same effect CoreWriter would have accepted —
+/// one account, one agent, nothing else touched. It is the `note_agent` the
+/// bridge runs for action 9, named as a control so the repair is visible in the
+/// control log.
+pub(crate) async fn agent(
+    State(state): State<Arc<ApiState>>,
+    Json(req): Json<AgentRequest>,
+) -> Result<Json<AgentResponse>> {
+    if state.sim.account(req.address)?.is_none() {
+        return Err(Error::NotFound {
+            what: format!("{} is not a simulated account", req.address),
+        });
+    }
+    state.sim.note_agent(req.address, req.agent, &req.name)?;
+    let agents = state
+        .sim
+        .agents_of(req.address)
+        .into_iter()
+        .map(|(wallet, name)| {
+            serde_json::json!({
+                "address": format!("{wallet:#x}"),
+                "name": name,
+                "validUntil": 0u64,
+            })
+        })
+        .collect::<Vec<_>>();
+    tracing::info!(address = %req.address, agent = %req.agent, name = %req.name, agents = agents.len(), "sim agent registration");
+    Ok(Json(AgentResponse {
+        address: req.address,
+        agent: req.agent,
+        name: req.name,
+        agents,
+    }))
+}
+
 /// hl_mock's `POST /control/state/{address}`: the body is the state patch; the
 /// answer is the resolved **control view** (the fixture where the scenario owns
 /// it, the sim's derivation where it does not). `/info` keeps serving the live

@@ -268,6 +268,7 @@ pub fn control_router(state: Arc<ApiState>) -> Router {
         .route("/control/set_book", post(control::set_book))
         .route("/control/set_funding", post(control::set_funding))
         .route("/control/set_account", post(control::set_account))
+        .route("/control/agent", post(control::agent))
         .route(
             "/control/clear_account/{address}",
             post(control::clear_account),
