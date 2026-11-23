@@ -3724,3 +3724,33 @@ the venue's live `/info`:
 The pass's waterfall WARNs were the drills themselves: the controlled −30 % crash
 liquidated two leftover test accounts at the crashed mark (a global, honest
 waterfall), and the backoffs were the designed retry on their drained state.
+
+## 2026-11-23 — the mirror is a byte-true read of the real market; the one
+## boundary it does not simulate is our own size moving that market
+
+Measured side by side against the real venue (`api.hyperliquid.xyz/info`, read
+only) at 07:07Z, same request body on both surfaces:
+
+| market | spread bps | depth within 1 % | mid | mark | funding | open interest |
+|---|---|---|---|---|---|---|
+| BTC | 0.16 / 0.16 | 9 622 383 / 9 622 383 | 61 506.5 | 61 504.2 | 1.25e-5 | 38 124.2 |
+| ETH | 0.58 / 0.58 | 22 405 908 / 22 405 908 | 1 724.55 | 1 724.6 | −7.764e-7 | 609 847.0 |
+| HYPE | 0.16 / 0.16 | 275 737 / 275 737 | 62.7335 | 62.76 | −2.86175e-5 | 18 333 796 |
+
+`real / sim` in every column: **identical to the served precision** (funding
+differs only in printed significant digits: `-0.0000007764` vs `-0.000000776`,
+`-0.0000286175` vs `-0.000028618`). Book timestamps are 0–1 s apart, so the
+book is a live read, not a snapshot. That is the design ("the live markets come
+from the deltas and txs from real chains") and it is now pinned by numbers:
+20-level depth, marks, funding, OI are the venue's own.
+
+**The boundary it implies, named rather than papered over:** a drill account's
+fill consumes the mirrored book *for that account*, but the account's own size
+does not move the mirrored market. Slippage and impact on entry are therefore
+real (the fill walks real depth), while *permanent* impact of our capital plan
+is not simulated. The only channel that moves the mirrored market is the
+control door (`/control/crash|rally`, `pct` in (0,100)) — deliberate and
+auditable. For strategy-runtime representativeness this is the correct
+trade-off (the mirror must stay a reader of the market); a strategy that needs
+to price its own footprint must ask for the move explicitly, and its result is
+then a scenario, not a claim about the venue's reaction.
