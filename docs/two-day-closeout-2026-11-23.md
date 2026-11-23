@@ -197,13 +197,16 @@ Two real blockers remain:
    `CoreWriterLib.addApiWallet` call, and the venue bridge for a silent drop. This is
    the same contract-epoch family as idx29.
 
-2. **The close's bridge leg is short by exactly 1 USDC — the HyperCore account
-   activation fee.** The venue refuses the recall: `29.173161 USDC is needed (the
-   amount and the fees) and 28.173161 is free`. The composed close recall carries the
-   amount but not the activation fee; `recallFromCore(sources, feeReserveWei)` exists
-   for exactly this and the close prep must use it (or `recallAllFromCore` must hold
-   the fee back). This is the same dust family as idx28's coupon gap, with a named,
-   fixable figure.
+2. ~~**The close's bridge leg is short by exactly 1 USDC.**~~ **RESOLVED 14:58Z, end to
+   end** (monorepo `0331e459`). The bill was **1 USDC activation *plus* the Core→EVM gas
+   charged in kind on top** (`28.17450825 = 27.173161 + 1.0 + 0.001347`), so reserving
+   the fee alone still refuses. The venue's own `preTransferCheck` (`fee: "1.0"`,
+   `userHasSentTx: false`) names the owed activation; the recall prep now composes
+   `recallFromCore(sources, activation + 0.01 gas headroom)` — the reserve *is* the bill,
+   nothing strands. Measured: `27.163161 USDC` bridged, the `0.0073` dust swept, and the
+   book `0x48ecd1e5…2591c` — wedged since 14:18 — went RepayPending → Closing →
+   **Closed / Settled** with the underwriter's **28.173161 USDC** capital returned in
+   full and the venue account drained to zero.
 
 Also fixed by the run: the venue's order action requires `grouping: "na"` (the
 signed-order client omitted it), and a case must fund the **gross** creation pull
