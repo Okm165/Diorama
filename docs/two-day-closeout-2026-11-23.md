@@ -225,3 +225,30 @@ signed-order client omitted it), and a case must fund the **gross** creation pul
   deployed `registerAgentWallet` must be checked for the call, and the next epoch should
   treat `addApiWallet` like `setUnifiedAccount`: a keeper follow-up in the block after the
   creation batch (the contract's own doc names the same fresh-account race).
+
+## 10. Contract gating audit (monorepo `fcdcbbff`)
+
+The owner ruling "no MPC, full owner control, proof-gated liquidation" was applied to the
+contract surface, function by function (audit at
+`.context/live/external-test/UNIFIED-MARGIN-AGENT-AUDIT.md` in the monorepo).
+
+- **Unnecessary gate removed.** `cancelAllOrders` and `closeAllPositions` were
+  `onlyProofExecutor`; the owner held the agent key but could not cancel a resting order or
+  flatten a perp position through the contract. Both are risk-reducing and move no funds, so
+  they now admit PE/LE **or the owner while unfrozen**; a frozen account still refuses the
+  owner and enforcement keeps the arms. Three tests pin the matrix (owner succeeds, frozen
+  owner refused, PE keeps it, stranger refused).
+- **Correct gates kept.** `setFrozen`, `revokeAgentWallets`, the four `push*` arms and
+  `registerAgentWallet` stay proof-gated; `depositToCore` / `recall*` / `pushResidualToOwner`
+  stay owner-callable while unfrozen. `setUnifiedAccount` stays permissionless and idempotent.
+- **Epoch-bound, named, not silently changed:** drop the underwriter attestation from
+  `registerAgentWallet` (creation circuit + public inputs + calldata); add a fee reserve to
+  `recallAllFromCore`; make `addApiWallet` a keeper follow-up after creation; add the spot
+  sell arm; reconcile `usdClassTransfer` for unified accounts.
+- **Endpoint reachability:** registration, fund, recall, residual and close each have an API
+  path; `cancelAllOrders` / `closeAllPositions` / `approveBuilderFee` are owner transactions
+  and are documented as direct contract calls, not relayed endpoints.
+
+Test result: `UnifiedMarginAgentTest` 76/76 pass. The three failing tests in
+`DeployPolicyConfigTest` are environment-dependent deploy-config assertions and fail
+independently of this change.
