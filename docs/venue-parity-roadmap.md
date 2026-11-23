@@ -3862,3 +3862,40 @@ loan. The loan-keyed runtime (draw/resize/top-up while the book is open) remains
 blocked on borrower keys that are not on this host — the honest boundary
 between "the venue can carry a multi-market book and price it exactly" and "a
 live borrower's loan carried it".
+
+## 2026-11-23 — the capital-movement lanes, drilled live: class transfer,
+## token send, agent send, and the dead-man's cap read from the docs
+
+Four lanes that a strategy's capital plan depends on, each drilled on a
+disposable account and cleared:
+
+**`usdClassTransfer`** — spot ↔ default perp dex, both directions, total
+invariant exact: `spot 200 + perp 100 = 300` → `150/150` → `180/120`. A transfer
+larger than the dex holds is refused and moves nothing.
+
+**`sendAsset`** — the token form is `NAME:tokenId-hex`, **not** `NAME:index`.
+`PURR:1` is refused `unknown token`; `PURR` (name alone) and
+`PURR:0xc1fb593aeffbeb02f85e0308e9956a90` (the `spotMeta` `tokenId`) both move
+the token. 999.3 PURR moved as 500 + 300 + 199.3 across the sender/receiver with
+no round-off; an overdraft is refused with the exact available balance
+(`the transfer of 200 PURR exceeds what the spot wallet may send now (199.30000)`).
+
+**`agentSendAsset`** — newly modelled this pass. The docs: "Similar to send
+asset, but can be signed by an agent. Destination must match the source
+address." Live: 100 perp → 90 perp + 10 spot USDC on the same account; a send to
+another address is refused by name and moves nothing. This is the lane an
+agent-key strategy uses to move its own funds between spot and perp.
+
+**`scheduleCancel`** — 12 calls accepted with no cap, and that is **correct**:
+the docs' cap is on *triggers* ("the max number of triggers per day is 10 … reset
+at 00:00 UTC"), not on setting the switch. The earlier note that the 10/day cap
+was untested conflated the two; setting is uncapped, firing is capped. The
+firing cap itself remains unexercised (it needs 11 deadlines 5 s apart).
+
+**One boundary named, not fixed:** three live margin loans carry no venue term
+because their venue accounts are genuinely empty (funds still in escrow) — the
+risk view's HF is computed from the collateral ledger, which is correct. But
+`venue_equity_usd` NULL currently means *both* "empty account" and "no
+observation"; the two are distinguishable only by `venue_source` being empty.
+Worth a representation fix (0 vs NULL vs blind) before a loan's venue leg can be
+audited from a single column.
