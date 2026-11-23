@@ -12,3 +12,4 @@ resources:
   - anvil-v.yaml
   - engine.yaml
   - venue-sim.yaml
+  - venue-sim-services.yaml

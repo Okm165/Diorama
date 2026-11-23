@@ -1,0 +1,41 @@
+# The venue simulator's Services — apply-safe on their own, in any namespace.
+#
+# They are split out of `venue-sim.yaml` on purpose: that file's Deployment
+# mounts the overlay's hash-suffixed instance ConfigMap and must never be
+# `kubectl apply`-ed raw (measured 2026-11-23: a bare apply of the mixed file
+# landed in the cluster's default namespace). A file that mixes a safe object
+# with an unsafe one invites exactly that; the Service set now stands alone.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: venue-sim
+  labels: { app.kubernetes.io/name: venue-sim, app.kubernetes.io/part-of: diorama-venue }
+spec:
+  selector: { app.kubernetes.io/name: venue-sim }
+  ports:
+    - { name: info, port: 8090, targetPort: 8090 }
+    - { name: control, port: 8091, targetPort: 8091 }
+---
+# The public order path on a stable NodePort (31090 — the port the harness docs
+# already name) so the Funnel ingress and any host-side proxy point at the node,
+# not at a kubectl forward that dies with its session (measured 2026-11-20: the
+# venue funnel's upstream forward lost its pod and 502'd /info and /exchange).
+#
+# The control door (deal / order / cancel / crash / rally / clear_account) gets
+# the same treatment on 31091: it was reachable only through
+# `kubectl port-forward deploy/venue-sim 8091:8091`, which dies with the pod on
+# every venue-sim roll — measured repeatedly on 2026-11-23, where each drill
+# pass opened by discovering a dead 8091. Every deterministic drill is driven
+# through this port, so it gets a node address, not a session.
+apiVersion: v1
+kind: Service
+metadata:
+  name: venue-sim-nodeport
+  labels: { app.kubernetes.io/name: venue-sim, app.kubernetes.io/part-of: diorama-venue }
+spec:
+  type: NodePort
+  selector: { app.kubernetes.io/name: venue-sim }
+  ports:
+    - { name: info, port: 8090, targetPort: 8090, nodePort: 31090 }
+    - { name: control, port: 8091, targetPort: 8091, nodePort: 31091 }
