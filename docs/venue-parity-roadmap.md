@@ -4481,3 +4481,36 @@ could open, and it uses the venue.
    is `Order could not immediately match …`. The same order as `Gtc` filled. The venue should map
    `(no fill, no rest)` for an IOC to the no-match string, and a marketable IOC should take the
    visible book. Recorded; not yet patched.
+
+## 2026-11-23 — the 2-of-2 is real in the library and not yet real in the path
+
+The creation protocol proves who may operate the account, but the *signing* half is still the
+mock on the mirror, and three facts pin it:
+
+1. **The mirror runs `MPC_BACKEND=mock`.** `MockBackend` derives the agent private key as
+   `keccak256("daloc-mpc-mock-v1" ‖ portfolio_id)` — anyone who can read the chain can sign as
+   the agent. `MockBackend::backend_kind()` is `"mock"` and `/health` says so.
+2. **The venue never learned the agent.** After a full external-wallet creation and a filled spot
+   order, `POST /info {"type":"extraAgents","user":<margin agent>}` answers `[]`, and
+   `userRole` for the agent is `missing`. The creation proof carried the registration columns
+   (`agent_wallet_address`, `agent_owner_confirmation`, `agent_underwriter_attestation` are all
+   non-null) and the order was posted through the **keyless devnet envelope** (`user`), which is
+   the only reason it filled. A real signed order would recover to an address the venue has no
+   mapping for.
+3. **There is no real client for the interactive backend.** `InteractiveBackend` is a genuine
+   cait-sith 2-of-2 (`Party::new(Role::Underwriter)`, `step` over `ProtoMsg` rounds). The
+   user-sim's interactive branch calls `…/mpc/advance` **once** with `messages: []` and expects a
+   completed `agent_address`; a real keygen returns `Waiting(messages)` for the borrower to step.
+   So the one-shot branch is a mock-shaped stub, and the 2-of-2 has never been driven by a real
+   counterparty.
+
+**What has to happen (in order):**
+- Add `MPC_STATE_KEY` (32 bytes) and set `MPC_BACKEND=real` for both underwriters; the manifest
+  refuses mock in production anyway.
+- Implement the **borrower side** of cait-sith in `user-sim` over `daloc-mpc::protocol`:
+  keygen → confirm → channel → presign → sign, stepping the returned `ProtoMsg` rounds; verify
+  the joint public key is the agent address.
+- Sign a real HL action through that session, post it **without** `user`, and confirm the venue
+  recovers the agent and fills for the margin agent. That is the end-to-end proof of the
+  composition; the `VenueSignatureScheme` trait already owns the HL-specific preimage.
+- Then delete `MockBackend` and the `mock` manifest arm: no derived keys, no `ALLOW_MOCK_MPC`.
