@@ -291,3 +291,18 @@ contract surface, function by function (audit at
 Test result: `UnifiedMarginAgentTest` 76/76 pass. The three failing tests in
 `DeployPolicyConfigTest` are environment-dependent deploy-config assertions and fail
 independently of this change.
+
+## 12. The MPC-legacy rename — the API surface matches the single-key regime (monorepo `f2d38e5c`)
+
+The ruling deleted the MPC dependency, but the surfaces still said MPC: `/mpc/key-setup`,
+`/mpc/agent`, the underwriter's `/v1/mpc/agent`, and user-sim's `mpc-setup` subcommand —
+an external integrator read a 2-of-2 ceremony into a one-signature flow. Renamed:
+`/agent-key/setup` and `/agent-key` (gateway, strategies variant, underwriter, client
+constant), `agent-key-setup` (user-sim). Gateway 269, underwriter 172, client 181,
+user-sim 112 — all green, clippy clean.
+
+**The one remaining MPC-shaped string is the EIP-712 wire name `ConfirmMpcAgent`**: the
+deployed contract's typehash binds it, so it renames with the contract epoch (the same
+epoch that carries `sendAgentRegistration`, `sellSpot`, the owner cancel/flatten arms and
+the recall fee reserve). Client-visible, no back-compat — the external docs ship the new
+name with the epoch.
