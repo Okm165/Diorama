@@ -1217,12 +1217,40 @@ pub(crate) fn available_after_maintenance(
             continue;
         }
         let held = maintenance.get(token).copied().unwrap_or(Decimal::ZERO);
+        // The unified pool is **one**: the perp classes' balances — positive or
+        // negative, a realized loss lives in the perp ledger until a class
+        // transfer sweeps it — are the same USDC the spot entry holds. The
+        // withdrawal bound is the pool, not the spot entry alone, or a
+        // negative perp class leaves money the account does not have
+        // withdrawable (measured 2026-11-23: a −28.41 perp class under a
+        // 35.82 spot entry let the enforcement recall 35.82 and strand the
+        // loss on the venue's ledger; the pool bound delivers 7.41 and the
+        // venue ends at zero). The caller's own `held` term still caps the
+        // bridge at what the spot class physically holds.
+        let pool = perp_pool_of_token(account, feed, *token)?;
         out.push((
             *token,
-            sub(entry.total, held, "available after maintenance")?,
+            add(pool, sub(entry.total, held, "available after maintenance")?, "unified pool")?,
         ));
     }
     Ok(out)
+}
+
+/// The sum of the perp classes' USDC balances whose collateral token is
+/// `token` — the perp side of the unified pool. Dexes the feed does not map
+/// are skipped (their collateral token is unknown; nothing bounds them here).
+fn perp_pool_of_token(account: &Account, feed: &MarketFeed, token: u32) -> Result<Decimal> {
+    feed.dex_collateral_tokens()
+        .into_iter()
+        .filter(|(_, t)| *t == token)
+        .try_fold(Decimal::ZERO, |acc, (dex, _)| {
+            let balance = account
+                .perps
+                .get(&dex)
+                .map(|ledger| ledger.balance)
+                .unwrap_or(Decimal::ZERO);
+            add(acc, balance, "unified perp pool")
+        })
 }
 
 /// The spot balance of `token` free for margin: total minus hold (zero when
@@ -2189,12 +2217,10 @@ mod tests {
         let feed = feed_with_meta(&[], meta_with_table("BTC", 10));
         let mut account = Account {
             // The `cf16` seed's shape: the perp wallet carries the 0.000000455
-            // residue, the spot class the 240.510247 principal.
-            perps: default_perps(
-                "0.000000455".parse::<Decimal>().unwrap()
-                    - "240.510247".parse::<Decimal>().unwrap(),
-                0,
-            ),
+            // residue, the spot class the 240.510247 principal. The perp
+            // *withdrawable* (the residue) must not bound the spot→EVM
+            // bridge; the unified pool (spot + the perp class) does.
+            perps: default_perps("0.000000455".parse::<Decimal>().unwrap(), 0),
             mode: UserAbstraction::UnifiedAccount,
             ..Account::default()
         };
@@ -2209,7 +2235,11 @@ mod tests {
         let bound = spot_bridge_bound(&account, &feed, COLLATERAL_TOKEN)
             .expect("the bound resolves")
             .expect("a unified account carries the spot bound");
-        assert_eq!(bound, "240.510247".parse::<Decimal>().unwrap());
+        assert_eq!(
+            bound,
+            "240.510247455".parse::<Decimal>().unwrap(),
+            "the pool: the spot principal + the perp residue"
+        );
         assert!(
             bound > view(&account, &feed, "").unwrap().withdrawable,
             "the perp withdrawable must not bound the spot bridge"
@@ -2219,6 +2249,38 @@ mod tests {
         assert_eq!(
             spot_bridge_bound(&account, &feed, COLLATERAL_TOKEN).unwrap(),
             None
+        );
+    }
+
+    /// **A negative perp class reduces the unified pool's withdrawal bound.**
+    /// The measured 2026-11-23 drill shape: a 35.818706 spot entry under a
+    /// −28.408862 perp class (a realized loss the perp ledger holds until a
+    /// class transfer sweeps it) let the enforcement recall the whole spot
+    /// entry and strand the loss on the venue's ledger. The pool bound
+    /// delivers 7.409844 and the venue ends at zero.
+    #[test]
+    fn a_negative_perp_class_reduces_the_unified_pool_bound() {
+        let feed = feed_with_meta(&[], meta_with_table("BTC", 10));
+        let mut account = Account {
+            perps: default_perps("-28.408862".parse::<Decimal>().unwrap(), 0),
+            mode: UserAbstraction::UnifiedAccount,
+            ..Account::default()
+        };
+        spot_entry(
+            &mut account,
+            crate::sim::TokenRef {
+                index: COLLATERAL_TOKEN,
+                coin: "USDC",
+            },
+        )
+        .total = "35.818706".parse().unwrap();
+        let bound = spot_bridge_bound(&account, &feed, COLLATERAL_TOKEN)
+            .expect("the bound resolves")
+            .expect("a unified account carries the pool bound");
+        assert_eq!(
+            bound,
+            "7.409844".parse::<Decimal>().unwrap(),
+            "the pool: spot 35.818706 + the perp class −28.408862"
         );
     }
 
