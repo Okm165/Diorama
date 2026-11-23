@@ -48,7 +48,7 @@ pub(crate) mod waterfall;
 use crate::error::{Error, Result};
 use crate::feed::MarketFeed;
 use account::{Account, Accounts, Liquidation};
-use alloy_primitives::Address;
+use alloy_primitives::{Address, address};
 use diorama_devnet::store;
 use diorama_devnet::Shared;
 use metrics::SimMetrics;
@@ -180,6 +180,7 @@ impl SimState {
     pub(crate) fn migrate(&mut self) {
         for account in self.accounts.values_mut() {
             account.migrate_legacy();
+            account.normalize_agent_bindings();
         }
         let known: Vec<Address> = self.accounts.keys().copied().collect();
         self.activated.extend(known);
@@ -804,14 +805,23 @@ impl Sim {
         Ok(())
     }
 
-    /// Record an API wallet (CoreWriter action 9).
+    /// Record an API wallet (CoreWriter action 9). The **name is the
+    /// binding**: re-approving a name rotates that name's agent, and the
+    /// superseded wallet's authority dies with the row it replaced — the
+    /// venue's own rotation semantics, and the premise of the enforcement's
+    /// revocation (`revokeAgentWallets` re-points each tracked name at
+    /// `DEAD_ADDRESS`). Deduplicating by wallet instead kept both rows, and
+    /// the revoked key kept authenticating (measured 2026-11-23: after the
+    /// full liquidation waterfall, the old agent's signed order still resolved
+    /// to the account).
     pub fn note_agent(&self, address: Address, wallet: Address, name: &str) -> Result<()> {
         self.mutate_account(address, |account| {
-            if account.agents.iter().all(|a| a.wallet != wallet) {
-                account.agents.push(account::AgentWallet {
+            match account.agents.iter_mut().find(|a| a.name == name) {
+                Some(binding) => binding.wallet = wallet,
+                None => account.agents.push(account::AgentWallet {
                     wallet,
                     name: name.to_string(),
-                });
+                }),
             }
             Ok(())
         })
@@ -1269,6 +1279,51 @@ mod tests {
     /// `/control/reset` (which would blank the venue). Measured live
     /// 2026-11-22: a persisted +1,991,000 ms jump had every funding boundary
     /// firing 33 minutes early with no read route and no way back.
+    /// **The name is the agent binding**: re-approving a name rotates it, and
+    /// the superseded wallet's authority dies. The enforcement's revocation
+    /// re-points each tracked name at `DEAD_ADDRESS`; deduplicating by wallet
+    /// kept the revoked key authenticating after the full waterfall (measured
+    /// 2026-11-23).
+    #[test]
+    fn reapproving_a_name_rotates_the_agent_binding() {
+        let sim = Sim::memory();
+        let account = Address::new([7u8; 20]);
+        let agent_a = Address::new([1u8; 20]);
+        let dead = address!("000000000000000000000000000000000000dEAD");
+        sim.note_agent(account, agent_a, "trading").unwrap();
+        assert_eq!(sim.agents_of(account), vec![(agent_a, "trading".to_string())]);
+        // The venue's signer lookup resolves the live agent...
+        assert_eq!(sim.signer_account(agent_a).unwrap(), Some(account));
+        // ...the rotation retires it...
+        sim.note_agent(account, dead, "trading").unwrap();
+        assert_eq!(sim.agents_of(account), vec![(dead, "trading".to_string())]);
+        assert_eq!(sim.signer_account(agent_a).unwrap(), None, "the superseded wallet's authority died with its row");
+        // ...and the dead binding itself still reads (nobody holds its key).
+        assert_eq!(sim.signer_account(dead).unwrap(), Some(account));
+    }
+
+    /// A state file the wallet-dedup era wrote carries both rows (the agent and
+    /// the revocation's dead binding) under one name; the load folds them to
+    /// the last binding per name.
+    #[test]
+    fn the_load_folds_superseded_agent_rows_to_the_last_binding() {
+        let account = Address::new([7u8; 20]);
+        let agent_a = Address::new([1u8; 20]);
+        let dead = address!("000000000000000000000000000000000000dEAD");
+        let mut state = SimState::default();
+        let entry = state.accounts.entry(account).or_default();
+        entry.agents = vec![
+            account::AgentWallet { wallet: agent_a, name: "trading".to_string() },
+            account::AgentWallet { wallet: dead, name: "trading".to_string() },
+        ];
+        state.migrate();
+        assert_eq!(
+            state.accounts[&account].agents,
+            vec![account::AgentWallet { wallet: dead, name: "trading".to_string() }],
+            "the last row per name is the newest binding"
+        );
+    }
+
     #[test]
     fn the_scenario_clock_offset_is_readable_and_settable() {
         let sim = Sim::memory();

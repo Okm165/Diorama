@@ -181,6 +181,27 @@ impl Account {
         );
     }
 
+    /// Fold the agent list a wallet-dedup era wrote into the name-binding
+    /// shape: **the last row per name wins** (the rows were appended in
+    /// approval order, so the last is the newest binding — a revocation's
+    /// `DEAD_ADDRESS` row supersedes the agent it retired). The superseded
+    /// rows kept a revoked key authenticating after the full liquidation
+    /// waterfall (measured 2026-11-23).
+    pub(crate) fn normalize_agent_bindings(&mut self) {
+        if self.agents.len() < 2 {
+            return;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut kept: Vec<AgentWallet> = Vec::with_capacity(self.agents.len());
+        for wallet in self.agents.drain(..).rev() {
+            if seen.insert(wallet.name.clone()) {
+                kept.push(wallet);
+            }
+        }
+        kept.reverse();
+        self.agents = kept;
+    }
+
     /// The dex's raw collateral balance (zero for a dex the account never
     /// funded).
     pub(crate) fn perp_balance(&self, dex: &str) -> Decimal {
