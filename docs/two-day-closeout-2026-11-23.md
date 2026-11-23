@@ -220,6 +220,34 @@ Also fixed by the run: the venue's order action requires `grouping: "na"` (the
 signed-order client omitted it), and a case must fund the **gross** creation pull
 (`amount/0.99`).
 
+## 11. The spot unwind arm — the highest-severity gap, armed in source (2026-11-23 late)
+
+`closeAllPositions` is perps only and `recallAllFromCore` moves only USDC, so a spot
+token bought with principal could not be realized by **anyone**: a spot book was not
+liquidatable at all, and "we can always liquidate" was false for exactly the book shape
+the mirror's history is made of. Shipped in source (monorepo `e9712cbc`, `0ab02405`):
+
+- **Contract**: `sellSpot(SpotSellParam[])` places IOC sells of the account's own spot
+  holdings — same caller gate as `closeAllPositions` (enforcement, or the owner while
+  unfrozen); spot has no reduce-only, so the marketable price and the venue-read size
+  are the bound. Contract tests 84/84.
+- **Calldata/compose/trace/census**: the encoder, the pipeline primitive, the trace
+  renderer and the ABI-parity census all classify it.
+- **Operator**: `unwind_needs` now reads `spotClearinghouseState` and carries every
+  non-USDC free balance, and the two-step close's flat-book gate counts spot holdings
+  in its refusal — a holding the close cannot move is named, never swept short.
+
+**Still epoch-bound:** the mirror's deployed contract has no `sellSpot`, and the
+enforcement batch can compose the sells only once the circuit binds their witness
+(new VK — the same epoch). Until then a spot book still cannot be liquidated by
+enforcement; the owner's own `sellSpot` arm lands with the same epoch.
+
+**Also found and fixed in passing:** the const-provenance gate was red before this
+change — a stale committed census (a deleted constant's row, a spanning `Provenance:`
+marker the scanner cannot read, the HIP-3 matrix's `coin`/`dex` fields unprovenanced,
+`BUCKET_SECONDS`/`BAND_TOLERANCE` unprovenanced). Regenerated; the two new exemption
+rows carry real provenance.
+
 **Fix designs for the two blockers (both named, neither speculative):**
 
 - *Activation fee (operator/owner side, current epoch).* The 1 USDC HyperCore activation fee
