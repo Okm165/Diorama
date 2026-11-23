@@ -306,3 +306,26 @@ deployed contract's typehash binds it, so it renames with the contract epoch (th
 epoch that carries `sendAgentRegistration`, `sellSpot`, the owner cancel/flatten arms and
 the recall fee reserve). Client-visible, no back-compat — the external docs ship the new
 name with the epoch.
+
+## 13. Rolled and proven live: `local-20261123-f2d38e5c` (2026-11-23 15:52Z)
+
+The session's service-side fixes went live in one roll — fee-aware venue recall, the
+spot-holdings close gate, the agent-key routes (no MPC names), the honest refusals —
+with no in-flight close to punish. Verify `--fast` green; health green after the
+post-roll catch-up; pinned and committed (`49cef457`).
+
+**The renamed routes, live:** `agent-key-setup` ran the whole single-key flow against
+`/agent-key/setup` + `/agent-key` (200s), and the old `/mpc/*` routes answer 404 — the
+no-back-compat ruling, enforced.
+
+**Both recall compositions proven live, one account:**
+- *owed* (the fresh-account bill): the wedged `0x48ecd1e5…2591c` closed at 14:58 via
+  `recallFromCore(sources, 1.01 USDC reserve)` — 27.163161 bridged, activation paid.
+- *paid*: the fresh book `0x397bb4ef…` (created and confirmed on the new generation)
+  closed at 15:59 via the plain `recallAllFromCore()` sweep — 26.51619688 USDC bridged
+  (the venue's own completion row), closed and settled.
+
+Same portfolio, same MA (`0xc9d9A34D…236d`), both arms of the composition exercised
+against the live venue — the "false Active"/"wedged close" family is closed at the
+service layer. The contract epoch (registration replay, `sellSpot`, the owner arms, the
+fee reserve, `ConfirmAgent`) remains the one pending deployment.
