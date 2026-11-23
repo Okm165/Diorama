@@ -361,3 +361,46 @@ which is exactly the leg the epoch's registration unlocks. "PnL as collateral" a
 
 No marks were moved; the mirror is untouched and healthy. The book `0x35893b…9a41`
 stays live as the drill's ready target.
+
+---
+
+## 15. The unified liquidation drill, run live (2026-11-23) — the waterfall fired end to end
+
+The §14 drill ran on the live mirror. The breach was reached the only way the safety
+interlock admits: **the loss was realized by trading, then the account's own balance
+spoke**. The control plane's price shock always stamps `controlOwned`, and the writing
+operator refuses to authorize on scenario marks (the 2026-11-04 `7827` interlock) — so
+the drill opened Alice's 0.9 HYPE long, closed it at the shocked mark (−$28.37 realized
+into the pool), handed the mark back, and let the fold read the genuinely reduced
+account. Breach detected at HF 0.698 (line 1.004), corroborated by the on-chain oracle,
+the 15-scan dwell, the flag, the ZK enforcement proof, the keeper submission, and the
+ProofExecutor waterfall on-chain:
+
+```
+FlagWritten → EnforcementPhase1Settled → (seize, freeze, revoke keys, recall)
+→ EnforcementPhase2Settled → EnforcementTerminalitySettled + RECOVERY_EXPECTATION_EXHAUSTED
+```
+
+Venue swept to 0, escrow intact for the LE's collateral-alone settle, position terminal
+as `Liquidated`. Every enforcement arm the deployed epoch has was exercised live.
+
+**The defects the run surfaced, fixed in this pass:**
+
+1. **The unified withdrawal bound was the spot entry, not the pool** — a realized loss
+   lives in the perp class until a class transfer sweeps it; a −28.41 class under a
+   35.82 spot entry let the recall deliver 35.82 and strand the loss on the venue
+   (`df983de`: the pool bound — spot + Σ perp classes − maintenance).
+2. **The agent name is the binding** — re-approving a name must rotate it, or the
+   enforcement's `DEAD_ADDRESS` revocation leaves the superseded key authenticating
+   (`f571318`); the load folds the wallet-dedup era's rows to the last binding per name.
+   Note: the control door's repair registers under a *fresh* name, which no contract
+   revoke covers — the revocation of a door-repaired account must name that binding
+   (measured: the door repair at T2 survived the contract's T1 revoke until the T2
+   binding was revoked too).
+3. **The operator's sweep completeness skipped on `Exhausted`** (the monorepo's
+   `d66223b6`) — the terminality proof bounds the venue's exhaustion (the LE's release),
+   while the composed-but-undelivered recall is the sweep's own work; the skip deadlocked
+   the operator against the liquidator's sweep-pending guard.
+
+The venue-sim image rolled as `relay-f571318`; the operator rolls with the next
+generation (its fix is committed).
