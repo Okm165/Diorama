@@ -931,6 +931,17 @@ impl Sim {
             .filter(|r| r.coin == req.coin)
             .collect();
         let (legs, filled, avg_px) = walk(&book, req, &resting)?;
+        // An IOC that takes nothing has no remainder to cancel. The venue refuses
+        // it with its own no-match vocabulary; leaving it as `(no fill, no rest)`
+        // made the wire answer "an internal state" to a perfectly ordinary
+        // no-match (measured 2026-11-23 on `@107`, while the same order as Gtc
+        // filled).
+        if req.tif == Tif::Ioc && filled <= Decimal::ZERO {
+            return Err(Error::bad_request(match req.limit_px {
+                Some(_) => "Order could not immediately match against any resting orders.",
+                None => "No liquidity available for market order.",
+            }));
+        }
         let notional = super::account::mul(filled, avg_px, super::account::FILL_NOTIONAL)?;
         // The venue's minimum order value is $10 (both planes), on the
         // **order**: a non-crossing Gtc takes nothing yet still rests, so its
@@ -2748,6 +2759,23 @@ mod tests {
             .place(&feed, a, &spot_order(Side::Sell, "1000", Some("0.07")))
             .expect_err("no PURR to sell");
         assert!(err.to_string().contains("Insufficient PURR"), "{err}");
+    }
+
+    /// A marketable-but-unfilled spot IOC is refused with the venue's own
+    /// no-match string, never `(no fill, no rest)` — which the wire rendered as
+    /// "an internal state" (measured 2026-11-23 on `@107`, while the same order
+    /// as Gtc filled).
+    #[test]
+    fn a_non_crossing_spot_ioc_names_the_no_match_not_an_internal_state() {
+        let feed = spot_feed();
+        let (sim, a) = spot_account(&feed, "1000");
+        let mut req = spot_order(Side::Buy, "1000", Some("0.07"));
+        req.tif = Tif::Ioc;
+        let err = sim.place(&feed, a, &req).expect_err("below the bid, nothing matches");
+        assert!(
+            err.to_string().contains("could not immediately match"),
+            "the refusal is the venue's no-match string, got {err}"
+        );
     }
 
     /// A non-crossing spot Gtc rests with its balance **held**: a buy
