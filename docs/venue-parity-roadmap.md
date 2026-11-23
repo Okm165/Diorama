@@ -4057,3 +4057,34 @@ as such:
 - **Wallet-level `venue-position-state` shows a $1e6 stub.** That is the
   simulated *wallet* account, not the margin agent; the agent address is the one
   to read.
+
+## 2026-11-23 (later) — swarm + DB audit: the mirror is exact; one asset is
+## short of calibration depth because the re-pin reset its history
+
+Measured, not assumed:
+
+- **Marks and depth are byte-true.** `allMids` for BTC/ETH/SOL/HYPE/xyz:TSLA
+  differs from the real venue by **+0.000 %**; BTC top-5 depth (2.64122 /
+  13.42781) and spread (1.0) are **identical** to `api.hyperliquid.xyz`.
+- **Liveness:** venue book age **0 s**, market book age 0 s, account age 2 s,
+  swap rate 5 s, 126 venue-observed ticks/60 s, 0 book/account failures in
+  10 min. Chain 999: 44/44 WSS feeds connected. Chain 1: 6/6 WSS, last *event*
+  28 h ago (the chain is idle — no loans there; the scanner is current, the
+  event lag is silence, not a stall).
+- **DBs:** risk engine has all three kernel cell types installed and fresh
+  (position 147 / fixed_rate 147 / swap_cost 147, verified 09:32:08) — the boot
+  WARN "no swap_cost kernel" fires ~3 s before the seeder installs them and is
+  stale by the time anyone reads it. `position_health` holds 6 books: the 4 with
+  `venue_equity_usd IS NULL` are `SimpleMarginAgent`/`Borrower` destinations (no
+  venue leg — NULL is "not applicable"), the 2 `UnifiedMarginAgent` books carry
+  values (971.49 / 24.51). So the NULL is not ambiguous **in the data**; it stays
+  ambiguous only on a surface that omits `capital_destination`, which is the
+  precise remaining API gap.
+- **The one real gap: wstETH has 97 of the 168 hourly buckets** the ρ/σ floor
+  needs (`price_coverage_below_minimum = 1`). Its `prices` rows start
+  **2026-11-15** — the epoch re-pin date — and there is **no `block_backfill`
+  series for this asset at all**. The shortfall is the re-pin, not a stalled
+  feed (newest round 13 min old). Until it reaches 168 hours (~2026-11-30) its
+  pairwise correlations are refused fail-closed by design. The remedy is a
+  backfill of the pre-pin series (labelled `block_backfill`, as the other
+  calibrated assets already are), not a relaxed floor.
