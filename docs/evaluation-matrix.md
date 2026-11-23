@@ -79,3 +79,45 @@ agent/CM residue returned. Time-to-Active and every revert are logged.
 - Point stress only; no depeg.
 - wstETH 97/168 buckets; WETH/WBTC have no archive backfill.
 - Self-lending is allowed and is the largest book.
+
+## G. 2026-11-23 close-out corrections (owner rulings + UNI-02)
+
+Read with A–F. Four rows above are superseded by the acceptance run and the rulings in
+[`two-day-closeout-2026-11-23.md`](./two-day-closeout-2026-11-23.md) §8–§9.
+
+1. **Key regime — no MPC dependency (owner ruling).** The agent key is one secp256k1 key the
+   owner (or the vault's curator) generates and holds; the 2-of-2 experiment was reverted
+   (`4075b261`, `b0f9867f`, `1bb5584c`). The venue-signature abstraction still holds
+   (`VenueSignatureScheme: preimage → digest → recover`), so another venue swaps one object.
+   **Liquidation never needs that key**: the ProofExecutor drives every arm of
+   `UnifiedMarginAgent`, which *is* the HyperCore account, so no agent ECDSA signature exists
+   in the unwind. The threshold primitive is **not** in the path and is not a launch dependency.
+
+2. **Unified × same-chain — account and creation PROVEN, trade and close BLOCKED.** UNI-02 on
+   the live mirror (`0x48ecd1e5…2591c`): the wallet's own agent key registered in DALOC, a
+   unified book created and went **Active**, and the principal **landed** (MA spot class
+   `28.17 USDC`, perp `0` — the one-pool `spot_funded_margin` semantics). Two named blockers:
+   `extraAgents = []` (the venue never received `addApiWallet` — contract epoch / keeper
+   follow-up) and the close recall short by exactly the **1 USDC first-outbound activation fee**
+   (operator-side `recallFromCore(sources, feeReserveWei)` fix, designed and shippable now).
+
+3. **Liquidation soundness — perp PROVEN by construction, spot NOT IMPLEMENTED.** §C's
+   "liquidation is sound and signature-free" is correct for **perp** books only.
+   `closeAllPositions` places reduce-only **perp** IOCs; `recallAllFromCore` moves only USDC.
+   A spot token bought with principal has **no sell arm**, so a spot-only book cannot be made
+   whole and the push comes up short. This is the highest-severity safety gap and the reason
+   "we can always liquidate" is not yet a true platform claim. Also unresolved: the
+   `usdClassTransfer` contradiction (contract action 7 vs the sim's unified refusal) and the
+   builder's IOC price band.
+
+4. **Trading door — reachable, but a signed order is still BLOCKED.** `POST /info` and
+   `/exchange` on the tailnet venue host are live and published on `GET /v1/config`
+   (`venue.info_url`, `venue.exchange_url`). The remaining gap is not reachability: an order
+   signed by the owner-held key recovers to an address the venue does not map until
+   `extraAgents` lists it (item 2). The earlier `@107` fill used the keyless devnet envelope.
+
+**Unchanged and still the largest distortion:** venue trading capital is **minted**, interest
+freezes at maturity (LP realized return **0.000 %**), costs are mock, stress is a point with no
+depeg row, and the largest book lends to itself. No market-efficiency claim about DALOC as a
+fund manager can be made from this data until the venue leg is genuinely funded and a book has
+traded through funding and paid interest.
