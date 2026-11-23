@@ -175,3 +175,28 @@ The procedure is the one in [`evaluation-matrix.md`](./evaluation-matrix.md): a 
 
 Consequence for the gap list: items 1 (2-of-2) and 5 (face+haircut wiring) change shape —
 no threshold signing, and the HF must price the venue leg from the account's own equity.
+
+## 9. Acceptance run `UNI-02` (2026-11-23, live mirror) — the finding
+
+The new case (`tools/user-sim/cases/UNI-02-agent-key-spot-order.toml`) ran the whole
+agent-key protocol on the live mirror and produced one clean pass and one **new,
+high-severity finding**:
+
+**What passed.** `agent_setup` end to end: the wallet generated its own agent key
+(`0xc502440b…a539`), `key-setup → ConfirmMpcAgent → POST …/mpc/agent` recorded the account
+(CM `0x87e34104…a119`), and a unified book was created and went **Active** with that key.
+The signed-order client needed one fix (the venue's order action requires `grouping: "na"`),
+now committed. Two case-driven defects were found and fixed by the run itself: the case must
+fund the **gross** pull (amount/0.99), and assertions evaluate at run end.
+
+**The finding.** The Active book's venue account is **empty** — `clearinghouseState`
+accountValue 0, `spotClearinghouseState` balances [], `extraAgents` []. The principal's
+margin-bridge leg never landed, yet the book reads Active with 1 WHYPE escrowed. The close
+correctly refuses (the F-BP-7 guard: "the shortfall is venue cash in transit, not a wallet
+obligation"), so the book cannot be unwound by its owner and the venue leg is not actually
+funded. **An Active status is not proof that capital is on the venue.**
+
+Consequence: the "false Active" family is not closed. The creation's settlement must
+observe the venue deposit the way it observes the CM pull, or the status must not be Active
+until the deposit lands — and the operator's health surface should name a live book whose
+venue account does not back it.
