@@ -3937,3 +3937,47 @@ the escrow close sells into the HyperSwap pool on chain 999, not the HL book. Th
 prior was evidence-based (1-WHYPE quote 2.2 % below oracle; forced sales realised
 13.7–15.5 % on a stale pool). The defect was never the number's calibration; it
 was that the measurement was structurally unable to compete with it.
+
+## 2026-11-23 — the on-chain AMM was a six-day-old snapshot; the mirror now has
+## the arbitrageur a real market has
+
+Chain 999 is an anvil fork **pinned** at 51273700 (2026-11-17) while the chain
+itself is at 51 673 277. The venue half is live (byte-true book); the on-chain
+AMM half was not: measured 08:2xZ, the WHYPE/USDC pool quoted **62.1517 across
+80 s** while the venue mark moved 63.12 → 63.13 — a **1.5 % basis** that does not
+move because nobody trades it. Every escrow sale and every liquidation was priced
+against a snapshot six days old; any strategy could have taken free money from
+the pool.
+
+All three price sources measured side by side: real HL mid **63.0405**, sim mid
+63.0315, venue oracle 63.0855 — the market is right, the pool is stale.
+
+**The mechanism a real market uses is arbitrage, so the mirror got one**
+(`scripts/pool-arb.py` + `scripts/pool-arb.service.example`, host-supervised):
+
+- basis = (venue mark − pool average at 1 USDC) / venue mark, every 30 s;
+- trade only outside a **60 bp** band (2× the 30 bp pool fee), size = the largest
+  ladder step whose simulated average still clears the band, capped at **$10k**;
+- **every swap is `eth_call`-simulated first**; a revert means no transaction;
+- refuses a basis beyond 20 % (a data error, not an opportunity); never touches
+  positions; buys when the pool is cheap, sells when it is dear.
+
+Measured trajectory, WHYPE/USDC:
+
+| step | mark | pool | basis | action |
+|---|---|---|---|---|
+| start | 63.1675 | 62.5289 | **+1.011 %** | 2 000 USDC → 31.78 WHYPE |
+| | 63.1995 | 62.6918 | +0.803 % | |
+| | 63.3015 | 62.6918 | +0.963 % | 5 000 USDC → 79.10 WHYPE |
+| after | 63.2975 | 63.0960 | **+0.318 %** | inside the band — idle |
+
+Both transactions status 1 on chain (0x40cf8186…, 0xa3b558f3…). The pool now
+tracks the market within the fee band, which is what a real AMM does. The
+escrow cost measured earlier (3.62 % on loan 0x1baeb46d) was mostly this
+artifact: with the basis closed, the measured cost falls toward the 30 bp fee.
+
+**What this changes and what it does not.** It makes the on-chain half of the
+mirror live in the only honest way (a participant trading the gap), instead of
+re-pinning the fork — which the anvil driver deliberately refuses because it
+would replace history and strand confirmed settlements. It does not make the
+pool deep: depth is still the seeded liquidity, and a large sale still walks it.

@@ -1,0 +1,18 @@
+# Install as ~/.config/systemd/user/pool-arb.service (host supervisor, beside the
+# chain-1 feed refresher). The key file must hold a funded chain-999 account.
+[Unit]
+Description=Diorama mirror pool arbitrageur (chain-999 AMM vs the live venue mark)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/bartosz/workshop/daloc/Diorama
+Environment=POOL_ARB_KEY_FILE=/home/bartosz/.daloc-keys/pool-arb.key
+ExecStart=/usr/bin/python3 scripts/pool-arb.py --interval 30 --max-usd 10000
+Restart=always
+RestartSec=15
+StandardOutput=append:/tmp/opencode/pool-arb.log
+StandardError=append:/tmp/opencode/pool-arb.log
+
+[Install]
+WantedBy=default.target
