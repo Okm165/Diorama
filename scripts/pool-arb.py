@@ -197,10 +197,21 @@ def tick(args, signer: Signer, chain_id: int) -> int:
     if unit_out <= 0:
         log("quote returned zero — refusing")
         return 1
-    # USDC per WHYPE implied by buying 1 USDC.
-    pool_price = 10**6 / unit_out * 10 ** (18 - 6)
-    basis = (mark - pool_price) / mark
-    log(f"mark {mark:.4f} pool {pool_price:.4f} basis {basis * 100:+.3f}%")
+    # USDC per WHYPE implied by buying 1 USDC (the ask side).
+    ask = 10**6 / unit_out * 10 ** (18 - 6)
+    # And by selling 1 WHYPE (the bid side). The AMM's spread is two fees wide
+    # (measured 2026-11-23: bid 62.715 / ask 63.096 on a 30 bp tier — 0.60 %
+    # round trip). The gap the arbitrageur must close is measured on the **mid**;
+    # using the ask alone over-buys until the ask reaches the mark, leaving the
+    # mid a full fee low.
+    unit_sell = quote_out(WHYPE, USDC, 10**18, signer.address, args.rpc_url)
+    if unit_sell <= 0:
+        log("sell-side quote returned zero — refusing")
+        return 1
+    bid = unit_sell / 1e6
+    mid = (ask + bid) / 2
+    basis = (mark - mid) / mark
+    log(f"mark {mark:.4f} pool bid {bid:.4f} ask {ask:.4f} mid {mid:.4f} basis {basis * 100:+.3f}%")
     if abs(basis) > args.disbelief:
         log(f"|basis| {abs(basis) * 100:.1f}% exceeds the disbelief bound — refusing to trade")
         return 1

@@ -3988,12 +3988,17 @@ After the keeper ran (2 swaps, both status 1), the loan's priced exit moved
 **4.7865 % → 3.617 % (probe fix) → 3.152 %** as the pool basis closed. The pool
 now sits 0.33–0.43 % below the mark and the keeper idles inside its 60 bp band.
 
-**The remaining 3.15 % is not yet decomposed, and one measurement disagrees with
-another — stated rather than smoothed:** the indexer's stored WHYPE→USDC rate
-(a 10-WHYPE probe, refreshed 1 s earlier) implies **62.69 USDC/WHYPE**, while a
-direct 1-whype quoter call at the same minute reads **63.10**. A 0.65 %
-disagreement between two reads of the same pool is either (a) the fee/size
-convention of the stored `rate_wad` (a 10-unit average net of the 30 bp fee),
-or (b) a second pool/route. Until that is settled, the escrow cost carries an
-unexplained ~0.6 %, and the next step is to instrument the three terms — mark,
-sell rate, fee — against one position and print them together.
+**Correction, measured:** the two numbers that looked like a disagreement are the
+pool's **bid and ask**, not two reads of one price. Same minute, same pool:
+`1 WHYPE -> 62.7154 USDC` (bid), `1 USDC -> 0.015849 WHYPE` i.e. **63.0960**
+(ask), `10 WHYPE -> 62.6926` average. The spread is **0.60 %** — two 30 bp fees,
+exactly what a 30 bp tier charges. The arbitrageur's first version measured the
+ask against the mark, which over-bought until the *ask* reached it and left the
+mid a full fee low. It now measures the **mid** for the gap and trades only when
+one *side* clears the band — because the spread itself is not arbitrageable.
+Band tightened to **40 bp** (fee 30 + 10 for gas/safety).
+
+So the escrow cost for a 2-WHYPE sale should read ~1 % (mark vs the bid), and the
+operator still reports **3.15 %**. The residual ~2 % is **not decomposed** and is
+the open item: instrument the three terms (mark, sell rate, fee) for one position
+and print them together before trusting the number.
