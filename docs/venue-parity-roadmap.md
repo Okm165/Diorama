@@ -4417,3 +4417,32 @@ Findings:
   (`meta`/`spotMeta` answer, full token table) and `POST :31090/exchange` (422 on an empty
   body — the route exists and validates), control plane on `:31091`. The client's "no order
   path" remains a **publication** gap (tailnet), not an absence.
+
+## 2026-11-23 — spot: what the venue exports, and the four design questions it leaves open
+
+**What exists and is verified.** The venue exports the full trading surface on the info
+port: `POST /info` (every real info type — `meta`, `spotMeta`, `spotClearinghouseState`,
+`frontendOpenOrders`, …), `POST /exchange` (orders, cancels, `usdClassTransfer` refused
+via API and allowed as CoreWriter action 7, `agentSendAsset`, `sendAsset`), and `/ws`.
+The drills hold: one account on perp + HIP-3 + spot at once with exact PnL identities, the
+GTC remainder resting and filling as maker at 4 bp, the hold releasing on fill, trigger
+vocabulary and one-oid semantics matched to the real venue. **Exposing capital to spot and
+perps per user is therefore possible today** — what is missing is publication of these
+ports beyond the cluster (host-side) and four design decisions:
+
+1. **Spot valuation in the unified HF.** The real venue counts non-USDC spot holdings
+   toward account value. Do we take face value or haircut non-USDC spot when folding a
+   unified portfolio's collateral? This changes HF math for any spot-funded book and is
+   currently unspecified — the operator folds venue *USDC* equity only.
+2. **`usdClassTransfer` for unified accounts.** Venue-faithful (allow via CoreWriter
+   action 7, as the real venue does) or API-refused (current mirror default)? The refusal
+   protects the close's class bookkeeping; the allowance is parity.
+3. **Spot L1 (native HyperEVM spot)**: is it in pre-launch scope at all? It has never been
+   run end to end; if it is out of scope, say so in the product surface so nobody drills it.
+4. **Who may fund a spot balance.** `agentSendAsset` moves funds between an account's own
+   wallets; the borrower's wallet funding the *agent's* spot class directly is a different
+   lane with different custody consequences. The drills used the first; the second is
+   owner-initiated and currently unexercised.
+
+These are product decisions, not defects; the mirror implements a defensible default for
+each and the roadmap records which.
