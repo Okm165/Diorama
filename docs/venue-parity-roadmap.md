@@ -4011,3 +4011,49 @@ The three-term decomposition, stated once: **mark 63.27 (Chainlink = venue mid
 63.24, feed fresh, age 0) − sale at the pool's bid 62.69 → 0.92 %**, plus a
 ~0.2 % route term, all inside a −2.05 % stress shock that is deliberate, not
 drift.
+
+## 2026-11-23 — client retest: the exchange-API gaps, sorted into fixed / config / product
+
+A client retest of the tailnet mirror reported seven items. Two were gateway
+defects with a single cause each and are fixed and rolled
+(`local-20261123-9393b971`):
+
+1. **An unexecutable capital path answered as an outage.** `POST /v1/borrow/quote`
+   with xANT (venue LTV 0) returned **HTTP 502, code -3000** with
+   `LF venue LTV read failed: path out of V1: …`. `lf_venue_ltv_cap` already
+   returned the typed `-4027` refusal; the quote path flattened it into
+   `QuoteFailure::Upstream`. The quote vocabulary now carries `PathOutOfV1`, the
+   refusal keeps its row, and `analyze` skips the pair as a pair refusal rather
+   than reporting an outage. Measured after the roll: **HTTP 422, code -4027**,
+   message unchanged.
+2. **A Borrow book's draw refusal named simple margin.** One string served every
+   non-drawable regime. It now names the book's own regime (`Borrower`: principal
+   was disbursed as cash, no margin agent; `Simple`: owner-controlled agent, no
+   venue deposit).
+
+The rest are not gateway bugs and are stated here so they stop being re-reported
+as such:
+
+- **No order door on the gateway.** The simulator's `/info` and `/exchange` live
+  on the venue service (`127.0.0.1:31090` in-cluster; `venue-sim` in the
+  `diorama-venue` namespace), not behind `daloc-1`. The gateway has no order
+  routes by design — it is the lending API, not the venue. A client that wants to
+  trade the mirror points at the venue host, exactly as it would point at
+  `api.hyperliquid.xyz` on mainnet. The remaining gap is **publication** (a
+  tailnet route for `31090`), not an API surface.
+- **A unified account is created by its MPC key, not by a POST.** `GET
+  /v1/me/prime/unified/{ref}` 404s until the 2-of-2 keygen completes;
+  `POST /v1/me/prime/unified/{ref}` was never a route. The wallet-side driver
+  exists (`tools/user-sim mpc setup`), but it refuses under `--dry-run` and the
+  OpenAPI text still points at an out-of-band browser. That is a documentation
+  and tooling gap, not a missing endpoint.
+- **`PendingCloseUnwind` is the close path's zero-amount instruction.** Decoded
+  `InstructionFailed(0, ZeroAmount())`: instruction 0 is a residual venue recall
+  or a repay after the debt was already burned. A close must not emit a
+  zero-amount instruction; that is the root cause to fix, not the restart.
+- **Unified loan GET nulls `outstanding_principal_wei` / `accrued_interest_wei` /
+  `debt_at_close_wei`.** The values exist on the portfolio and on `total_debt_wei`;
+  the loan projection does not fill them for the unified flavour.
+- **Wallet-level `venue-position-state` shows a $1e6 stub.** That is the
+  simulated *wallet* account, not the margin agent; the agent address is the one
+  to read.
