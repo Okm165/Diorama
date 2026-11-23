@@ -4313,3 +4313,34 @@ investment product that **cannot produce a return**: the clock stops at
 maturity, the realization requires a close that either is not triggered or is
 broken, and the largest exposure is the vault lending to itself. That is the
 single clearest thing a beta mirror can tell us before launch.
+
+## 2026-11-23 — the Unified account is keyed by one owner-confirmed agent key
+
+Root cause of "no client can open a Unified account": the mock regime derived an
+agent key nobody held (`keccak("daloc-mpc-mock-v1" || portfolio_id)`), and the
+account record was written only when the borrower **was** the underwriter's own
+quote signer (`borrower == signer_eoa`, the "one-key mirror regime"). Every
+external wallet's Unified quote therefore carried no agent registration and its
+creation proof could not call `registerAgentWallet`.
+
+Replaced with the simple protocol, no backwards compatibility:
+
+- `GET …/mpc/key-setup` now also answers the portfolio's **agent wallet** (the
+  quote-keyed backend materializes its deterministic 2-of-2 joint key for the
+  session — idempotent), so the signer can confirm a key it can name.
+- The unified prepare accepts **`agent_confirmation`**, the wallet's
+  `ConfirmMpcAgent(portfolioId, agent)`; the gateway registers the account at
+  prepare through the underwriter's new `POST /v1/mpc/agent`, which verifies the
+  confirmation against the signer, materializes the same key, and records the
+  account. Both Phase-2 registration signatures — the owner's confirmation and
+  the underwriter's `AttestMpcAgent` — travel with the quote.
+- The quote reads the recorded registration in **both** regimes (one code path,
+  the quote-signer equality hack deleted), and a unified intent with no record
+  is refused by name at quote time.
+- Scopes stay where the stake is: the borrower signs its key and its own EIP-712
+  intents; the underwriter holds the other share and attests/cosigns; gateway
+  and operator are proxies that keep no key copy.
+
+Client flow is now: `key-setup` (read agent) → sign `ConfirmMpcAgent` → quote
+with `agent_confirmation` → confirm → Active. The old 2-of-2 relay ceremony
+remains for the interactive backend only.
