@@ -3754,3 +3754,31 @@ auditable. For strategy-runtime representativeness this is the correct
 trade-off (the mirror must stay a reader of the market); a strategy that needs
 to price its own footprint must ask for the move explicitly, and its result is
 then a scenario, not a claim about the venue's reaction.
+
+## 2026-11-23 — spot GTC remainder (RestCarry on spot): verified live, with the
+## fee schedule and the hold arithmetic
+
+The untried lane was a spot order that **does not fully fill**. Drilled on
+`PURR/USDC` against the mirrored live book, one disposable account, then cleared:
+
+1. Non-crossing GTC 2 000 @ 0.073224 (book ask 0.073238): rests, `openOrders`
+   serves `sz 2000.0 / origSz 2000.0`, USDC hold **146.448** = 2000 × price, exact.
+2. Taker 1 800 @ 0.073240: walked **two** levels (`consumed` 1 289 @ 0.073238 +
+   511 @ 0.073239, avg 0.07323828), `crossed: true`, fee **1.26 PURR** = 7 bp of
+   notional charged **in the received token**.
+3. Taker 84 626 @ 0.073239 (top level held 84 426): filled 84 426, **remainder
+   rested**: `status: open`, `sz 200.0`, `origSz 84626.0`, hold re-derived from
+   the remainder (14.648 = 200 × price) — `RestCarry` on spot behaves exactly as
+   the perp path.
+4. The remainder then **filled passively** at its own resting price when the book
+   came to it: fill row `crossed: false`, 200 @ 0.073239, fee **0.08 PURR** =
+   4 bp (the maker side of the spot schedule) — so the same resting order is a
+   taker on entry and a maker on the remainder, with each slice paying its own
+   side's rate.
+5. Cancelling a still-resting spot order (the 2 000) releases the hold exactly:
+   `hold 0.0` after, USDC intact.
+
+Two refusals seen and both correct: a cancel of the already-filled remainder
+answers `Order was never placed, already canceled, or filled.`, and an
+over-sized cross is refused for insufficient balance rather than partially
+reserved. Account cleared (`removed: true`, balances `[]`) at the end.
