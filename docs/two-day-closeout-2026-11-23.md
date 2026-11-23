@@ -190,12 +190,20 @@ contract**. Measured on `0xc9d9A34D…236d`:
 Two real blockers remain:
 
 1. **`extraAgents` is `[]` — the key is registered in DALOC but not at the venue.**
-   The venue bridge never received the `addApiWallet` CoreWriter action for this
-   account (zero mentions in the venue's log; it *does* see the account's other
-   CoreWriter actions). The mirror's deployed `UnifiedMarginAgent` is one contract
-   epoch behind the source; its `registerAgentWallet` must be checked for the
-   `CoreWriterLib.addApiWallet` call, and the venue bridge for a silent drop. This is
-   the same contract-epoch family as idx29.
+   **Two layers, both fixed in source 2026-11-23 (monorepo `6228f68c`, Diorama
+   `3ae91da`), epoch/roll pending:**
+   - *The read surface was broken too.* The sim's `extraAgents` read answered a fixed
+     `[]` for every simulated account while holding the agent in its own state (it
+     recovered the agent's signatures). The read now serves the account's own
+     registered wallets in the real shape — without it, the follow-up's read-back
+     could never succeed even when the registration landed.
+   - *The registration action never arrived.* The creation batch's `addApiWallet` is
+     refused core-side on the fresh account — the same race `setUnifiedAccount`
+     repairs. The contract now keeps name → confirmed agent and ships a
+     permissionless, idempotent `sendAgentRegistration()` (frozen-refused, revoked
+     names cleared, so a replay cannot resurrect a revoked key); the keeper's
+     follow-up monitor sends both repairs and clears the durable row only when the
+     venue lists the agent in `extraAgents`.
 
 2. ~~**The close's bridge leg is short by exactly 1 USDC.**~~ **RESOLVED 14:58Z, end to
    end** (monorepo `0331e459`). The bill was **1 USDC activation *plus* the Core→EVM gas
