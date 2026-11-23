@@ -4196,3 +4196,36 @@ cleared. Every number from the venue's own surfaces:
 - Hygiene: negative deals dispose to exactly `0.0`, `clear_account` removes the
   account; a leftover position from a prior drill was found first and flattened
   before the attributed run.
+
+## 2026-11-23 — the capital stack decomposed: the loan leg is genuine, the
+## trading leg is minted, and the depositor lane now has a real wallet
+
+Prompted by "no tricks in fund management". Measured instead of assumed:
+
+- **Loan capital is already protocol capital, not `/control/deal`.** Every
+  `positions` row in the operator DB reads `capital_source = VaultFunded` with a
+  real underwriter address; the vault reports `total_exposure = 5 000` against
+  the one open VaultFunded book. So the *lending* stack (depositor → shares →
+  vault idle → `deployCapital` → position) is genuine accounting. My earlier
+  blanket "every drill is minted" was **too broad** — corrected here.
+- **The depositor lane was exercised by a fresh wallet for the first time.**
+  25 000 USDC transferred to a new account, `approve` + `deposit(20 000)` on the
+  listed vault `0xca58…`, 5 000 withdrawn, then the rest withdrawn and the
+  wallet swept to zero. Chain: vault USDC 94 949.49 → 114 949.49 → 94 949.49,
+  `Deposited` event emitted by the LP ledger, and the published surface
+  `/v1/strategies` moved **nav 99 949.494949 → 119 949.494949** at the next
+  sample, then back. Two honest limits found on the way: the sampler is a
+  **300 s** cadence, so a depositor's own money is invisible for up to five
+  minutes; and a first `deposit` **out of gas** at 200 000 (needs ~204 000)
+  reverts with no reason on the wire — integrators must not size gas from a
+  prior deposit.
+- **The remaining minted link is the *trading* account.** Strategy books are
+  funded with `/control/deal` on the venue; in production a borrower funds that
+  account from the loan principal through the bridge (`usdClassTransfer` /
+  `sendAsset` — both drilled). Closing that link is what makes a full
+  loan → trade → repay cycle genuine end to end.
+- The codeless-vault latch (INV-2026-11-18-004) is **per vault**, not global:
+  eight registry addresses retired by the epoch re-pin still get probed, and the
+  three live vaults kept sampling on their 5-minute cadence throughout. The
+  client list shows only the three live vaults — so this is registry debt, not a
+  client-facing defect.
