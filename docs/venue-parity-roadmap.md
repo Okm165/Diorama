@@ -3998,7 +3998,16 @@ mid a full fee low. It now measures the **mid** for the gap and trades only when
 one *side* clears the band — because the spread itself is not arbitrageable.
 Band tightened to **40 bp** (fee 30 + 10 for gas/safety).
 
-So the escrow cost for a 2-WHYPE sale should read ~1 % (mark vs the bid), and the
-operator still reports **3.15 %**. The residual ~2 % is **not decomposed** and is
-the open item: instrument the three terms (mark, sell rate, fee) for one position
-and print them together before trusting the number.
+**The "residual ~2 %" was my misreading, not a defect.** `escrow_realizable_usd`
+is a **scenario-stressed** value:
+`escrow_realizable = escrow × (1 + spot_shock) × (1 − close_cost)` (plus
+transport). The live row's scenario is `alpha 0.99 / spot −2.05 % / basis
++0.364 % / jump +0.5 %`. So 133.13055 × 0.9795 = 130.40 after the 1-in-100 spot
+shock, and 128.93 after the close cost — an implied close cost of **~1.1 %**,
+which is the bid-vs-mark 0.92 % plus the route's small size term. The priced
+exit is honest; I had compared a stressed column against a base cost.
+
+The three-term decomposition, stated once: **mark 63.27 (Chainlink = venue mid
+63.24, feed fresh, age 0) − sale at the pool's bid 62.69 → 0.92 %**, plus a
+~0.2 % route term, all inside a −2.05 % stress shock that is deliberate, not
+drift.
