@@ -147,3 +147,31 @@ The procedure is the one in [`evaluation-matrix.md`](./evaluation-matrix.md): a 
 9. **Cross-chain e2e** on the current generation.
 10. **API honesty**: Unified GET nulls, xANT 4xx, draw wording, `mpc_backend` off the public surface.
 11. **idx29 contract epoch** (debt 0, 10.1 WHYPE locked) — waits the next contract deploy.
+
+---
+
+## 8. Owner rulings at close-out (2026-11-23)
+
+1. **No MPC dependency.** The account's agent key is one key the owner (or the vault's
+   curator) generates and holds. The 2-of-2 experiment was reverted; no threshold
+   ceremony, relay or cosigning exists in the path.
+2. **Liquidation does not need that key.** `UnifiedMarginAgent` is the HyperCore account:
+   the ProofExecutor calls `setFrozen` → `revokeAgentWallets` (every tracked name and the
+   supplied name re-pointed at `DEAD_ADDRESS` via `addApiWallet`) → `cancelAllOrders` →
+   `closeAllPositions` (reduce-only IOC through CoreWriter, executed by the contract, so
+   **no ECDSA agent signature exists anywhere in the unwind**) → `recallFundsFromCore` /
+   `recallAllFromCore` → `push` / `pushAll` to the pinned PE → flash repaid. Every arm is
+   `onlyProofExecutor`. Realized PnL lands in the account's USDC and is part of the unwind.
+   The owner has no arbitrary outflow; residue needs the proof-gated claim path.
+3. **Perps on spot-funded margin are allowed.** The unified pool's spot-class USDC margins
+   perps (`spot_funded_margin`); `usdClassTransfer` is refused on unified accounts by
+   design. The earlier "perp is blocked" reading is superseded by this ruling; the live
+   drill still has to show it.
+4. **Flatten at maturity**, even without a breach: reduce-only IOC on every open venue
+   position so the debt is repaid from realized PnL, not paper marks.
+5. **Delete MPC legacy everywhere**: crate, route names, DTOs, migrations, docs. The
+   identity gate becomes the owner's single confirmation; the underwriter attestation is
+   removed with the next contract epoch.
+
+Consequence for the gap list: items 1 (2-of-2) and 5 (face+haircut wiring) change shape —
+no threshold signing, and the HF must price the venue leg from the account's own equity.
