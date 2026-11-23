@@ -176,27 +176,35 @@ The procedure is the one in [`evaluation-matrix.md`](./evaluation-matrix.md): a 
 Consequence for the gap list: items 1 (2-of-2) and 5 (face+haircut wiring) change shape —
 no threshold signing, and the HF must price the venue leg from the account's own equity.
 
-## 9. Acceptance run `UNI-02` (2026-11-23, live mirror) — the finding
+## 9. Acceptance run `UNI-02` (2026-11-23, live mirror) — corrected findings
 
-The new case (`tools/user-sim/cases/UNI-02-agent-key-spot-order.toml`) ran the whole
-agent-key protocol on the live mirror and produced one clean pass and one **new,
-high-severity finding**:
+The case ran the whole agent-key protocol on the live mirror. One correction to this
+file's first reading: the venue account was **not** empty — the earlier measurement
+queried the *agent wallet* address, but the HyperCore account is the **margin agent
+contract**. Measured on `0xc9d9A34D…236d`:
 
-**What passed.** `agent_setup` end to end: the wallet generated its own agent key
-(`0xc502440b…a539`), `key-setup → ConfirmMpcAgent → POST …/mpc/agent` recorded the account
-(CM `0x87e34104…a119`), and a unified book was created and went **Active** with that key.
-The signed-order client needed one fix (the venue's order action requires `grouping: "na"`),
-now committed. Two case-driven defects were found and fixed by the run itself: the case must
-fund the **gross** pull (amount/0.99), and assertions evaluate at run end.
+- **The principal landed.** Spot class holds **28.17 USDC**; the perp class is 0 —
+  exactly the unified one-pool (`spot_funded_margin`) semantics.
+- The agent key is registered **in DALOC** (`AgentKeyRegistered`, status `Registered`).
 
-**The finding.** The Active book's venue account is **empty** — `clearinghouseState`
-accountValue 0, `spotClearinghouseState` balances [], `extraAgents` []. The principal's
-margin-bridge leg never landed, yet the book reads Active with 1 WHYPE escrowed. The close
-correctly refuses (the F-BP-7 guard: "the shortfall is venue cash in transit, not a wallet
-obligation"), so the book cannot be unwound by its owner and the venue leg is not actually
-funded. **An Active status is not proof that capital is on the venue.**
+Two real blockers remain:
 
-Consequence: the "false Active" family is not closed. The creation's settlement must
-observe the venue deposit the way it observes the CM pull, or the status must not be Active
-until the deposit lands — and the operator's health surface should name a live book whose
-venue account does not back it.
+1. **`extraAgents` is `[]` — the key is registered in DALOC but not at the venue.**
+   The venue bridge never received the `addApiWallet` CoreWriter action for this
+   account (zero mentions in the venue's log; it *does* see the account's other
+   CoreWriter actions). The mirror's deployed `UnifiedMarginAgent` is one contract
+   epoch behind the source; its `registerAgentWallet` must be checked for the
+   `CoreWriterLib.addApiWallet` call, and the venue bridge for a silent drop. This is
+   the same contract-epoch family as idx29.
+
+2. **The close's bridge leg is short by exactly 1 USDC — the HyperCore account
+   activation fee.** The venue refuses the recall: `29.173161 USDC is needed (the
+   amount and the fees) and 28.173161 is free`. The composed close recall carries the
+   amount but not the activation fee; `recallFromCore(sources, feeReserveWei)` exists
+   for exactly this and the close prep must use it (or `recallAllFromCore` must hold
+   the fee back). This is the same dust family as idx28's coupon gap, with a named,
+   fixable figure.
+
+Also fixed by the run: the venue's order action requires `grouping: "na"` (the
+signed-order client omitted it), and a case must fund the **gross** creation pull
+(`amount/0.99`).
