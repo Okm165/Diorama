@@ -4088,3 +4088,23 @@ Measured, not assumed:
   pairwise correlations are refused fail-closed by design. The remedy is a
   backfill of the pre-pin series (labelled `block_backfill`, as the other
   calibrated assets already are), not a relaxed floor.
+
+### Follow-up: why wstETH is the one asset below the floor (measured)
+
+The boot backfill starts **6 feeds** (`feed_count: 6`, 09:32:27) and the stored
+`block_backfill` series are:
+
+| asset | backfill hours | oldest |
+|---|---|---|
+| WHYPE (999) / USDC (999/1) | **854–878** | 2026-09-10 |
+| USDT (1) | 8 | 2026-09-17 |
+| WETH (1) / WBTC (1) | **none** — their history feed equals the live feed, so the aggregator serves no archive rounds |
+| wstETH (1) | **not in the backfill set at all** |
+
+So the shortfall is not a stalled feed and not a bug in the coverage query: only
+the assets with a seeded/archive series have deep history. wstETH accumulates
+97 hourly buckets from live polling since the 2026-11-15 re-pin and reaches the
+168-hour floor on its own around **2026-11-30**; WETH/WBTC likewise depend on
+live accumulation. Until then their pairwise ρ is refused fail-closed — correct
+behaviour on a genuinely short sample, and exactly the kind of gap that must be
+named rather than papered over with a lowered floor.
