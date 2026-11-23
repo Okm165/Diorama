@@ -1,0 +1,149 @@
+# DALOC — two-day close-out (2026-11-22 → 2026-11-23)
+
+Companion to [`48h-production-test-2026-11-23.md`](./48h-production-test-2026-11-23.md) and
+[`evaluation-matrix.md`](./evaluation-matrix.md). This file is the verdict on the two days:
+what changed in the product, what the mirror actually proves, which assumptions were wrong, and
+what is still unmeasured.
+
+Every figure below is read from the live mirror (operator DB / `/health`) or from a named
+commit; nothing is inferred.
+
+---
+
+## 0. State at close-out
+
+- Live generation `local-20261123-93dc3ef6`: healthy, `dry_run=true`, `environment_class=mirror`,
+  all dependencies healthy, `venue_info: ok`, 12 816 price events ingested, 0 advisories.
+- Generation `local-20261123-43302a64` (single-key agent, signed-order client, venue door):
+  images built, roll in progress at the time of writing.
+- Operator DB: **404 positions** — 332 Closed, 46 Failed, 10 Liquidated, 10 Cancelled,
+  **6 Active**, of which **5 are past maturity**. 290 coupons issued.
+  368 intents `Matched`, 47 `Expired`. 10 enforcement settlements.
+- Agent-key state: 95 `Registered`, 18 `Pending`, 1 `Revoked` (290 legacy rows predate the column).
+- Risk engine: 8 551 calibration runs.
+
+## 1. What the product gained
+
+| Change | Commit / evidence | Why it matters |
+|---|---|---|
+| Venue door published on `GET /v1/config` (`venue.info_url`, `venue.exchange_url`) | `2773af4a` | The order door was never missing; it was undiscoverable. Clients were probing the gateway host, which has no order route by design. |
+| One signed venue-order client in `tools/user-sim` (`venue-order --agent-key-file`) | `43302a64` | Anyone can copy the contract: frame → digest → sign → post without `user`. |
+| One venue signature abstraction (`preimage → digest → recover`) | `crates/daloc-mpc/src/venue.rs` | Per-venue framing lives once; a second venue changes nothing above it. |
+| Real user-managed agent key: `key-setup → ConfirmMpcAgent → POST …/mpc/agent` | `b6988622` | The mock key nobody held is gone; the underwriter verifies by recovery and attests. |
+| False-breach fix: a venue tick older than the book's status start is refused | `7ff2dea4` | A solvent book is no longer frozen at birth. |
+| Spot IOC no-match returns the venue's own strings | Diorama `c626df0` | Parity, not an internal state leak. |
+| `top-up-quote.total_pull_wei`, `requote`, `venue-position-state` | `2773af4a`, earlier | Integrator truth: the quoted pull matches the chain pull exactly. |
+| 2-of-2 relay estate deleted (cait-sith service, wasm, backends, `/v1/mpc/advance`, backups, `MPC_BACKEND`) | `b6988622` | Removed a service that no client had ever driven successfully. **The threshold primitive itself is still wanted — see §5.** |
+
+## 2. What the mirror actually proves
+
+| Claim | Verdict | Evidence |
+|---|---|---|
+| Borrow lifecycle (quote → confirm → Active → top-up → resize → close) | **PROVEN** | 14.2 s solo, 35–53 s at 4-way; close ~10 s; every confirm 200 `Matched`; quoted pull == chain pull on 5/5 samples. |
+| Unified lifecycle exists end to end | **PROVEN with a caveat** | External wallet opened at ~13 s, spot fill at `@107`, closed and collateral returned — but the fill used the **keyless devnet envelope** and a mock key. The real-key signed path is what `43302a64` proves. |
+| The venue is byte-true | **PROVEN** | Funding exact on 570 perps; real book-walk slippage; fees 4 bp maker / 7 bp taker in the received token; PnL identity across perp/HIP-3/spot. |
+| Risk inputs are measured | **PROVEN** | σ: WHYPE 5.90 %/day (257 h), WETH 6.73 %/day (715 h); ρ pruned to the instruments. |
+| Enforcement composition | **PROVEN on source, never drilled live** | freeze → revoke → cancel → reduce-only IOC (realizes PnL) → recall → proven push → flash repaid; deficit withheld. No live run with a real venue position. |
+| Economics | **NOT PROVEN** | Interest ever paid: **0.0199 USDC**. LP realized return: **0.000 %**. NAV flat for days. |
+| Market efficiency of our fills | **NOT BUILT** | Per-fill consumption is exact; the cross-fill slippage distribution report does not exist. |
+
+## 3. Assumptions that were wrong
+
+1. **"No order path exists."** Wrong. The venue answers `POST /info` (200, full `spotMeta`) and
+   `POST /exchange` (422 on empty body — validating). Clients were on the wrong host. Fixed by
+   publishing the door, not by building one.
+2. **"A unified book needs `usdClassTransfer` to margin a perp."** Wrong in the direction that
+   matters. The venue serves the unified pool's spot-class USDC as perp margin
+   (`spot_funded_margin`) and **refuses** class transfer on unified accounts by design — one USDC
+   pool. The earlier "perp is blocked" reading was a tooling gap, not a product wall.
+3. **"Mock MPC is an acceptable interim."** Wrong twice: the key was derivable by anyone
+   (`keccak256("daloc-mpc-mock-v1" ‖ portfolio)`), and the venue never learned the agent
+   (`extraAgents = []`). Both are now removed from the path.
+4. **"Closed/`PendingCloseUnwind` books are terminal."** Wrong. An in-flight close interrupted by a
+   redeploy can leave debt burned and collateral locked (`ZeroAmount` on an empty recall). This is
+   code, not a contract epoch: the close must skip a zero-amount recall and resume phase 2 from
+   durable state.
+
+## 4. What was tested vs. never tested (spot gaps)
+
+| Gap | Status | Consequence |
+|---|---|---|
+| Spot **L1** (native HyperEVM) create → fund → trade → withdraw | **NEVER** | No claim of operational. |
+| Perp order on a **unified** book | **NEVER** | The core Unified promise (leg, funding, uPnL as collateral) is unexercised. |
+| Cross-chain lifecycle on the current generation | **PARTIAL** | CCTP lane and recovery tested in parts; a full timed run is missing. |
+| Live liquidation with a **real venue position** | **NEVER** | Composition audited, never drilled end to end. |
+| Funding paid on **our own** position | **NEVER** | Venue funding is exact; our book has never held through a funding tick. |
+| Path-based stress (multi-day trajectory) | **NEVER** | Only point stress. |
+| USDC depeg row | **NEVER** | The vault-vs-vault book sits 3.04 % from an unmodeled depeg. |
+| Book that runs to maturity and **pays interest** | **NEVER** | LP return stays 0.000 %. |
+| Breach → settled timeliness (SLA) | **NOT MEASURED** | No per-liquidation timing on this generation. |
+| Cross-fill market-efficiency report | **NOT BUILT** | No distribution, no weekly calibration output. |
+
+## 5. The key regime: single vs 2-of-2, resolved
+
+Hyperliquid requires one secp256k1 **public** key as the agent. It does not constrain how the
+signature is produced. Therefore the two demands are not alternatives:
+
+- **Threshold ECDSA 2-of-2** with a **single composed public key**: borrower holds share A,
+  underwriter holds share B, the composed key is registered as the margin agent. The venue sees
+  one ordinary signature from one address; the on-chain surface (`ConfirmMpcAgent`,
+  `AttestMpcAgent`, revocation) is unchanged.
+- The traits stay orthogonal and single-site:
+  `VenueSignatureScheme: preimage → digest → recover` (venue framing) and
+  `AgentSigner: agent_address + sign(digest) → (r, s, v)` (custody regime).
+  `LocalKey` and `Threshold2of2` are two `AgentSigner`s; a new venue is one new
+  `VenueSignatureScheme`.
+- Protocol: cait-sith (a real threshold-ECDSA library, not a bespoke construction) with
+  presigning; keygen once, 2-round sign per action, recovery id resolved by matching the
+  recovered address. The underwriter releases its share only after the risk gate approves the
+  digest — the gate lives where the financial stake lives.
+- **Consequence:** with 2-of-2 the borrower cannot trade unilaterally. That is the product
+  trade being requested, not a side effect.
+
+Sequencing is forced by the release mechanics: the roll reading the workspace must finish before
+the tree is edited, or the pinned generation is a mixture. So: land this roll → prove the venue
+door end to end → swap `LocalKey` for `Threshold2of2` behind `AgentSigner` → roll → 2-of-2
+acceptance.
+
+## 6. Financial-soundness procedure and its current readings
+
+The procedure is the one in [`evaluation-matrix.md`](./evaluation-matrix.md): a claim is
+"operational" only with a measured acceptance test that has passed on the current generation.
+
+| Metric | Definition | Reading | Verdict |
+|---|---|---|---|
+| LP realized return | interest actually paid / LP capital, trailing | 0.0199 USDC ever; NAV flat | **0.000 % — failing** |
+| Interest coverage | paid / accrued | 5/6 live books past maturity, accrual frozen | **failing by design** |
+| Capital conservation | inflow = outflow per book (principal, repay, interest, fees, residue) | reconciled per drill | **per book: proven; aggregate: not run** |
+| Liquidation coverage | (recovery + seizure) / (debt + costs) | profitable and loss paths reconcile | **proven in drills, not live** |
+| Restart integrity | no state change across redeploy except by its own proof | closed books survive; in-flight close can wedge | **improving, not proven** |
+| Realized vs paper PnL | uPnL realized by flattening, not just marked | realized on flatten; paper books identified | **partial** |
+| Cost truth | fees, gas, funding at production values | `FACTS_MODE=mock`, `gas_cost: 0`, venue capital minted | **not production-true** |
+
+### Risk-pricing issues still open
+
+- Face-value + haircut for venue PnL in the unified HF is **decided, not wired**.
+- Stress is a point, not a path — no trajectory, no depeg row.
+- wstETH calibration has 97/168 buckets; WETH/WBTC have no archive backfill.
+- Self-lending is allowed and is the largest book — a circularity the risk model does not price.
+- Interest freezes at maturity; there is no penalty and no enforcement of the freeze.
+- xANT is correctly refused (LTV 0 bps) but surfaces as **502 / -3000**, which reads as an outage
+  rather than a clean 4xx rejection.
+- Unified loan GET returns null `outstanding_principal_wei`, `accrued_interest_wei`, and
+  `debt_at_close_wei`; consumers must know to use `total_debt_wei`.
+
+## 7. Ordered gap list
+
+1. **2-of-2 composed key + underwriter gate** behind `AgentSigner` (§5).
+2. **Live acceptance of `43302a64`**: key → unified create → `extraAgents` lists the agent →
+   signed order fills without `user` → uPnL folds → close.
+3. **Unified draw / fund-venue cycle** on a fresh loan.
+4. **Liquidation drill on a real venue position**, then prove the revoked key cannot act.
+5. **Face-value + haircut HF** and **maturity flatten** — without these "PnL is collateral" is unearned.
+6. **Restart-safe close**: skip zero-amount recall; resume phase 2 from durable state.
+7. **Economics**: one book that runs to maturity and pays interest; one perp position that pays
+   funding; then the LP return stops being 0.000 %.
+8. **Stress path + depeg row**; cross-fill slippage distribution report.
+9. **Cross-chain e2e** on the current generation.
+10. **API honesty**: Unified GET nulls, xANT 4xx, draw wording, `mpc_backend` off the public surface.
+11. **idx29 contract epoch** (debt 0, 10.1 WHYPE locked) — waits the next contract deploy.
