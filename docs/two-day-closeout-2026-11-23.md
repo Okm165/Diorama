@@ -329,3 +329,35 @@ Same portfolio, same MA (`0xc9d9A34D…236d`), both arms of the composition exer
 against the live venue — the "false Active"/"wedged close" family is closed at the
 service layer. The contract epoch (registration replay, `sellSpot`, the owner arms, the
 fee reserve, `ConfirmAgent`) remains the one pending deployment.
+
+## 14. The unified liquidation drill — designed, isolated, and blocked by the same epoch
+
+The live liquidation drill for a **unified** book with a real venue position has never
+run (LIQ-01 proved the simple escrow-sale path on 2026-11-20). The drill is now fully
+designed, on the live mirror, with the isolation math done before any mark moved:
+
+- **Target**: a fresh unified book (`0x35893b…9a41`, Active, drawn to capacity —
+  debt 35.818724 USDC on 1 WHYPE escrow + 35.818706 USDC at the venue, the draw's
+  capital bridged to the venue account).
+- **Isolation**: the fleet's weakest WHYPE books breach at a −49.8 % drawdown. The
+  venue leg alone cannot be driven to a loss without a perp position — and placing
+  one needs the venue-side agent registration (the control door checks perp-class
+  margin, not the one-pool; the API lane needs a mapped key). **The same epoch.**
+- **The design once the epoch lands**: a 1× `xyz:TSLA` long on the MA's venue
+  balance (TSLA's mark is isolated from the fleet's HYPE exposure); the venue's own
+  waterfall realizes the loss at ≈ −98 %, leaving a ≈ 0 residual; then a stepped
+  HYPE crash of −45 % (≤ 20 %/round for the 2000 bps ingestion bound) breaches the
+  target at **42.9 %** while the fleet survives to 49.8 %. The enforcement then
+  exercises every arm the deployed epoch already has: freeze → revoke → cancel →
+  close (flat) → recall (the residual) → the escrow sale → the flash repaid, in the
+  loss-mode shape (recovery ≈ 34.5 + residual vs debt 35.8 — a small, honest deficit).
+
+**The economic finding the design surfaced**: an untraded spot-funded venue leg
+**cushions** the book — the unified HF's venue equity is USDC, so a HYPE crash does
+not touch it, and the book's breach drawdown *rises* with untraded venue cash. A
+unified book only becomes breachable through its venue leg once it actually trades —
+which is exactly the leg the epoch's registration unlocks. "PnL as collateral" and
+"PnL as the liquidation's exposure" are the same door.
+
+No marks were moved; the mirror is untouched and healthy. The book `0x35893b…9a41`
+stays live as the drill's ready target.
