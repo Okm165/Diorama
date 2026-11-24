@@ -1243,9 +1243,12 @@ pub(crate) fn available_after_maintenance(
     // **The figure is the venue's identity, built from the served terms:**
     //
     // ```text
-    // available = (spot total − served hold) + Σ_dex marginSummary.accountValue
+    // available = (spot total − served hold) + spot order reserve
+    //             + Σ_dex marginSummary.accountValue
     //             − Σ_dex (crossMaintenanceMarginUsed + Σ isolated marginUsed)
     // ```
+    //
+    // (`served hold − spot order reserve` is the perp part of the hold.)
     //
     // which the consumer gates on and the committed captures close. It is
     // `spot free + Σ ledger + cross unrealized − cross maintenance`: the
@@ -1291,10 +1294,18 @@ pub(crate) fn available_after_maintenance(
         if !collateral.contains(token) {
             continue;
         }
+        // Only the **perp part** of the hold is the overlap with the perp
+        // ledgers. The other part — what the account's resting spot orders
+        // reserve (`entry.hold`) — is in no perp `accountValue`, and the venue
+        // does not deduct it from this figure: measured on the venue
+        // 2026-11-24, four unified accounts with resting spot buys served
+        // `available + maintenance == (total − hold) + Σ limitPx·sz + Σ accountValue`
+        // to 0.0, i.e. `available == total` on an account with only a resting
+        // bid. Subtracting the served hold here made the figure `venue − R`.
         let spot_side = sub(
             entry.total,
-            served_hold(account, feed, entry, *token)?,
-            "spot after hold",
+            unified_hold(account, feed, *token)?,
+            "spot after the perp hold",
         )?;
         let perp = perp_free.get(token).copied().unwrap_or(Decimal::ZERO);
         out.push((*token, add(spot_side, perp, "unified pool")?));
@@ -1540,10 +1551,18 @@ pub(crate) fn spot_bridge_bound(
     if account.mode != UserAbstraction::UnifiedAccount {
         return Ok(None);
     }
-    Ok(available_after_maintenance(account, feed)?
+    // The served figure counts what resting spot orders reserve (the venue's
+    // own identity); a reservation cannot leave the venue, so the bridge bound
+    // takes it off again.
+    let reserved = account
+        .spot
+        .get(&token)
+        .map_or(Decimal::ZERO, |entry| entry.hold);
+    available_after_maintenance(account, feed)?
         .into_iter()
         .find(|(t, _)| *t == token)
-        .map(|(_, available)| available))
+        .map(|(_, available)| sub(available, reserved, "bridge bound after the order reserve"))
+        .transpose()
 }
 
 /// What one dex's perp wallet may send out now: the docs' transfer rule at the
@@ -2357,6 +2376,42 @@ pub(crate) mod tests {
         assert!(same_direction(Decimal::from(2), Decimal::from(3)));
         assert!(same_direction(Decimal::from(-2), Decimal::from(-3)));
         assert!(!same_direction(Decimal::from(2), Decimal::from(-3)));
+    }
+
+    /// A resting spot bid reserves collateral without touching the served
+    /// available figure. Measured on the venue 2026-11-24 (four unified
+    /// accounts with resting spot buys): `available == total` on an account
+    /// with only a resting bid, while the served `hold` rises by the
+    /// reservation. The reservation still cannot leave: the bridge bound is
+    /// `available − reserve`. 250 held, 86.5944 reserved → available 250,
+    /// bridge bound 163.4056.
+    #[test]
+    fn a_resting_spot_bid_is_held_but_not_taken_off_the_available_figure() {
+        let feed = feed_with_meta(&[("BTC", "100.0", "100.0")], meta_with_table("BTC", 10));
+        let mut account = Account {
+            perps: default_perps(Decimal::ZERO, 0),
+            mode: UserAbstraction::UnifiedAccount,
+            ..Account::default()
+        };
+        let entry = spot_entry(
+            &mut account,
+            crate::sim::TokenRef {
+                index: COLLATERAL_TOKEN,
+                coin: "USDC",
+            },
+        );
+        entry.total = "250".parse().unwrap();
+        entry.hold = "86.5944".parse().unwrap();
+        assert_eq!(
+            available_after_maintenance(&account, &feed).unwrap(),
+            vec![(COLLATERAL_TOKEN, "250".parse().unwrap())],
+            "the venue does not deduct a spot order's reserve from available"
+        );
+        assert_eq!(
+            spot_bridge_bound(&account, &feed, COLLATERAL_TOKEN).unwrap(),
+            Some("163.4056".parse().unwrap()),
+            "a reservation cannot be bridged out"
+        );
     }
 
     /// **The unified spot collateral is a separate ledger from the perp
