@@ -222,7 +222,7 @@ spec:
                 --order fifo \
                 --no-mining \
                 --auto-impersonate \
-                --prune-history 10000 \
+                --prune-history 2000 \
                 --transaction-block-keeper 100000 \
                 --state /state/anvil-state.json \
                 --state-interval 900 \
@@ -285,6 +285,15 @@ spec:
             # ceiling (the 2026-11-02 OOM at 16 GiB was the unbounded 1e6
             # transaction keeper, fixed to 10k — re-measure before moving
             # either).
+            #
+            # Measured 2026-11-24: memcg OOM at 41.8 GiB anon-RSS (04:00Z), and
+            # 21 GiB at 93 min after the 09:31 boot — the chain itself dumps to
+            # 2.07 GB, so the growth is the in-memory history: ~1.37 blocks/s ×
+            # `--prune-history 10000` ≈ 2 h of full states at ~2.5 MB each,
+            # which crosses 40 GiB before it plateaus (restart every ~2.4 h,
+            # continuous RPC timeouts in every DALOC service for the hour
+            # before each kill). 2000 states ≈ 24 min of history: the oldest
+            # state read is a proof pin (48 h p95 queue→proof 44 s, max 138 s).
             requests: { cpu: "100m", memory: 16Gi }
             limits: { memory: 40Gi }
       volumes:
