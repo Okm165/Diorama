@@ -267,6 +267,12 @@ fn endpoint_capability_refusal(text: &str) -> bool {
             // the official endpoint. A range refusal is the endpoint's
             // difference, not the call's answer: fail over and cool it.
             || (code == -32602 && needle("invalid block range"))
+            // Measured 2026-11-24: pocket.network also refuses an
+            // address-less filter (`-32602 missing required field 'address'
+            // for log filter`) — the driver's whole-block `logs(n)` read that
+            // every other pool member serves. 30 driver passes in 30 minutes
+            // failed on this answer instead of failing over.
+            || (code == -32602 && needle("missing required field 'address'"))
     }
 
     let trimmed = text.trim_start();
@@ -2247,6 +2253,9 @@ mod tests {
         // members serve — the endpoint's difference, not the call's answer.
         assert!(endpoint_capability_refusal(
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid block range"}}"#
+        ));
+        assert!(endpoint_capability_refusal(
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid argument 0: missing required field 'address' for log filter"}}"#
         ));
         assert!(!endpoint_capability_refusal(
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid params: expected a string"}}"#
