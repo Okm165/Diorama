@@ -21,8 +21,8 @@
 //! chains carry, and the real setters are the measured, working path.
 use crate::error::{Error, Result};
 use crate::transfer::{wait_for_receipt, IMessageTransmitterV2, Wallet};
-use alloy_primitives::{Address, Bytes, U256};
-use alloy_rpc_types_eth::TransactionRequest;
+use alloy_primitives::{Address, B256, Bytes, U256};
+use alloy_rpc_types_eth::{TransactionReceipt, TransactionRequest};
 use alloy_sol_types::SolCall;
 use diorama_anvil::Rpc;
 use std::time::Duration;
@@ -267,7 +267,7 @@ impl Impersonated<'_> {
             .to(self.transmitter)
             .input(input.into());
         let hash = self.rpc.send_transaction(tx).await?;
-        match wait_for_receipt(self.rpc, hash, self.timeout, self.poll).await? {
+        match self.wait_or_mine(hash).await? {
             Some(receipt) if receipt.status() => Ok(()),
             Some(_) => Err(Error::TxReverted {
                 chain: self.chain,
@@ -282,6 +282,51 @@ impl Impersonated<'_> {
             }),
         }
     }
+
+    /// Wait for the receipt; if the chain's head never moved during the whole
+    /// install budget, mine one block and look again.
+    ///
+    /// The devnet's producer is the venue/mainnet engine. During the LAN-source
+    /// outage at 2026-11-23T18:06:46Z the ethereum engine was down and this boot
+    /// install failed with `tx 0x4b144bb0… was not mined within 30s (the chain's
+    /// block producer owns mining)`; every restart re-ran it, so the bridge
+    /// crash-looped 10 times for an outage it could have absorbed by mining one
+    /// empty block itself.
+    ///
+    /// Mining is safe **only** against a head that has not moved for the whole
+    /// budget ([`the_head_never_moved`]). While a producer is alive the head
+    /// advances — 2 s on the venue chain, 12 s on the mirror — so this never
+    /// mines and neither the venue cadence nor the BAL applier's one-block-per-
+    /// source-block mapping is touched. A head that moved but carried no receipt
+    /// is a real send failure and is still reported as one.
+    async fn wait_or_mine(&self, hash: B256) -> Result<Option<TransactionReceipt>> {
+        let before = self.rpc.block_number().await?;
+        if let Some(receipt) = wait_for_receipt(self.rpc, hash, self.timeout, self.poll).await? {
+            return Ok(Some(receipt));
+        }
+        let after = self.rpc.block_number().await?;
+        if !the_head_never_moved(before, after) {
+            return Ok(None);
+        }
+        tracing::warn!(
+            chain = self.chain,
+            %hash,
+            head = after,
+            waited_s = self.timeout.as_secs(),
+            "no block was produced while the attester setter waited — mining one block locally"
+        );
+        self.rpc.anvil_mine(1).await?;
+        wait_for_receipt(self.rpc, hash, self.timeout, self.poll).await
+    }
+}
+
+/// The frozen-head test that permits mining: not one block in the whole budget.
+///
+/// A head that moved at all is a live producer; mining then would add a block
+/// the producer did not author (the mirror's applier mines exactly one block per
+/// applied source block, and the venue engine owns V's production).
+fn the_head_never_moved(before: u64, after: u64) -> bool {
+    before == after
 }
 
 #[cfg(test)]
@@ -330,5 +375,18 @@ mod tests {
         let public = attester.public_key_hex();
         assert_eq!(public.len(), 2 + 130);
         assert!(public.starts_with("0x04"));
+    }
+
+    /// Mining is the dead-producer fallback (see `wait_or_mine`); the guard is
+    /// that the head did not move at all. One block from any producer forbids it.
+    #[test]
+    fn mining_requires_a_head_that_never_moved() {
+        assert!(the_head_never_moved(51_827_000, 51_827_000));
+        assert!(
+            !the_head_never_moved(51_827_000, 51_827_001),
+            "one produced block is proof of a live producer; mining then would add a block \
+             the producer did not author and shift the mirror's one-block-per-source mapping"
+        );
+        assert!(!the_head_never_moved(26_458_000, 26_458_012));
     }
 }
