@@ -1338,3 +1338,62 @@ fn a_full_core_to_evm_transfer_moves_everything_less_the_in_kind_gas() {
         dec("200")
     );
 }
+
+/// **The unified pool identity closes on books the order lane itself built**
+/// (`daloc-client`'s `reconcile_unified` gate): an isolated short on the
+/// default dex and a cross short on `xyz`, both funded from spot after the
+/// unified switch emptied the ledgers, at a moved mark — then the same book
+/// after a round trip back to flat. The isolated short is the measured
+/// `0xc86c` shape: its served hold read 0 and the identity missed by its
+/// isolated `marginUsed`.
+#[test]
+fn order_lane_unified_books_close_the_pool_identity() {
+    use super::account::tests::unified_closure;
+    use super::account::LeverageSetting;
+    use crate::wire::LeverageType;
+    let feed = feed();
+    let sim = Sim::memory();
+    spot(&sim, ME, USDC, "1000");
+    sim.set_mode(ME, UserAbstraction::UnifiedAccount, &feed).unwrap();
+    sim.set_leverage(
+        ME,
+        "ETH",
+        LeverageSetting {
+            mode: LeverageType::Isolated,
+            leverage: 3,
+        },
+        feed.meta_for_lookup("ETH").as_ref(),
+    )
+    .unwrap();
+    let sell = |coin: &str| Order {
+        is_buy: false,
+        ..buy(coin, "1")
+    };
+    sim.order(&feed, ME, &sell("ETH")).unwrap();
+    sim.order(&feed, ME, &sell("xyz:TSLA")).unwrap();
+    let now = crate::now_ms();
+    for (coin, px) in [("ETH", "97"), ("xyz:TSLA", "104")] {
+        feed.put_ctx(coin.into(), crate::wire::test_ctx(px, px), now);
+    }
+    let tolerance = dec("0.000000000001");
+    let c = unified_closure(&account(&sim, ME), &feed);
+    assert!(c.residual.abs() <= tolerance, "open book residual {}", c.residual);
+    assert!((c.whole - c.money).abs() <= tolerance, "{} vs {}", c.whole, c.money);
+    assert!(c.hold > Decimal::ZERO && c.hold <= c.total, "hold {}", c.hold);
+    assert!(c.split_gap <= tolerance, "split gap {}", c.split_gap);
+
+    // Close both at the books' 100: the round trip leaves the fees on the
+    // ledgers, no hold, and the identity still closes.
+    for (coin, px) in [("ETH", "100"), ("xyz:TSLA", "100")] {
+        feed.put_ctx(coin.into(), crate::wire::test_ctx(px, px), now);
+    }
+    for coin in ["ETH", "xyz:TSLA"] {
+        sim.order(&feed, ME, &Order { reduce_only: true, ..buy(coin, "1") }).unwrap();
+    }
+    let flat = account(&sim, ME);
+    assert!(flat.position_dexs().is_empty(), "the round trip is flat");
+    let c = unified_closure(&flat, &feed);
+    assert!(c.residual.abs() <= tolerance, "flat residual {}", c.residual);
+    assert!((c.whole - c.money).abs() <= tolerance);
+    assert_eq!(c.hold, Decimal::ZERO);
+}

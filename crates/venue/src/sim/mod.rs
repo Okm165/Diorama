@@ -48,7 +48,7 @@ pub(crate) mod waterfall;
 use crate::error::{Error, Result};
 use crate::feed::MarketFeed;
 use account::{Account, Accounts, Liquidation};
-use alloy_primitives::{Address, address};
+use alloy_primitives::Address;
 use diorama_devnet::store;
 use diorama_devnet::Shared;
 use metrics::SimMetrics;
@@ -1260,6 +1260,7 @@ pub(crate) fn meta_with_table(coin: &str, max_leverage: u32) -> crate::wire::Met
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::address;
 
     /// A unified account's **sim-level** class transfer applies: this function is
     /// the CoreWriter action 7 path — the margin agent contract's own

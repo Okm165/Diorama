@@ -684,6 +684,11 @@ pub(crate) struct AccountView {
     /// (the figure they have always used); the served `margin_summary` is the
     /// real venue's shape.
     pub(crate) perp_account_value: Decimal,
+    /// The cross leg's own cash-and-pnl figure, without the unified carry
+    /// (the served `cross_margin_summary` adds the dex's spot-held margin).
+    /// The waterfall's cross equity reads this; the spot side supplies the
+    /// held collateral there ([`unified_equity`]).
+    pub(crate) perp_cross_value: Decimal,
     pub cross_margin_summary: MarginSummary,
     pub cross_maintenance_margin_used: Decimal,
     pub withdrawable: Decimal,
@@ -914,10 +919,11 @@ fn assemble(
     // debited, and the served add is what the spot `hold` subtracts from the
     // spot side. The add is **served-only**: `perp_account_value` above keeps
     // the order lane and the waterfall exactly where they were.
-    let served_cash = match account.mode {
-        UserAbstraction::UnifiedAccount => add(cash, held_on_spot, "served spot hold")?,
-        _ => cash,
+    let carry = match account.mode {
+        UserAbstraction::UnifiedAccount => held_on_spot,
+        _ => Decimal::ZERO,
     };
+    let served_cash = add(cash, carry, "served spot hold")?;
     let total_raw = served_cash - totals.cost_basis;
     let account_value = total_raw + totals.signed_value;
     let margin_summary = MarginSummary {
@@ -928,15 +934,27 @@ fn assemble(
     };
     let cross_account_value = perp_account_value - totals.isolated_equity;
     let cross_raw = perp_total_raw - totals.isolated_equity + totals.isolated_signed;
+    // The served cross summary carries the same hold: the venue's own split
+    // is `marginSummary.accountValue == crossMarginSummary.accountValue + Σ
+    // isolated marginUsed` (the committed isolated capture: 5182.630929 =
+    // 506.558763 + 4676.072166, exact; the cross capture serves the two
+    // summaries equal). Carrying the hold into the total alone served a
+    // unified isolated book's cross leg at minus its isolated margin
+    // (measured 2026-11-24: `0xc86c` cross `−3.608214152` — the open debited
+    // a ledger the unified switch had emptied — where the venue keeps the
+    // cross leg at its own cash). Served-only, like the total's add:
+    // `perp_cross_value` keeps the waterfall and `withdrawable` on the
+    // ledger's figure (the spot side already counts the held margin there).
     let cross_margin_summary = MarginSummary {
-        account_value: cross_account_value,
+        account_value: add(cross_account_value, carry, "served cross hold")?,
         total_ntl_pos: totals.cross_notional,
-        total_raw_usd: cross_raw,
+        total_raw_usd: add(cross_raw, carry, "served cross hold")?,
         total_margin_used: totals.cross_margin,
     };
     Ok(AccountView {
         margin_summary,
         perp_account_value,
+        perp_cross_value: cross_account_value,
         cross_margin_summary,
         cross_maintenance_margin_used: totals.cross_maintenance,
         withdrawable: withdrawable_of(cross_account_value, totals)?,
@@ -1211,8 +1229,44 @@ pub(crate) fn available_after_maintenance(
     if account.mode != UserAbstraction::UnifiedAccount {
         return Ok(Vec::new());
     }
-    let mut maintenance: BTreeMap<u32, Decimal> = BTreeMap::new();
-    for dex in account.position_dexs() {
+    // The unified pool is **one**: the perp classes' balances — positive or
+    // negative, a realized loss lives in the perp ledger until a class
+    // transfer sweeps it — are the same USDC the spot entry holds. The
+    // withdrawal bound is the pool, not the spot entry alone, or a negative
+    // perp class leaves money the account does not have withdrawable
+    // (measured 2026-11-23: a −28.41 perp class under a 35.82 spot entry let
+    // the enforcement recall 35.82 and strand the loss on the venue's ledger;
+    // the pool bound delivers 7.41 and the venue ends at zero). The caller's
+    // own `held` term still caps the bridge at what the spot class physically
+    // holds.
+    //
+    // **The figure is the venue's identity, built from the served terms:**
+    //
+    // ```text
+    // available = (spot total − served hold) + Σ_dex marginSummary.accountValue
+    //             − Σ_dex (crossMaintenanceMarginUsed + Σ isolated marginUsed)
+    // ```
+    //
+    // which the consumer gates on and the committed captures close. It is
+    // `spot free + Σ ledger + cross unrealized − cross maintenance`: the
+    // isolated legs' equity is excluded once (it lives on the positions). The
+    // old sum `spot total + Σ ledger − (cross maintenance + Σ isolated
+    // marginUsed)` excluded an isolated margin **twice** (the open had already
+    // debited it from the ledger) and ignored every unrealized pnl, so the
+    // identity missed by `Σ isolated marginUsed + Σ cross uPnL` (measured
+    // 2026-11-24: `0xc86c`'s isolated HYPE short, residual −3.647123333).
+    let mapped = feed.dex_collateral_tokens();
+    let position_dexs = account.position_dexs();
+    let mut perp_free: BTreeMap<u32, Decimal> = BTreeMap::new();
+    for dex in account.dexs_with_activity() {
+        // A dex the feed maps margins against its token; a ledger on a dex the
+        // feed does not list has no known token and is skipped (a position
+        // there still counts, under the token the feed resolves for it).
+        let token = match mapped.iter().find(|(d, _)| *d == dex) {
+            Some((_, token)) => *token,
+            None if position_dexs.contains(&dex) => feed.collateral_token_of(&dex),
+            None => continue,
+        };
         let v = view(account, feed, &dex)?;
         let isolated = v
             .asset_positions
@@ -1221,57 +1275,31 @@ pub(crate) fn available_after_maintenance(
             .try_fold(Decimal::ZERO, |acc, row| {
                 add(acc, row.position.margin_used, ISOLATED_MARGIN)
             })?;
-        let of_dex = add(v.cross_maintenance_margin_used, isolated, "maintenance")?;
-        let token = feed.collateral_token_of(&dex);
-        let total = maintenance.entry(token).or_insert(Decimal::ZERO);
-        *total = add(*total, of_dex, "maintenance")?;
+        let requirement = add(v.cross_maintenance_margin_used, isolated, "maintenance")?;
+        let free = sub(
+            v.margin_summary.account_value,
+            requirement,
+            "perp value after maintenance",
+        )?;
+        let total = perp_free.entry(token).or_insert(Decimal::ZERO);
+        *total = add(*total, free, "unified perp pool")?;
     }
-    let mut collateral: Vec<u32> = feed
-        .dex_collateral_tokens()
-        .into_iter()
-        .map(|(_, token)| token)
-        .collect();
+    let mut collateral: Vec<u32> = mapped.into_iter().map(|(_, token)| token).collect();
     collateral.push(COLLATERAL_TOKEN);
     let mut out = Vec::new();
     for (token, entry) in &account.spot {
         if !collateral.contains(token) {
             continue;
         }
-        let held = maintenance.get(token).copied().unwrap_or(Decimal::ZERO);
-        // The unified pool is **one**: the perp classes' balances — positive or
-        // negative, a realized loss lives in the perp ledger until a class
-        // transfer sweeps it — are the same USDC the spot entry holds. The
-        // withdrawal bound is the pool, not the spot entry alone, or a
-        // negative perp class leaves money the account does not have
-        // withdrawable (measured 2026-11-23: a −28.41 perp class under a
-        // 35.82 spot entry let the enforcement recall 35.82 and strand the
-        // loss on the venue's ledger; the pool bound delivers 7.41 and the
-        // venue ends at zero). The caller's own `held` term still caps the
-        // bridge at what the spot class physically holds.
-        let pool = perp_pool_of_token(account, feed, *token)?;
-        out.push((
-            *token,
-            add(pool, sub(entry.total, held, "available after maintenance")?, "unified pool")?,
-        ));
+        let spot_side = sub(
+            entry.total,
+            served_hold(account, feed, entry, *token)?,
+            "spot after hold",
+        )?;
+        let perp = perp_free.get(token).copied().unwrap_or(Decimal::ZERO);
+        out.push((*token, add(spot_side, perp, "unified pool")?));
     }
     Ok(out)
-}
-
-/// The sum of the perp classes' USDC balances whose collateral token is
-/// `token` — the perp side of the unified pool. Dexes the feed does not map
-/// are skipped (their collateral token is unknown; nothing bounds them here).
-fn perp_pool_of_token(account: &Account, feed: &MarketFeed, token: u32) -> Result<Decimal> {
-    feed.dex_collateral_tokens()
-        .into_iter()
-        .filter(|(_, t)| *t == token)
-        .try_fold(Decimal::ZERO, |acc, (dex, _)| {
-            let balance = account
-                .perps
-                .get(&dex)
-                .map(|ledger| ledger.balance)
-                .unwrap_or(Decimal::ZERO);
-            add(acc, balance, "unified perp pool")
-        })
 }
 
 /// The spot balance of `token` free for margin: total minus hold (zero when
@@ -1400,22 +1428,40 @@ fn spot_margined_dexs(
         .collect()
 }
 
-fn spot_shortfall(account: &Account, feed: &MarketFeed, token: u32, dex: &str) -> Result<Decimal> {
-    if feed.collateral_token_of(dex) != token {
-        return Ok(Decimal::ZERO);
-    }
-    let (mut margin, mut isolated, mut cost) = (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO);
+/// The margin a dex's positions hold and the part of it parked on isolated
+/// legs: `(Σ marginUsed, Σ isolatedMargin)` over the dex's non-flat
+/// positions. The hold rule ([`spot_shortfall`]) and the unified seed's
+/// inversion of it read the same pair.
+pub(crate) fn dex_margin(account: &Account, dex: &str) -> Result<(Decimal, Decimal)> {
+    let (mut margin, mut isolated) = (Decimal::ZERO, Decimal::ZERO);
     for (coin, p) in &account.positions {
         if p.szi.is_zero() || dex_of_coin(coin) != dex {
             continue;
         }
         margin = add(margin, p.margin_used, "dex margin on the token")?;
         isolated = add(isolated, p.isolated_margin, "dex isolated margin")?;
-        cost = add(cost, p.cost_basis()?, "dex cost basis")?;
     }
+    Ok((margin, isolated))
+}
+
+/// The margin a dex's own perp cash does not cover: `margin − max(0, wallet)`
+/// with `wallet = ledger + isolated margin` (an isolated open moves its margin
+/// off the ledger onto the position; it is still the dex's cash).
+///
+/// **Position notional is never cash.** The rule once netted the cost basis
+/// (`wallet − Σ szi·entry`, the dex's `totalRawUsd`): for a short that adds
+/// the sale proceeds, which the venue books against the short's own liability,
+/// so a short's proceeds "covered" its margin and the served hold collapsed to
+/// 0 (measured 2026-11-24: `0xc86c`'s isolated 3x HYPE short served hold `0.0`
+/// beside `marginUsed 3.647123333`); for a long it subtracted the notional and
+/// over-held a margin the ledger's cash already covered.
+fn spot_shortfall(account: &Account, feed: &MarketFeed, token: u32, dex: &str) -> Result<Decimal> {
+    if feed.collateral_token_of(dex) != token {
+        return Ok(Decimal::ZERO);
+    }
+    let (margin, isolated) = dex_margin(account, dex)?;
     let wallet = add(account.perp_balance(dex), isolated, "dex wallet")?;
-    let raw = sub(wallet, cost, "dex wallet raw")?;
-    Ok(sub(margin, raw.max(Decimal::ZERO), "spot-funded margin")?.max(Decimal::ZERO))
+    Ok(sub(margin, wallet.max(Decimal::ZERO), "spot-funded margin")?.max(Decimal::ZERO))
 }
 
 /// The account's free margin for an order: the perp sub-ledger's value, plus a
@@ -1463,7 +1509,7 @@ pub(crate) fn unified_equity(
     dex: &str,
     view: &AccountView,
 ) -> Result<Decimal> {
-    let mut equity = view.cross_margin_summary.account_value;
+    let mut equity = view.perp_cross_value;
     if account.mode == UserAbstraction::UnifiedAccount {
         equity = add(
             equity,
@@ -2217,7 +2263,7 @@ pub(crate) fn ctx_of(feed: &MarketFeed, coin: &str) -> Option<AssetCtx> {
 pub(crate) type Accounts = BTreeMap<Address, Account>;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::sim::{feed_with, feed_with_meta, meta_with, meta_with_table};
 
@@ -2678,6 +2724,265 @@ mod tests {
         );
         // The docs' figure, to the precision of their rounded inputs.
         assert_eq!(liq.round_dp(3), Decimal::new(2_866_269, 3));
+    }
+
+    /// The served terms of a unified account's USDC pool, as the consumer
+    /// reads them (`daloc-client::margin_venue::reconcile_unified`).
+    pub(crate) struct Closure {
+        /// `available + Σ (crossMaintenanceMarginUsed + Σ isolated marginUsed)
+        /// − ((spot total − spot hold) + Σ marginSummary.accountValue)`.
+        pub(crate) residual: Decimal,
+        /// The consumer's whole: `(spot total − spot hold) + Σ accountValue`.
+        pub(crate) whole: Decimal,
+        /// The money: spot total + perp cash (ledgers + isolated margins) + uPnL.
+        pub(crate) money: Decimal,
+        pub(crate) hold: Decimal,
+        pub(crate) total: Decimal,
+        pub(crate) available: Decimal,
+        /// The largest `|accountValue − crossAccountValue − Σ isolated
+        /// marginUsed|` over the dexes (the venue's own summary split).
+        pub(crate) split_gap: Decimal,
+    }
+
+    pub(crate) fn unified_closure(account: &Account, feed: &MarketFeed) -> Closure {
+        let entry = account.spot.get(&COLLATERAL_TOKEN).expect("a USDC entry");
+        let hold = served_hold(account, feed, entry, COLLATERAL_TOKEN).unwrap();
+        let available = available_after_maintenance(account, feed)
+            .unwrap()
+            .into_iter()
+            .find(|(t, _)| *t == COLLATERAL_TOKEN)
+            .expect("a unified account serves the USDC available")
+            .1;
+        let (mut values, mut requirement, mut split_gap) = (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO);
+        let mut money = entry.total;
+        for dex in account.dexs_with_activity() {
+            let s = clearinghouse(account, feed, &dex, 1).unwrap();
+            assert!(identity_holds(&s), "the perp identity on dex `{dex}`");
+            let isolated: Decimal = s
+                .asset_positions
+                .iter()
+                .filter(|r| r.position.leverage.kind == LeverageType::Isolated)
+                .map(|r| r.position.margin_used)
+                .sum();
+            values += s.margin_summary.account_value;
+            requirement += s.cross_maintenance_margin_used + isolated;
+            split_gap = split_gap.max(
+                (s.margin_summary.account_value - s.cross_margin_summary.account_value - isolated).abs(),
+            );
+            money += account.perp_balance(&dex)
+                + s.asset_positions.iter().map(|r| r.position.unrealized_pnl).sum::<Decimal>();
+        }
+        money += account.positions.values().map(|p| p.isolated_margin).sum::<Decimal>();
+        let whole = entry.total - hold + values;
+        Closure {
+            residual: available + requirement - whole,
+            whole,
+            money,
+            hold,
+            total: entry.total,
+            available,
+            split_gap,
+        }
+    }
+
+    /// The default dex (`BTC`, `HYPE`) and a USDC builder dex (`xyz`), each
+    /// coin at its given mark.
+    fn pool_feed(marks: &[(&str, &str)]) -> MarketFeed {
+        let feed = MarketFeed::memory(Vec::new());
+        let now = crate::now_ms();
+        feed.put_meta(crate::sim::meta_of(&[("BTC", 10), ("HYPE", 10)]), now);
+        feed.put_dex_meta("xyz".into(), crate::sim::meta_of(&[("xyz:TSLA", 10)]), now);
+        for (coin, px) in marks {
+            feed.put_ctx((*coin).to_string(), crate::wire::test_ctx(px, px), now);
+        }
+        feed
+    }
+
+    /// A position as the order lane leaves it: margin `|szi|·entry/leverage`,
+    /// parked on the leg (`isolated_margin`) when isolated.
+    fn leg(szi: &str, entry: &str, leverage: LeverageType, value: u32) -> Position {
+        let (szi, entry_px): (Decimal, Decimal) = (szi.parse().unwrap(), entry.parse().unwrap());
+        let margin = szi.abs() * entry_px / Decimal::from(value);
+        Position {
+            szi,
+            entry_px,
+            leverage,
+            leverage_value: value,
+            margin_used: margin,
+            isolated_margin: if leverage == LeverageType::Isolated { margin } else { Decimal::ZERO },
+            funding_all_time: Decimal::ZERO,
+            funding_since_open: Decimal::ZERO,
+            funding_since_change: Decimal::ZERO,
+        }
+    }
+
+    fn unified(spot: &str, ledgers: &[(&str, &str)], legs: Vec<(&str, Position)>) -> Account {
+        let mut account = Account {
+            mode: UserAbstraction::UnifiedAccount,
+            ..Account::default()
+        };
+        for (dex, balance) in ledgers {
+            *account.perp_balance_mut(dex) = balance.parse().unwrap();
+        }
+        for (coin, p) in legs {
+            account.positions.insert(coin.to_string(), p);
+        }
+        spot_entry(
+            &mut account,
+            crate::sim::TokenRef {
+                index: COLLATERAL_TOKEN,
+                coin: "USDC",
+            },
+        )
+        .total = spot.parse().unwrap();
+        account
+    }
+
+    fn assert_closes(name: &str, c: &Closure) {
+        let tolerance = Decimal::new(1, 12);
+        assert!(c.residual.abs() <= tolerance, "{name}: identity residual {}", c.residual);
+        assert!((c.whole - c.money).abs() <= tolerance, "{name}: whole {} vs money {}", c.whole, c.money);
+        assert!(c.hold >= Decimal::ZERO && c.hold <= c.total, "{name}: hold {} outside [0, {}]", c.hold, c.total);
+        assert!(c.split_gap <= tolerance, "{name}: summary split gap {}", c.split_gap);
+    }
+
+    /// **The measured `0xc86c` book (2026-11-24).** A unified account holding
+    /// an isolated 3x HYPE short (`szi −0.17`, entry `62.711`), its ledger
+    /// `−3.608214152` after the isolated open debited a ledger the unified
+    /// switch had emptied, spot USDC `32.28201204`. The sim served hold `0.0`
+    /// (the short's sale proceeds read as perp cash), cross `−3.608214152`,
+    /// and `tokenToAvailableAfterMaintenance` `25.026674554833` — the isolated
+    /// margin excluded twice and so the consumer's identity missing by
+    /// `−3.647123333` on every poll.
+    #[test]
+    fn the_measured_unified_isolated_short_closes_the_pool_identity() {
+        let feed = pool_feed(&[("HYPE", "62.161")]);
+        let account = unified(
+            "32.28201204",
+            &[("", "-3.608214152")],
+            vec![("HYPE", leg("-0.17", "62.711", LeverageType::Isolated, 3))],
+        );
+        let s = clearinghouse(&account, &feed, "", 1).unwrap();
+        let row = &s.asset_positions[0].position;
+        assert_eq!(row.margin_used.round_dp(9), "3.647123333".parse().unwrap(), "the measured row");
+        let c = unified_closure(&account, &feed);
+        assert_closes("0xc86c", &c);
+        let margin = "10.66087".parse::<Decimal>().unwrap() / Decimal::from(3);
+        assert_eq!(c.hold, margin, "the short's whole margin is held on spot, not 0");
+        // Before: 0.038909182 (ledger + isolated equity). Now the held margin too.
+        let unrealized: Decimal = "0.0935".parse().unwrap();
+        assert_eq!(
+            s.margin_summary.account_value.round_dp(18),
+            ("-3.608214152".parse::<Decimal>().unwrap() + margin + unrealized + c.hold).round_dp(18),
+            "the perp summary carries the held margin"
+        );
+        assert_eq!(
+            s.cross_margin_summary.account_value.round_dp(9),
+            "-0.054590819".parse().unwrap(),
+            "the cross leg is the ledger's own debt (funding/fees), not minus the isolated margin"
+        );
+        assert_eq!(
+            c.available.round_dp(12),
+            "28.673797888".parse().unwrap(),
+            "spot + the ledger: the isolated equity leaves once"
+        );
+    }
+
+    /// **A unified cross short** (the cash folded to spot, ledger 0): the
+    /// margin is held on spot — the short's proceeds are its liability, not
+    /// cash — and the cross unrealized pnl is part of the available figure.
+    #[test]
+    fn a_unified_cross_short_holds_its_margin_and_closes_the_pool_identity() {
+        let feed = pool_feed(&[("BTC", "95")]);
+        let account = unified("100", &[], vec![("BTC", leg("-1", "100", LeverageType::Cross, 10))]);
+        let c = unified_closure(&account, &feed);
+        assert_closes("cross short", &c);
+        assert_eq!(c.hold, Decimal::from(10));
+        assert_eq!(c.whole, Decimal::from(105), "spot 100 + uPnL 5");
+        let maintenance = clearinghouse(&account, &feed, "", 1).unwrap().cross_maintenance_margin_used;
+        assert_eq!(c.available, Decimal::from(105) - maintenance);
+    }
+
+    /// Every other measured shape closes too: cross long on positive cash,
+    /// isolated long, a mixed book across the default dex and a USDC builder
+    /// dex, both flat books of the 2026-11-23 measurements, a negative ledger
+    /// under a long, and a hold the spot balance bounds.
+    #[test]
+    fn every_unified_book_shape_closes_the_pool_identity() {
+        for (name, account, feed, hold) in unified_book_shapes() {
+            let c = unified_closure(&account, &feed);
+            assert_closes(name, &c);
+            assert_eq!(c.hold, hold, "{name}: the spot-held margin");
+        }
+        // The flat books' wholes are the measured ones.
+        let flat = unified("25.636991", &[("", "-0.02834862")], vec![]);
+        assert_eq!(unified_closure(&flat, &pool_feed(&[])).whole, "25.60864238".parse().unwrap());
+        let flat = unified("1.27764947", &[("", "0.01456802")], vec![]);
+        assert_eq!(unified_closure(&flat, &pool_feed(&[])).whole, "1.29221749".parse().unwrap());
+    }
+
+    /// The shapes: `(name, account, feed at the marks, expected served hold)`.
+    #[allow(clippy::too_many_lines, reason = "a data table: one row per measured book shape")]
+    fn unified_book_shapes() -> Vec<(&'static str, Account, MarketFeed, Decimal)> {
+        vec![
+            (
+                "cross long, positive cash",
+                unified("100", &[("", "4")], vec![("BTC", leg("1", "100", LeverageType::Cross, 10))]),
+                pool_feed(&[("BTC", "90")]),
+                Decimal::from(6),
+            ),
+            (
+                "isolated long",
+                unified("50", &[("", "-10")], vec![("BTC", leg("1", "100", LeverageType::Isolated, 10))]),
+                pool_feed(&[("BTC", "110")]),
+                Decimal::from(10),
+            ),
+            (
+                "isolated short, cash covers",
+                unified("50", &[("", "30")], vec![("HYPE", leg("-2", "50", LeverageType::Isolated, 5))]),
+                pool_feed(&[("HYPE", "55")]),
+                Decimal::ZERO,
+            ),
+            (
+                "mixed, two dexes",
+                unified(
+                    "500",
+                    &[("", "-15"), ("xyz", "3")],
+                    vec![
+                        ("BTC", leg("1", "100", LeverageType::Cross, 10)),
+                        ("HYPE", leg("-2", "50", LeverageType::Isolated, 5)),
+                        ("xyz:TSLA", leg("-1", "200", LeverageType::Cross, 10)),
+                    ],
+                ),
+                pool_feed(&[("BTC", "105"), ("HYPE", "48"), ("xyz:TSLA", "210")]),
+                // default: 30 margin, wallet 5 → 25; xyz: 20 margin, wallet 3 → 17.
+                Decimal::from(42),
+            ),
+            (
+                "flat after a round trip",
+                unified("25.636991", &[("", "-0.02834862")], vec![]),
+                pool_feed(&[]),
+                Decimal::ZERO,
+            ),
+            (
+                "flat, positive perp cash",
+                unified("1.27764947", &[("", "0.01456802")], vec![]),
+                pool_feed(&[]),
+                Decimal::ZERO,
+            ),
+            (
+                "negative ledger under a long",
+                unified("80", &[("", "-30")], vec![("BTC", leg("2", "100", LeverageType::Cross, 10))]),
+                pool_feed(&[("BTC", "97")]),
+                Decimal::from(20),
+            ),
+            (
+                "hold bounded by the spot balance",
+                unified("2", &[], vec![("BTC", leg("-1", "100", LeverageType::Cross, 10))]),
+                pool_feed(&[("BTC", "100")]),
+                Decimal::from(2),
+            ),
+        ]
     }
 
     #[test]

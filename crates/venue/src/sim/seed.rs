@@ -184,22 +184,32 @@ impl AccountSeed {
             // served summary re-adds it; a **unified** account's served summary
             // also carries the spot-funded margin (the real venue's perp
             // `accountValue` is `hold + unrealized`), but only the margin the
-            // wallet's own cash does not cover. A patch whose `totalRawUsd`
-            // covers its margin funds it from the wallet (the committed `4a`
-            // shape, spot hold 0), so the stored ledger is the named raw; an
-            // isolated unified patch debits the ledger and the served add
-            // restores it. The extra isolated subtraction reproduces the
-            // patch's `totalRawUsd` in both.
-            let margin = match account.mode {
-                UserAbstraction::UnifiedAccount => add(isolated, isolated, "seed isolated margin")?,
-                _ => isolated,
-            };
+            // wallet's own cash does not cover. Either way the served
+            // `totalRawUsd` is the patch's own.
+            //
+            // The unified case inverts the hold rule
+            // (`account::spot_shortfall`: the served raw is `wallet + hold −
+            // cost`, `hold = margin − max(0, wallet)`, `wallet = ledger +
+            // isolated`). The patch names the served raw; the wallet that
+            // serves it is the named cash itself when that cash covers the
+            // dex's margin, else the cash less the spot-held margin. At the
+            // boundary the margin is read as spot-funded (the isolated
+            // seed's own shape). The rule once read "covers" off
+            // `totalRawUsd`, which counts a short's sale proceeds as cash.
             let cost = cost_basis_total(account, dex)?;
-            let perp = add(
-                sub(summary.total_raw_usd, margin, "seed perp raw")?,
-                cost,
-                "seed balance",
-            )?;
+            let perp = match account.mode {
+                UserAbstraction::UnifiedAccount => {
+                    let (margin, _) = crate::sim::account::dex_margin(account, dex)?;
+                    let target = add(summary.total_raw_usd, cost, "seed perp cash")?;
+                    let wallet = unified_seed_wallet(target, margin, seed_spot_bound(account, dex))?;
+                    sub(wallet, isolated, "seed balance")?
+                }
+                _ => add(
+                    sub(summary.total_raw_usd, isolated, "seed perp raw")?,
+                    cost,
+                    "seed balance",
+                )?,
+            };
             let ledger = account.ledger_mut(dex);
             ledger.balance = perp;
             ledger.funded_at_ms = clock;
@@ -252,6 +262,44 @@ impl AccountSeed {
         }
         Ok(())
     }
+}
+
+/// The dex wallet (`ledger + isolated margin`) whose served raw is the
+/// patch's: solve `wallet + hold(wallet) = target` (`target = totalRawUsd +
+/// Σ szi·entry`) for the hold rule `hold = min(max(0, margin − max(0,
+/// wallet)), bound)`. The left side is continuous and non-decreasing in the
+/// wallet, flat only at `target == margin` (where any wallet in
+/// `[margin − bound, margin]` serves it); the flat stretch resolves to its
+/// spot-funded end, the isolated seed's own shape.
+fn unified_seed_wallet(target: Decimal, margin: Decimal, bound: Option<Decimal>) -> Result<Decimal> {
+    if target > margin {
+        return Ok(target);
+    }
+    let held = bound.map_or(margin, |b| margin.min(b));
+    match bound {
+        // Part of the margin is held on spot (all the bound allows), the rest
+        // is the wallet's own cash.
+        Some(b) if target > held => sub(target, b, "seed spot-held margin"),
+        _ => sub(target, held, "seed spot-held margin"),
+    }
+}
+
+/// The spot balance that may hold a dex's margin in the seed's inversion: the
+/// default dex's USDC free of its resting orders (that dex is allocated first,
+/// `account::spot_funded_margin`). Modeled: a builder dex's collateral token
+/// and allocation order need the feed, which a patch does not carry, so its
+/// hold is read as unbounded (a hold the spot balance bounds then serves the
+/// bounded figure, not the patch's).
+fn seed_spot_bound(account: &Account, dex: &str) -> Option<Decimal> {
+    if !dex.is_empty() {
+        return None;
+    }
+    Some(
+        account
+            .spot
+            .get(&crate::sim::account::COLLATERAL_TOKEN)
+            .map_or(Decimal::ZERO, |e| (e.total - e.hold).max(Decimal::ZERO)),
+    )
 }
 
 /// The isolated legs' margin, which the venue's whole-account raw carries as
