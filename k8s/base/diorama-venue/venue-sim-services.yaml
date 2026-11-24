@@ -22,12 +22,14 @@ spec:
 # not at a kubectl forward that dies with its session (measured 2026-11-20: the
 # venue funnel's upstream forward lost its pod and 502'd /info and /exchange).
 #
-# The control door (deal / order / cancel / crash / rally / clear_account) gets
-# the same treatment on 31091: it was reachable only through
-# `kubectl port-forward deploy/venue-sim 8091:8091`, which dies with the pod on
-# every venue-sim roll — measured repeatedly on 2026-11-23, where each drill
-# pass opened by discovering a dead 8091. Every deterministic drill is driven
-# through this port, so it gets a node address, not a session.
+# **Only the info surface gets a node address.** The control door (deal / order /
+# cancel / crash / rally / clear_account) mints funds, patches accounts and wipes
+# the venue, so a NodePort publishes a mint to anyone who can reach the node —
+# including every external tester on the same tailnet (measured 2026-11-24:
+# `POST :31091/control/deal` answered from the node). Drills reach it through
+# `kubectl port-forward svc/venue-sim 8091:8091`, which is a session-scoped door
+# by design; the drill harnesses open it per run. `venue-sim` itself (ClusterIP,
+# both ports) stays the in-cluster address for the services that need 8091.
 apiVersion: v1
 kind: Service
 metadata:
@@ -38,4 +40,3 @@ spec:
   selector: { app.kubernetes.io/name: venue-sim }
   ports:
     - { name: info, port: 8090, targetPort: 8090, nodePort: 31090 }
-    - { name: control, port: 8091, targetPort: 8091, nodePort: 31091 }
