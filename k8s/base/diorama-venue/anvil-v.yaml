@@ -240,6 +240,16 @@ spec:
             # Fork RPC cache (~/.foundry/cache/rpc/...) lands on the PVC and is
             # flushed on SIGTERM, so restarts keep the read-through warm.
             - { name: HOME, value: /state }
+            # The memory growth is the periodic dump, not the retained history
+            # (measured 2026-11-24 17:11-17:28Z, 30 s samples): RSS was flat
+            # between dumps (+15 MB in 14 min) and stepped +455 MB at the one
+            # dump in the window. Each dump clones and serializes the whole
+            # chain (537,699 blocks and 254,676 transactions, 2.16 GB of JSON)
+            # on a worker thread. The binary uses glibc malloc, which on this
+            # 64-core host allows 512 arenas: every dump lands in another
+            # thread's arena and the freed clone is never handed back. Two
+            # arenas make successive dumps reuse the same freed memory.
+            - { name: MALLOC_ARENA_MAX, value: "2" }
           ports:
             - { name: http, containerPort: 8545 }
           volumeMounts:
