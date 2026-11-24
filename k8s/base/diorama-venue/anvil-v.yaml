@@ -146,13 +146,16 @@ spec:
               #   --code-size-limit    their entrypoint's deliberate 99999: an
               #                        oversize deploy must not surface at run
               #                        time.
-              #   --prune-history 10000  the state window the proof path needs:
-              #                        the indexer/operator can lag a service
-              #                        restart by minutes, and a witness proof
-              #                        reads `eth_getStorageAt` at the indexed
-              #                        pin. 32 blocks (32 s at the mirror's
-              #                        1 s cadence) is shorter than a normal
-              #                        restart; 10 000 (~2.8 h) covers it.
+              #   --prune-history 500  the state window the proof path needs:
+              #                        a witness proof reads `eth_getStorageAt`
+              #                        at the indexed pin (48 h queue→proof p95
+              #                        44 s, max 138 s). 500 blocks is ~6 min
+              #                        at 1.37 blk/s. In fork mode anvil keeps
+              #                        a full copy of the live state (local
+              #                        cache + fork cache) per retained block,
+              #                        so RSS ≈ base + N × S and grows with S
+              #                        as the fork cache fills: at N = 2000 it
+              #                        reached 27 GiB in 5 h (2026-11-24).
               #   --transaction-block-keeper 100000  the receipt window.
               #                        daloc re-proves confirmations after every
               #                        keeper boot; a window shorter than that
@@ -222,7 +225,7 @@ spec:
                 --order fifo \
                 --no-mining \
                 --auto-impersonate \
-                --prune-history 2000 \
+                --prune-history 500 \
                 --transaction-block-keeper 100000 \
                 --state /state/anvil-state.json \
                 --state-interval 900 \
@@ -292,8 +295,10 @@ spec:
             # `--prune-history 10000` ≈ 2 h of full states at ~2.5 MB each,
             # which crosses 40 GiB before it plateaus (restart every ~2.4 h,
             # continuous RPC timeouts in every DALOC service for the hour
-            # before each kill). 2000 states ≈ 24 min of history: the oldest
-            # state read is a proof pin (48 h p95 queue→proof 44 s, max 138 s).
+            # before each kill). 2000 states did not fix it (27 GiB at 5 h, no
+            # plateau): each retained state is a full copy, and the fork cache
+            # inside every copy keeps growing. 500 states ≈ 6 min of history,
+            # still 2.6× the oldest measured proof pin (max 138 s).
             requests: { cpu: "100m", memory: 16Gi }
             limits: { memory: 40Gi }
       volumes:
