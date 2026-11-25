@@ -133,6 +133,12 @@ pub(crate) fn validate_order_value(
     Ok(())
 }
 
+/// The venue's `MAX_DECIMALS` for a perp price (the venue's docs, "Tick and
+/// lot size"): at most `MAX_DECIMALS − szDecimals` decimals.
+pub(crate) const PERP_MAX_DECIMALS: u32 = 6;
+/// The same bound for a spot price.
+pub(crate) const SPOT_MAX_DECIMALS: u32 = 8;
+
 /// The venue's tick/lot rules (the venue's docs): a size carries at most
 /// the asset's `szDecimals` decimals; a price at most 5 significant figures
 /// and at most `6 − szDecimals` decimals (an integer price is always valid).
@@ -150,17 +156,32 @@ pub(crate) fn validate_tick_lot(meta: Option<&crate::wire::Meta>, req: &Order) -
     let Some(px) = req.limit_px else {
         return Ok(());
     };
+    validate_price(&req.coin, px, sz_dec, PERP_MAX_DECIMALS)
+}
+
+/// The venue's price rule, one body for both lanes: at most 5 significant
+/// figures and at most `max_decimals − szDecimals` decimals (`max_decimals`
+/// is 6 for a perp, 8 for a spot pair); an integer price is always valid. An
+/// order that breaks it is refused by the venue, and one sent through
+/// CoreWriter is dropped without a revert — so a lane that skips this rule
+/// fills an order the real venue never sees.
+pub(crate) fn validate_price(
+    coin: &str,
+    px: Decimal,
+    sz_decimals: u32,
+    max_decimals: u32,
+) -> Result<()> {
     if px.fract().is_zero() {
         return Ok(()); // an integer price is always valid
     }
-    let max_dec = 6u32.saturating_sub(sz_dec);
+    let max_dec = max_decimals.saturating_sub(sz_decimals);
     if px.scale() > max_dec {
-        // The venue's tick-size refusal (its tick is 10^(6 − szDecimals)).
-        tracing::warn!(coin = %req.coin, price = %px, max_dec, "order refused: tick size");
+        // The venue's tick-size refusal (its tick is 10^(MAX_DECIMALS − szDecimals)).
+        tracing::warn!(coin = %coin, price = %px, max_dec, "order refused: tick size");
         return Err(Error::bad_request("Price must be divisible by tick size."));
     }
     if significant_digits(px) > 5 {
-        tracing::warn!(coin = %req.coin, price = %px, "order refused: significant figures");
+        tracing::warn!(coin = %coin, price = %px, "order refused: significant figures");
         return Err(Error::bad_request(
             "Order price has more than 5 significant figures.",
         ));

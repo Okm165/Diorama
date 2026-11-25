@@ -887,6 +887,16 @@ impl Sim {
                 base.sz_decimals, pair.name
             )));
         }
+        // The venue's price rule, the same body the perp lane applies (8
+        // decimals of headroom on a spot pair instead of 6).
+        if let Some(px) = req.limit_px {
+            super::validate::validate_price(
+                &req.coin,
+                px,
+                u32::from(base.sz_decimals),
+                super::validate::SPOT_MAX_DECIMALS,
+            )?;
+        }
         // Post-only on a spot pair: the point of the order is the maker fee,
         // so an order that would take is refused (the venue's string, with the
         // bbo), never quietly filled as a taker. A non-crossing order rests
@@ -2936,6 +2946,36 @@ mod tests {
             sim.resting_by_oid(a, oid).unwrap().is_some(),
             "the refused sell did not disturb the resting buy"
         );
+    }
+
+    /// **The spot lane applies the venue's price rule.** PURR has 2 size
+    /// decimals, so a spot price carries at most 8 − 2 = 6 decimals and never
+    /// more than 5 significant figures. Both orders below would have crossed
+    /// the 0.075 ask and filled; the venue refuses them, and one sent through
+    /// CoreWriter is dropped there without a revert.
+    #[test]
+    fn a_spot_order_off_the_price_grid_is_refused() {
+        let feed = spot_feed();
+        let (sim, a) = spot_account(&feed, "1000");
+        // Six significant figures.
+        let err = sim
+            .place(&feed, a, &spot_order(Side::Buy, "1000", Some("0.0800001")))
+            .expect_err("7 decimals on a 6-decimal grid");
+        assert!(err.to_string().contains("divisible by tick size"), "{err}");
+        let err = sim
+            .place(&feed, a, &spot_order(Side::Buy, "1000", Some("0.123456")))
+            .expect_err("6 significant figures");
+        assert!(err.to_string().contains("5 significant figures"), "{err}");
+        // On the grid: 5 significant figures, 6 decimals — it fills.
+        let placed = sim
+            .place(&feed, a, &spot_order(Side::Buy, "1000", Some("0.080001")))
+            .expect("a price on the grid is served");
+        assert!(placed.fill.is_some());
+        // An integer price is always valid, whatever its length.
+        let placed = sim
+            .place(&feed, a, &spot_order(Side::Buy, "200", Some("1234567")))
+            .expect("an integer price is always on the grid");
+        assert!(placed.fill.is_some());
     }
 
     /// The venue's $10 minimum applies to spot too.
