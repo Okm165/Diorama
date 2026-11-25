@@ -36,7 +36,8 @@ pub use instance::{
 };
 pub use sections::{
     BeaconSection, CctpChain, CctpLane, CctpSection, ClosuresSection, EngineAnvil, EngineSection,
-    EngineSource, FeedBridgeSection, FeedSection, FixedSlotsSpec, HttpSection, JournalSection,
+    EngineSource, FeedBridgeSection, FeedSection, FixedSlotsSpec, ForkSourceSection, HttpSection,
+    JournalSection,
     OracleWord,
     LaneFee, LoopsSection, MappingSpec, PrintSyncFeed, PrintSyncSection, Probe, RelayerMode,
     Services, SourceSyncSection, Sweep, VenueSimSection, VerifierSection,

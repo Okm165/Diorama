@@ -346,6 +346,8 @@ pub struct EngineSection {
     /// `/admin/feed` lists beside the simulator's prints. Empty = none.
     #[serde(default)]
     pub oracle_words: Vec<OracleWord>,
+    /// The `fork-source` forwarder the instance's anvil forks through.
+    pub fork_source: ForkSourceSection,
     /// Canonical addresses the devnet's fixture deploy replaces via
     /// `anvil_setCode` (the consumer's mock tokens and seeded aTokens): whole-account
     /// owned, so the parent diffs never clobber them. The list is
@@ -357,6 +359,27 @@ pub struct EngineSection {
     /// derivation). Empty = watchlist account fields only.
     #[serde(default)]
     pub closures: ClosuresSection,
+}
+
+/// `[services.engine.fork_source]`: the forwarder between an anvil and its
+/// fork source (the engine binary's `fork-source` subcommand, its own
+/// Deployment). anvil waits `--timeout` for a fork request and never retries
+/// a timeout, so one request the source does not answer becomes an internal
+/// error in whoever touched a cold address — and the node serves nothing
+/// while it waits. The forwarder gives each request several bounded attempts
+/// and fails over between the instance's fork sources.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ForkSourceSection {
+    pub addr: String,
+    pub port: u16,
+    /// The attempts one point read gets (a balance, a nonce, code, a storage
+    /// word, a proof, a block or receipt by id), as per-attempt budgets in
+    /// milliseconds. Each attempt after the first goes to the next source.
+    pub point_read_timeouts_ms: Vec<u64>,
+    /// The same for every other request (a log range, a trace, a batch):
+    /// they can be slow and right, so their attempts are fewer and longer.
+    pub other_timeouts_ms: Vec<u64>,
 }
 
 /// One named oracle word of a RedStone multi-feed adapter: the packed

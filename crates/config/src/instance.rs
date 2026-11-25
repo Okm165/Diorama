@@ -151,6 +151,14 @@ pub struct ChainVenue {
     /// init container reads it from the mounted specialization file.
     #[serde(default)]
     pub fork_url: Option<String>,
+    /// Further fork sources behind `fork_url`, in preference order: the
+    /// instance's `fork-source` forwarder fails over to them when the
+    /// primary does not answer. Every one must serve **pinned** state (a read
+    /// by block hash far below its head returns that block's value, not the
+    /// latest): a latest-only endpoint answers the same calls and silently
+    /// poisons a fork.
+    #[serde(default)]
+    pub fork_fallback_urls: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -610,6 +618,26 @@ impl Instance {
             self.services.engine.take(),
             MAINNET_ENGINE_REQUIRED,
         )
+    }
+
+    /// The fork sources the anvil of this instance reads through its
+    /// `fork-source` forwarder, in preference order: chain 1's source group,
+    /// or the venue's `fork_url` and its fallbacks. Empty when the instance
+    /// has no mirror chain.
+    pub fn fork_upstreams(&self) -> Vec<String> {
+        if let Some(l1) = &self.chains.l1 {
+            return l1.source_urls.as_slice().to_vec();
+        }
+        let Some(venue) = &self.chains.venue else {
+            return Vec::new();
+        };
+        let primary = venue
+            .fork_url
+            .clone()
+            .unwrap_or_else(|| venue.source_urls.primary().to_owned());
+        std::iter::once(primary)
+            .chain(venue.fork_fallback_urls.iter().cloned())
+            .collect()
     }
 
     /// The venue profile's sections, moved out for the run path.
@@ -1328,6 +1356,22 @@ fn check_engine_bounds(eng: &EngineSection, issues: &mut Vec<String>) {
         issues.push("services.engine.scripted_feed_heartbeat_secs must be > 0".into());
     }
     check_oracle_words(eng, issues);
+    let fork = &eng.fork_source;
+    if fork.point_read_timeouts_ms.is_empty() || fork.other_timeouts_ms.is_empty() {
+        issues.push("services.engine.fork_source: each timeout list needs at least one attempt".into());
+    }
+    // anvil gives up on a fork request after its own --timeout (20 s in the
+    // manifests): the forwarder must have answered before that.
+    for (name, list) in [
+        ("point_read_timeouts_ms", &fork.point_read_timeouts_ms),
+        ("other_timeouts_ms", &fork.other_timeouts_ms),
+    ] {
+        if list.contains(&0) || list.iter().sum::<u64>() > 18_000 {
+            issues.push(format!(
+                "services.engine.fork_source.{name}: every attempt needs a budget and the attempts must sum to at most 18000 ms (anvil stops waiting at 20 s)"
+            ));
+        }
+    }
 }
 
 /// The named oracle words: unique names, and every word is one the follow

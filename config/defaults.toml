@@ -49,6 +49,23 @@ drift_rotate_bytes = 16777216
 # paused feed is never restated - that is the outage.
 scripted_feed_heartbeat_secs = 300
 
+[services.engine.fork_source]
+# The forwarder each anvil forks through (`fork-source`, its own Deployment in
+# the instance's namespace). Measured 2026-11-25: one fork request the public
+# source did not answer cost anvil its full 45 s --timeout, was not retried
+# (anvil retries HTTP 429/503 only, never a timeout), failed the caller with
+# an internal error, and stopped the whole node for those 45 s - twice in a
+# row. The same source answered 150 of 150 reads on fresh connections: p50
+# 245 ms, p99 481 ms, one at 3.3 s.
+addr = "0.0.0.0"
+port = 8544
+# A point read's attempts, each on the next source and a fresh connection:
+# 4 s clears the slowest answer measured, and three attempts end well inside
+# the 20 s anvil is told to wait.
+point_read_timeouts_ms = [4000, 5000, 6000]
+# Anything else (a log range, a trace, a batch) may be slow and right.
+other_timeouts_ms = [9000, 9000]
+
 [services.engine.anvil]
 # The devnet chain the engine drives: the `anvil` endpoint group every mirror
 # specialization declares (the primary URL is the fork/re-pin target). A

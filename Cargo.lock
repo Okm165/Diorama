@@ -1604,6 +1604,7 @@ dependencies = [
  "diorama-anvil",
  "diorama-config",
  "futures-util",
+ "reqwest",
  "rust_decimal",
  "serde",
  "serde_json",

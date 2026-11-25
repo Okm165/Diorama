@@ -29,6 +29,12 @@ enum Cmd {
         #[arg(long, default_value = diorama_config::boot::DEFAULT_INSTANCE_PATH)]
         config: PathBuf,
     },
+    /// Run the forwarder anvil T forks through (bounded attempts, failover
+    /// between the instance's fork sources).
+    ForkSource {
+        #[arg(long, default_value = diorama_config::boot::DEFAULT_INSTANCE_PATH)]
+        config: PathBuf,
+    },
     /// End-to-end self test against a public RPC + one scratch Anvil fork.
     Selftest {
         #[arg(long)]
@@ -72,6 +78,7 @@ pub async fn main_entry(args: Vec<String>) -> Result<()> {
     let cli: Cli = diorama_config::boot::parse_cli("diorama-mainnet-engine", args);
     match cli.cmd {
         Cmd::Run { config } => run(config).await,
+        Cmd::ForkSource { config } => diorama_devnet::fork_source::run(&config).await,
         Cmd::Selftest {
             rpc,
             anvil_t,
