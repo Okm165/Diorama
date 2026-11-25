@@ -510,66 +510,108 @@ fn move_price(
     req: PriceMoveRequest,
     dir: PriceMove,
 ) -> Result<PriceMoveResponse> {
-    match req.pct {
-        None => {
-            feed.clear_price(&req.coin)?;
-            // The move owned the book with the price (the 2026-10-29 rally
-            // lesson); the hand-back releases both. Leaving the book scripted
-            // after a hand-back made every venue quote for the coin refuse
-            // with the scenario-owned error until a second control cleared it
-            // (measured 2026-11-20: the LIQ-01 crash handed back, the HYPE
-            // book stayed owned, and MX-09's create refused on it).
-            feed.clear_book(&req.coin)?;
-            Ok(PriceMoveResponse {
-                coin: req.coin,
-                owned: false,
-                mark: None,
-                oracle: None,
-            })
-        }
-        Some(pct) => {
-            if pct <= Decimal::ZERO || pct >= Decimal::ONE_HUNDRED {
-                return Err(Error::bad_request(format!(
-                    "{} pct {pct} must be in (0, 100)",
-                    dir.verb()
-                )));
-            }
-            let mark = feed.mark(&req.coin).ok_or_else(|| Error::NoMarket {
-                coin: req.coin.clone(),
-            })?;
-            let moved = dir.apply(mark, pct);
-            let price = PriceOverride {
-                mark: moved,
-                oracle: moved,
-            };
-            feed.own_price(&req.coin, price)?;
-            // A price move owns the **whole perp market**, not only the
-            // mark/oracle. The liquidation lane closes a position against the
-            // book, so leaving the book at the old price let a 55% rally
-            // liquidate a short at the pre-shock price: the account value was
-            // unchanged and the product saw a vanished hedge with intact cash
-            // (measured 2026-10-29, the `0xde2c` 55% rally). Shift every level
-            // by the same mark ratio, preserving the book's own basis to the
-            // mark; `basis-widen`/`basis-tighten` remain the book-only moves.
-            if let Some(mut book) = feed.book(&req.coin, crate::now_ms()) {
-                let ratio = moved / mark;
-                for side in &mut book.levels {
-                    for level in side {
-                        level.px *= ratio;
-                    }
-                }
-                book.time = crate::now_ms();
-                feed.own_book(&book)?;
-            }
-            tracing::warn!(coin = %req.coin, pct = %pct, mark = %moved, move = dir.verb(), "sim price move: mark, oracle and book owned");
-            Ok(PriceMoveResponse {
-                coin: req.coin,
-                owned: true,
-                mark: Some(moved),
-                oracle: Some(moved),
-            })
-        }
+    let Some(pct) = req.pct else {
+        return hand_back_price(feed, req.coin);
+    };
+    if pct <= Decimal::ZERO || pct >= Decimal::ONE_HUNDRED {
+        return Err(Error::bad_request(format!(
+            "{} pct {pct} must be in (0, 100)",
+            dir.verb()
+        )));
     }
+    let mark = feed.mark(&req.coin).ok_or_else(|| Error::NoMarket {
+        coin: req.coin.clone(),
+    })?;
+    own_price_at(feed, req.coin, mark, dir.apply(mark, pct), dir.verb())
+}
+
+/// Hand the coin back to live updates: the price and the book it owned.
+fn hand_back_price(feed: &crate::feed::MarketFeed, coin: String) -> Result<PriceMoveResponse> {
+    feed.clear_price(&coin)?;
+    // The move owned the book with the price (the 2026-10-29 rally
+    // lesson); the hand-back releases both. Leaving the book scripted
+    // after a hand-back made every venue quote for the coin refuse
+    // with the scenario-owned error until a second control cleared it
+    // (measured 2026-11-20: the LIQ-01 crash handed back, the HYPE
+    // book stayed owned, and MX-09's create refused on it).
+    feed.clear_book(&coin)?;
+    Ok(PriceMoveResponse {
+        coin,
+        owned: false,
+        mark: None,
+        oracle: None,
+    })
+}
+
+/// Own the coin at `moved`: mark, oracle and the whole book.
+fn own_price_at(
+    feed: &crate::feed::MarketFeed,
+    coin: String,
+    mark: Decimal,
+    moved: Decimal,
+    verb: &'static str,
+) -> Result<PriceMoveResponse> {
+    let price = PriceOverride {
+        mark: moved,
+        oracle: moved,
+    };
+    feed.own_price(&coin, price)?;
+    // A price move owns the **whole perp market**, not only the
+    // mark/oracle. The liquidation lane closes a position against the
+    // book, so leaving the book at the old price let a 55% rally
+    // liquidate a short at the pre-shock price: the account value was
+    // unchanged and the product saw a vanished hedge with intact cash
+    // (measured 2026-10-29, the `0xde2c` 55% rally). Shift every level
+    // by the same mark ratio, preserving the book's own basis to the
+    // mark; `basis-widen`/`basis-tighten` remain the book-only moves.
+    if let Some(mut book) = feed.book(&coin, crate::now_ms()) {
+        let ratio = moved / mark;
+        for side in &mut book.levels {
+            for level in side {
+                level.px *= ratio;
+            }
+        }
+        book.time = crate::now_ms();
+        feed.own_book(&book)?;
+    }
+    tracing::warn!(coin = %coin, mark = %moved, move = verb, "sim price move: mark, oracle and book owned");
+    Ok(PriceMoveResponse {
+        coin,
+        owned: true,
+        mark: Some(moved),
+        oracle: Some(moved),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PriceSetRequest {
+    pub coin: String,
+    /// The price to own the coin at; absent = hand the coin back to live
+    /// updates.
+    #[serde(default)]
+    pub price: Option<Decimal>,
+}
+
+/// `/control/price` — own the coin's mark, oracle and book at one absolute
+/// price (`crash` and `rally` move by a percentage of whatever the mark is
+/// when the request lands; a scenario that must put the venue, a chain feed
+/// and a pool at the same number needs the number itself). Absent `price`
+/// hands the coin back, exactly as the percentage verbs do.
+pub(crate) async fn price(
+    State(state): State<Arc<ApiState>>,
+    Json(req): Json<PriceSetRequest>,
+) -> Result<Json<PriceMoveResponse>> {
+    let Some(price) = req.price else {
+        return hand_back_price(&state.feed, req.coin).map(Json);
+    };
+    if price <= Decimal::ZERO {
+        return Err(Error::bad_request(format!("price {price} must be positive")));
+    }
+    let mark = state.feed.mark(&req.coin).ok_or_else(|| Error::NoMarket {
+        coin: req.coin.clone(),
+    })?;
+    own_price_at(&state.feed, req.coin, mark, price, "price").map(Json)
 }
 
 #[derive(Debug, Deserialize)]
@@ -1090,6 +1132,26 @@ mod tests {
     /// release all three. The measured 2026-11-20 gap: the hand-back cleared
     /// only the price, the HYPE book stayed scenario-owned, and every venue
     /// quote for the coin refused until a second control cleared the book.
+    /// `/control/price` owns the market at the number itself — the figure a
+    /// scenario also writes to the chain feed and the pool — and its
+    /// hand-back is the percentage verbs' own.
+    #[test]
+    fn an_absolute_price_owns_the_market_at_exactly_that_number() {
+        let feed = MarketFeed::memory(vec!["HYPE".to_string()]);
+        let live = rust_decimal::Decimal::from(60);
+        let target: rust_decimal::Decimal = "52.10370000".parse().unwrap();
+        let out = own_price_at(&feed, "HYPE".to_string(), live, target, "price").expect("owned");
+        assert!(out.owned);
+        assert_eq!(out.mark, Some(target));
+        assert_eq!(feed.mark("HYPE"), Some(target));
+        assert_eq!(feed.oracle("HYPE"), Some(target));
+        assert!(feed.market_is_owned("HYPE"));
+
+        let back = hand_back_price(&feed, "HYPE".to_string()).expect("handed back");
+        assert!(!back.owned);
+        assert!(!feed.market_is_owned("HYPE"));
+    }
+
     #[test]
     fn the_hand_back_releases_the_book_the_move_owned() {
         let feed = MarketFeed::memory(vec!["HYPE".to_string()]);
