@@ -147,6 +147,28 @@ note = "Universal Router"
 address = "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"
 note = "UniV3 WETH/USDC 0.05%"
 
+# The wstETH pools the DALOC executor and its swap-rate feeds read. The
+# follow applies only the accounts this list names (the native BAL carries
+# every changed slot, the scope decides which accounts are mirrored), so an
+# unwatched pool stays at the fork pin while the source trades it: measured
+# 2026-11-25, the t100 pool was pinned at tick 2229 / L 8.099e24 while the
+# source at the applied cursor was 2227 / 6.729e24, and the t500/USDC pools
+# were 24 ticks behind. The deep wstETH/WETH market is the 0.01% pool; the
+# 0.05% pool is the executor's configured tier and is deliberately thin on
+# mainnet (0.4 WETH), which is why the sale route is a two-hop question, not
+# a pool-seed one.
+[[watchlist]]
+address = "0x109830a1AAaD605BbF02a9dFA7B0B92EC2FB7dAa"
+note = "UniV3 wstETH/WETH 0.01% (the deep market pool)"
+
+[[watchlist]]
+address = "0xD340B57AAcDD10F96FC1CF10e15921936F41E29c"
+note = "UniV3 wstETH/WETH 0.05% (the executor's configured tier)"
+
+[[watchlist]]
+address = "0x4622Df6fB2d9Bee0DCDaCF545aCDB6a2b2f4f863"
+note = "UniV3 wstETH/USDC 0.05% (the direct sale route)"
+
 [[watchlist]]
 address = "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"
 note = "Aave V3 Pool"

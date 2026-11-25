@@ -813,16 +813,31 @@ port = 8096
         let (inst, unresolved) = Instance::inspect(&path).unwrap();
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(inst.instance.name, "diorama-mainnet");
-        // 42 watchlist entries (re-audited 2026-11-17): the market/protocol
-        // addresses a fresh clone watches. The 46 project-side and beacon
-        // contracts the earlier template carried are not watched on the
-        // parent chain (the project deploy owns them on T). Update this
-        // count deliberately when the audit changes.
+        // 45 watchlist entries (re-audited 2026-11-25): the market/protocol
+        // addresses a fresh clone watches, including the three wstETH pools
+        // the executor and its swap-rate feeds read. The 46 project-side and
+        // beacon contracts the earlier template carried are not watched on the
+        // parent chain (the project deploy owns them on T). Update this count
+        // deliberately when the audit changes.
         assert_eq!(
             inst.watchlist.len(),
-            42,
+            45,
             "the audited example watchlist is complete"
         );
+        // The wstETH pools are not incidental: an unwatched pool stays at the
+        // fork pin while the source trades it (2026-11-25: the t100 pool was
+        // pinned at tick 2229 while the source's applied cursor was 2227).
+        for pool in [
+            "0x109830a1AAaD605BbF02a9dFA7B0B92EC2FB7dAa",
+            "0xD340B57AAcDD10F96FC1CF10e15921936F41E29c",
+            "0x4622Df6fB2d9Bee0DCDaCF545aCDB6a2b2f4f863",
+        ] {
+            let address: alloy_primitives::Address = pool.parse().expect("a wstETH pool");
+            assert!(
+                inst.watchlist.iter().any(|w| w.address == address),
+                "the wstETH pool {pool} is watched"
+            );
+        }
         assert_eq!(l1(&inst).fork_offset, 128);
         // The template carries no pin: the pin is the epoch's identity and
         // `make epoch` writes it into the deployment's own file. A pin copied
