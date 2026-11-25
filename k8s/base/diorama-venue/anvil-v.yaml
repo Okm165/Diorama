@@ -129,10 +129,19 @@ spec:
               fi
               echo "anvil-v: fork-url=$EVM_FORK_URL pin=$PIN"
               # Why these flags (the parity list):
-              #   --no-mining          the engine owns block production; without
-              #                        it every cheatcode write automines and the
-              #                        driver's mine(1) yields empty blocks (the
-              #                        2026-10 automine-reset incident, T).
+              #   --block-time 1       V's declared block producer: one block a
+              #                        second, HyperEVM's own small-block
+              #                        cadence. The engine drains a non-empty
+              #                        pool at once and its source windows are
+              #                        cheatcode writes, so on its own an idle V
+              #                        mines nothing and its clock stands still;
+              #                        the blocks used to come from a pod of the
+              #                        consumer's deployment calling anvil_mine
+              #                        every second, so V had no producer
+              #                        whenever that pod was down. Interval
+              #                        mining is not automine: a submitted tx
+              #                        waits for the engine's drain or the next
+              #                        tick, and a cheatcode write mines nothing.
               #   --auto-impersonate   the bridge completes Core->EVM transfers
               #                        by sending the ERC20 *from* the system
               #                        address.
@@ -223,7 +232,7 @@ spec:
                 --code-size-limit 99999 \
                 --disable-pool-balance-checks \
                 --order fifo \
-                --no-mining \
+                --block-time 1 \
                 --auto-impersonate \
                 --prune-history 500 \
                 --transaction-block-keeper 100000 \
