@@ -27,8 +27,11 @@ spec:
         app.kubernetes.io/name: anvil-t
         app.kubernetes.io/part-of: diorama-mainnet
     spec:
-      # Give anvil time to shut down cleanly on SIGTERM.
-      terminationGracePeriodSeconds: 90
+      # Give anvil time to finish its exit dump on SIGTERM: a dump killed
+      # mid-write is exactly how a torn state file is made (measured on V
+      # 2026-11-22 at 180 s). T's dumps have reached 724 MB; 600 s is V's
+      # figure and the two anvils keep the same one.
+      terminationGracePeriodSeconds: 600
       initContainers:
         # Resolve a *fresh* fork pin on every start. That bounds the
         # post-restart re-fork to FORK_OFFSET (~128 blocks, minutes) instead
@@ -166,24 +169,58 @@ spec:
               # client bringup parity (adopted at R4): their
               # entrypoint sets --code-size-limit 99999 deliberately (the
               # margin-agent deploys exceed EIP-170 — discover it now, not at
-              # runtime) and --transaction-block-keeper 1000000 (their failing-
-              # run forensics read the run's own chain; keeper 2 makes a run
-              # unreadable seconds after it ends). --hardfork stays bpo2 here
-              # (V takes cancun — the real HyperEVM's fork).
+              # runtime). --hardfork stays bpo2 here (V takes cancun — the real
+              # HyperEVM's fork).
+              # --transaction-block-keeper 100000 is the receipt window, the
+              # figure V settled on: the old 1e6 kept every transaction of
+              # every block for the pod's life and was V's OOM source
+              # (2026-11-02), and every one of them is re-serialized by each
+              # state dump. T mines one block per source block, so 100000
+              # blocks is ~14 days of receipts — longer than an epoch lives.
               # Pre-launch mirror: the unoptimized creation code needs ~106.4M
               # gas for the largest deploy, above the production 60M block
               # limit. Raise the block limit until the optimized release build.
               # The chain's content is the pod's own state file. The engine's pin
-              # does NOT restore a deployment made after it (measured 2026-11-20
-              # on the venue: a rollout re-forked at the pin and every DALOC
-              # contract vanished). A torn write leaves a truncated JSON object
-              # that anvil refuses at boot, so park anything that does not end in
-              # `}` and let the pin be the fallback. `--state-interval 300`
-              # re-dumps while running; anvil also dumps on a clean SIGTERM.
-              if [ -f /state/anvil-state.json ] && [ "$(tail -c 64 /state/anvil-state.json | tr -d '[:space:]' | tail -c 1)" != "}" ]; then
-                mv /state/anvil-state.json "/state/anvil-state.json.corrupt-$(date -u +%Y%m%dT%H%M%SZ)"
-                echo "anvil-t: parked a torn state file; starting from the pin" >&2
+              # does NOT restore a deployment made after it: a re-fork at the pin
+              # deletes every block above it and re-mines the same heights with
+              # different hashes (measured here 2026-11-23 17:36Z: a restart
+              # without a state file put chain 1 back on its pin, every receipt
+              # and log above it was gone, and the engine could never catch up
+              # again). A torn or absent file is therefore a **hard failure**,
+              # not a quiet rewind — the same guard as anvil-v, for the reasons
+              # measured there: refuse to serve a new history unless the
+              # operator says so with ALLOW_PIN_FALLBACK=1.
+              #
+              # **First boot is not the dangerous case.** A volume that has
+              # never booted has no history to replace, so it forks from the
+              # pin. The marker is written once the node has booted on this
+              # volume: absent marker + absent state = first boot; present
+              # marker + absent state = the state vanished after a boot, and
+              # that is the case that refuses. `make epoch` starts its one
+              # deliberate new history by clearing the marker together with
+              # the state file and the pin.
+              #
+              # `--state-interval 300` re-dumps while running (T mines one
+              # block per 12 s, so a kill loses at most 25 blocks); anvil also
+              # dumps on a clean SIGTERM, and the pod has 600 s for it.
+              if [ ! -f /state/anvil-state.json ]; then
+                if [ -f /state/.anvil-booted ] && [ "${ALLOW_PIN_FALLBACK:-0}" != "1" ]; then
+                  echo "anvil-t: no state file at /state/anvil-state.json, but this volume has booted before. Refusing to boot from the pin ($PIN): that would replace every block above it. Restore a dump from /state, start a new epoch (make epoch), or set ALLOW_PIN_FALLBACK=1 for a deliberate new history." >&2
+                  exit 1
+                fi
+                echo "anvil-t: no prior boot on this volume (or ALLOW_PIN_FALLBACK=1) — starting a new history from the pin ($PIN)" >&2
               fi
+              if [ -f /state/anvil-state.json ] && [ "$(tail -c 64 /state/anvil-state.json | tr -d '[:space:]' | tail -c 1)" != "}" ]; then
+                CORRUPT="/state/anvil-state.json.corrupt-$(date -u +%Y%m%dT%H%M%SZ)"
+                mv /state/anvil-state.json "$CORRUPT"
+                if [ "${ALLOW_PIN_FALLBACK:-0}" != "1" ]; then
+                  echo "anvil-t: the state file was torn (parked at $CORRUPT). Refusing to boot from the pin: that would replace every block above $PIN. Inspect, restore a dump, start a new epoch (make epoch), or set ALLOW_PIN_FALLBACK=1 for a deliberate new history." >&2
+                  exit 1
+                fi
+                echo "anvil-t: ALLOW_PIN_FALLBACK=1 — starting a new history from the pin (parked $CORRUPT)" >&2
+              fi
+              # The boot marker: this volume now has a history to protect.
+              date -u +%Y-%m-%dT%H:%M:%SZ > /state/.anvil-booted 2>/dev/null || true
               exec anvil \
                 --host 0.0.0.0 --port 8545 \
                 --fork-url "$EVM_URL" \
@@ -198,18 +235,24 @@ spec:
                 --no-mining \
                 --auto-impersonate \
                 --prune-history 32 \
-                --transaction-block-keeper 1000000 \
+                --transaction-block-keeper 100000 \
                 --state /state/anvil-state.json \
                 --state-interval 300 \
                 --no-rate-limit \
                 --no-request-size-limit \
-                --no-fork-node-info \
+                --no-fork-node-info
           # No config env: the fork source comes from the mounted
           # specialization file, read above. Only container plumbing remains.
           env:
             # Fork RPC cache (~/.foundry/cache/rpc/...) lands on the PVC and is
             # flushed on SIGTERM, so restarts keep the read-through warm.
             - { name: HOME, value: /state }
+            # Two malloc arenas: each periodic state dump clones and serializes
+            # the whole chain on a worker thread, glibc allows 512 arenas on
+            # this 64-core host, and a dump that lands in a new arena is never
+            # handed back (measured on V 2026-11-24: +455 MB per dump, an OOM
+            # kill every ~2.5 h until this was set). T dumps every 300 s.
+            - { name: MALLOC_ARENA_MAX, value: "2" }
           ports:
             - { name: http, containerPort: 8545 }
           volumeMounts:
@@ -222,7 +265,10 @@ spec:
           startupProbe:
             tcpSocket: { port: 8545 }
             periodSeconds: 5
-            failureThreshold: 60 # up to 5 min to fork + catch up
+            # 240 x 5 s = 20 min, V's figure: the boot loads the state file
+            # before it listens, and a container killed mid-load restarts into
+            # the same load forever (measured on V 2026-11-14 at 60 x 5 s).
+            failureThreshold: 240
           readinessProbe:
             # **Ready must mean serving, not merely listening.** The TCP probe
             # answers while anvil is mid-fork, so the pod reported Ready and
@@ -233,8 +279,13 @@ spec:
             # only when the node answers reads.
             exec:
               command: ["/bin/sh", "-c", "cast block-number --rpc-url http://127.0.0.1:8545"]
-            periodSeconds: 5
-            timeoutSeconds: 5
+            # A state dump stops the RPC server while it serializes the chain
+            # (measured on V: 7.5 s for a 2 GB chain). A 5 s timeout counts a
+            # dump as a failure and every killed probe leaks a zombie `cast`
+            # (anvil is PID 1 and reaps nothing); 10 s clears the stall, so
+            # three failures mean 30 s of real unavailability.
+            periodSeconds: 10
+            timeoutSeconds: 10
             failureThreshold: 3
           livenessProbe:
             # TCP on purpose: an exec liveness would restart anvil mid-fork,
