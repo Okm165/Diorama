@@ -208,7 +208,8 @@ impl FeedBridge {
             return Ok(());
         };
         self.ensure_installed(ctx, feed).await?;
-        let (source, _) = read_round(&ctx.source_rpc, feed.section.source, Some(at)).await?;
+        let (source, source_id) =
+            read_round(&ctx.source_rpc, feed.section.source, Some(at)).await?;
         let Some((target, served_round_id)) =
             read_target_round(&ctx.target_rpc, feed.section.target).await?
         else {
@@ -221,7 +222,10 @@ impl FeedBridge {
         };
         match step(feed.written(), target, source) {
             Step::Held => feed.set_written(Some(source)),
-            Step::Publish => self.publish(ctx, feed, source, served_round_id).await?,
+            Step::Publish => {
+                self.publish(ctx, feed, (source, source_id), (target, served_round_id))
+                    .await?;
+            }
             Step::Pause { found } => self.pause_on(ctx, feed, found),
         }
         Ok(())
@@ -258,8 +262,8 @@ impl FeedBridge {
         write_round(
             &ctx.target_rpc,
             feed.section.target,
-            round,
-            served_round_id,
+            Some((target, served_round_id)),
+            (round, None),
             self.chunk_size,
         )
         .await?;
@@ -273,19 +277,21 @@ impl FeedBridge {
         Ok(())
     }
 
-    /// Write the source's round onto the target and record it as the bridge's.
+    /// Write the source's round onto the target and record it as the bridge's;
+    /// `served` is the round the target serves now, which the write keeps in
+    /// the target's history.
     async fn publish(
         &self,
         ctx: &Ctx,
         feed: &FeedRuntime,
-        source: Round,
-        served_round_id: u128,
+        (source, source_id): (Round, u128),
+        served: (Round, u128),
     ) -> Result<()> {
         write_round(
             &ctx.target_rpc,
             feed.section.target,
-            source,
-            served_round_id,
+            Some(served),
+            (source, Some(source_id)),
             self.chunk_size,
         )
         .await?;
@@ -415,9 +421,7 @@ impl FeedBridge {
     pub async fn override_answer(&self, ctx: &Ctx, name: &str, answer: i128) -> Result<()> {
         let feed = self.find(name)?;
         self.ensure_installed(ctx, feed).await?;
-        let served_round_id = read_target_round(&ctx.target_rpc, feed.section.target)
-            .await?
-            .map_or(0, |(_, id)| id);
+        let served = read_target_round(&ctx.target_rpc, feed.section.target).await?;
         let round = Round {
             answer,
             updated_at: head_timestamp(ctx).await?,
@@ -428,8 +432,8 @@ impl FeedBridge {
         write_round(
             &ctx.target_rpc,
             feed.section.target,
-            round,
-            served_round_id,
+            served,
+            (round, None),
             self.chunk_size,
         )
         .await?;
