@@ -267,7 +267,7 @@ $KUBECTL -n "$T_NS" rollout status deploy/engine --timeout=960s
 # The mainnet engine's lag the moment it serves: the figure the follow has to
 # bring down (before its first applied block the cursor reads 0, so the lag
 # reads as the whole source height).
-LAG_FIRST=$($KUBECTL -n "$T_NS" exec deploy/engine -- curl -s -m 10 localhost:8080/metrics | awk '$1 == "diorama_lag_blocks" { print $2; exit }')
+LAG_FIRST=$($KUBECTL -n "$T_NS" exec deploy/engine -- curl -s -m 10 localhost:8080/metrics | awk '$1 == "diorama_lag_blocks" { print $2 }')
 LAG_FIRST_AT=$(now)
 $KUBECTL -n "$V_NS" rollout status deploy/engine --timeout=1560s
 $KUBECTL -n "$V_NS" rollout status deploy/venue-sim --timeout=600s
@@ -278,7 +278,9 @@ $KUBECTL -n "$C_NS" rollout status deploy/cctp-bridge --timeout=960s
 t_cast() { $KUBECTL -n "$T_NS" exec deploy/anvil-t -c anvil -- cast "$@" --rpc-url http://127.0.0.1:8545; }
 v_cast() { $KUBECTL -n "$V_NS" exec deploy/anvil-v -c anvil -- cast "$@" --rpc-url http://127.0.0.1:8545; }
 t_engine() { $KUBECTL -n "$T_NS" exec deploy/engine -- curl -s -m 10 "$@"; }
-metric() { t_engine localhost:8080/metrics | awk -v m="$1" '$1 == m { print $2; exit }'; }
+# (awk reads to the end: leaving early would close the pipe under kubectl and
+# fail the read under pipefail.)
+metric() { t_engine localhost:8080/metrics | awk -v m="$1" '$1 == m { print $2 }'; }
 pods() { # every pod of the three namespaces as "ns/name uid restarts ready phase"
   for ns in "$T_NS" "$V_NS" "$C_NS"; do
     $KUBECTL -n "$ns" get pods -o json | jq -r --arg ns "$ns" '.items[] |
