@@ -5,9 +5,10 @@
 # venue overlay must not declare the mainnet claims (reth-data is 400Gi,
 # lighthouse-data 1500Gi).
 #
-# Every claim here is disposable: V forks the source on demand and carries
-# only the devnet's own writes, so deleting a PVC and re-applying provisions a
-# fresh volume through the same class (`make reset INSTANCE=…`).
+# Every claim here holds one epoch's state and nothing else: V forks the
+# source on demand and carries only the devnet's own writes. `make epoch`
+# clears that state in place and keeps the volumes (the class is Retain, so a
+# deleted claim would only leave its volume behind).
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim

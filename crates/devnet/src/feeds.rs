@@ -189,7 +189,7 @@ pub async fn feed_control(
         return Ok(refused(
             req.feed,
             "slot 0 is not a plain integer — not a MirrorPriceFeed layout; \
-             install the runtime first (refresh-chain1-price-feeds.sh) or pick the feed address",
+             no mirror feed is installed at this address (check the feed address)",
         ));
     };
     let answer = match scenario_answer(req, before) {

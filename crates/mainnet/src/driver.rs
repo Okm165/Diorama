@@ -106,7 +106,7 @@ async fn next_block(ctx: &Ctx) -> Result<Next> {
             tracing::error!(
                 gap,
                 start = ?start_kind,
-                "sync gap too large - paused; if anvil-t has ANVIL_FORK_PIN set, patch/unset it first, then run make mainnet-repin"
+                "sync gap too large - paused; the cursor is further behind the source than the engine may replay, and only a fresh epoch brings it back: make epoch T_PIN=<a finalized source block>"
             );
         }
         return Ok(Next::Idle);

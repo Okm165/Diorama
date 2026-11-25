@@ -22,7 +22,7 @@ diorama_devnet::registry! {
         counter epochs_total = "diorama_t_resets_total", "times T was re-forked under the engine (the epoch rule ran; devnet writes re-applied)";
         /// `T's head - T's fork block`: reads below the fork block are served by
         /// reth, whose state window is 10,064 blocks. Past that, any slot T has
-        /// not written cannot be read at all - re-pin (make repin) before it.
+        /// not written cannot be read at all - start a fresh epoch (make epoch) before it.
         gauge t_fork_age_blocks = "diorama_t_fork_age_blocks", "T head - T fork block (the source serves below it; its 10,064-block window)";
         gauge pin_age_blocks = "diorama_pin_age_blocks", "blocks since the first processed block in this epoch";
         /// T blocks the shadow scan walked (empty blocks cost one header read; no

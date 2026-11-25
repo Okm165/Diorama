@@ -335,9 +335,14 @@ snapshot: ## Source the selected instance's chain state (wrapper; hours on a fre
 snapshot-status: ## Show the reth snapshot job status + progress (mainnet)
 	@$(KUBECTL) -n $(NS) get job reth-snapshot 2>/dev/null || echo "no snapshot job"
 
-reset: ## Delete the selected instance's PVCs so the next apply re-forks fresh (DESTRUCTIVE)
-	@read -r -p "delete every PVC of $(NS) (data is lost; volumes are Retained) [y/N] " a; [ "$$a" = y ] || exit 1
-	$(KUBECTL_NS) delete pvc --all
+# The one reset. A chain rewrite on either chain is a full reset of the
+# harness: all three instances stop, every piece of the old epoch's state is
+# cleared (anvil dumps, pins and boot markers; engine cursors, shadow registries
+# and journals; the simulator's and the bridge's state), both anvils fork again
+# at the given pins, and the run ends with assertions - it exits 0 only when
+# they all hold. No prompt: the pins are the confirmation. See scripts/epoch.sh.
+epoch: ## Fresh epoch on BOTH chains (DESTRUCTIVE): make epoch T_PIN=<chain-1 block> [V_PIN=<chain-999 block>]
+	@KUBECTL="$(KUBECTL)" MAKE="$(MAKE)" ./scripts/epoch.sh "$(T_PIN)" "$(V_PIN)"
 
 ##@ Host access (loopback only: the services bind ClusterIP by design)
 
@@ -410,32 +415,6 @@ pin-show: ## Show the resolved fork pins of the instance's anvils
 	@for c in $(ANVILS); do \
 		printf "%s pin: " $$c; $(KUBECTL_NS) exec deploy/$$c -- cat /state/pin 2>/dev/null || echo "(not resolved yet)"; \
 	done
-
-repin: ## Re-pin the instance's anvil: wipe the pin, restart (engine auto-rebases; new epoch)
-	@anvil=$(ANVILS); anvil=$${anvil%% *}; \
-	[ -n "$$anvil" ] || { echo "$(NS) has no anvil deployment" >&2; exit 1; }; \
-	cm=$$($(KUBECTL) -n $(NS) get deploy "$$anvil" -o jsonpath='{.spec.template.spec.volumes[?(@.name=="instance")].configMap.name}'); \
-	pin=$$($(KUBECTL) -n $(NS) get cm "$$cm" -o go-template='{{index .data "specialization.toml"}}' 2>/dev/null | sed -n 's/^fork_pin[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' | tr -d '_'); \
-	if [ -n "$$pin" ]; then \
-	  echo "the mounted specialization still pins fork_pin=$$pin; remove it first (a changed pin is a new epoch and clears the shadow registry)." >&2; \
-	  exit 1; \
-	fi; \
-	echo "re-pinning $$anvil in $(NS)"; \
-	$(KUBECTL) -n $(NS) scale deploy/$$anvil --replicas=0; \
-	# Wait until the pod is really gone before wiping: the wipe must not
-	# race a container that is still shutting down (its init container
-	# re-resolves the pin on the next start).
-	$(KUBECTL) -n $(NS) wait --for=delete pod -l app.kubernetes.io/name=$$anvil --timeout=180s || true; \
-	$(KUBECTL) -n $(NS) delete job repin-wipe --ignore-not-found; \
-	$(KUBECTL) -n $(NS) apply -f <(sed "s/claimName: anvil-t-state/claimName: $$anvil-state/" $(BOOTSTRAP)/repin-job.yaml); \
-	$(KUBECTL) -n $(NS) wait --for=condition=complete job/repin-wipe --timeout=300s; \
-	$(KUBECTL) -n $(NS) delete job repin-wipe --ignore-not-found; \
-	$(KUBECTL) -n $(NS) scale deploy/$$anvil --replicas=1; \
-	$(KUBECTL) -n $(NS) rollout status deploy/$$anvil --timeout=1200s; \
-	echo "re-pinned. engine will rebase automatically on its next poll."
-
-venue-repin: ## Re-pin V to the fork source's latest block (the engine's /admin/epoch)
-	$(KUBECTL) -n diorama-venue exec deploy/engine -- curl -sf -m 90 -X POST localhost:8080/admin/epoch
 
 backfill: ## Show the CL backfill progress and the lighthouse datadir sizes (mainnet)
 	@$(KUBECTL) -n $(NS) logs deploy/lighthouse --tail=200 2>/dev/null \

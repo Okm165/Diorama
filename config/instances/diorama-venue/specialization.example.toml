@@ -96,14 +96,10 @@ http = ["http://engine:8080"]
 # exists, the drift is visible as `oracle_ingestion_guards` warns on the
 # indexer's `/health`.
 
-# The explicit fork base. A configured pin preserves the deployment epoch
-# across restarts; omit it (or comment the line out) to resolve a fresh pin
-# at start-up — that is what a **fresh** deployment does (a new machine has no
-# persisted state to preserve, and a pin a state file does not agree with
-# trips the engine's epoch-rollback guard, fail-closed).
-# The live deployment pins its base in its own specialization.toml and pairs
-# it with an archive-deep fork source below — the official endpoint serves
-# `latest` only.
+# The explicit fork base — the epoch's identity. `make epoch` writes this line
+# (`V_PIN=<block>`, or the fork source's head minus a small offset resolved
+# once and recorded); it is not edited by hand. It needs an archive-deep fork
+# source below — the official endpoint serves `latest` only.
 [chains.venue]
 # fork_pin = 51273700
 # The fork source anvil V forks from: archive-deep, usually keyed. The

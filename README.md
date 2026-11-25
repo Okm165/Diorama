@@ -199,13 +199,13 @@ documented in its template):
   planes (keyed URLs go straight into the file; it is gitignored);
 - `chains.venue.fork_url` — the venue's fork source (keyless default; a keyed
   archive goes here, never into a cluster Secret);
-- `chains.l1.fork_pin` — **the source host's measurement, not a default.** The
-  mainnet template pins the epoch it measured (`26437369`); a copied pin is only
-  valid if it is still inside reth's state window (`reth.toml` state history,
-  10 064 blocks). Past that, every unwritten read fails with `pruned history
-  unavailable` and chain 1 freezes while the block head still advances. A new
-  host resolves its own with `make mainnet-repin` (a new epoch), or omits the
-  line to resolve a fresh pin at start-up. `chains.venue.fork_pin` is omitted
+- `chains.l1.fork_pin` — **the epoch's identity, written by `make epoch`.** The
+  template leaves it commented out: a pin is only valid while it is final on
+  the source and inside the source's state window (past that, every unwritten
+  read fails with `pruned history unavailable`) and inside the engine's replay
+  bound (10 064 blocks; past that the engine pauses for good). A host starts
+  its epoch with `make epoch T_PIN=<a finalized source block>`.
+  `chains.venue.fork_pin` is omitted
   from the template for the mirror-image reason: the keyless public fork source
   serves `latest` only, and a pin the fresh node's state does not agree with
   trips the engine's epoch-rollback guard.
@@ -496,7 +496,30 @@ make substrate-attest                # read-only substrate invariants
 make logs-check                      # warnings/errors per component, normalized
 ```
 
-Drills and repairs (re-pins, snapshots, blob pruning) are the `repin`,
-`snapshot`, `prune-blobs` targets in `make help`; each is instance-parameterized
-(`make repin INSTANCE=diorama-mainnet`), idempotent, and states its own
-prerequisite in its header comment.
+**The reset is one command, for both chains at once:**
+
+```sh
+make epoch T_PIN=<chain-1 block> [V_PIN=<chain-999 block>]
+```
+
+A chain rewrite on either chain is a full reset of the harness, so there is no
+per-instance re-pin: `make epoch` stops all three instances, clears every piece
+of the old epoch's state (anvil dumps, pins and boot markers; engine cursors,
+shadow registries and journals; the simulator's and the bridge's state), writes
+the pins, builds the images at their sources' commit, applies, and ends with
+assertions and a five-minute soak. It exits 0 only when every assertion holds
+(`scripts/epoch.sh` lists them). `T_PIN` must be final on the source; without
+`V_PIN` the fork source's head minus 20 is resolved once, printed and written
+like an explicit pin. The consumer's own deployment is redeployed afterwards.
+
+Between epochs both anvils keep their chain in a state file on their volume
+(dumped periodically and on a clean stop), and refuse to boot from the pin
+once the volume has a history: a missing or torn state file is a hard failure
+to look at, never a silent rewind.
+
+Images carry their sources' commit as the tag. `make build` writes the tag
+into the manifests, so `make diff` shows a built-but-unrolled change and
+`make apply` rolls it; commit the manifest edit.
+
+Snapshots and blob pruning for the optional local reth are the `snapshot` and
+`prune-blobs` targets in `make help`.
