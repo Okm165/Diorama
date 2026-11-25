@@ -345,31 +345,23 @@ pub struct EngineSection {
     pub closures: ClosuresSection,
 }
 
-/// `[services.engine.feed_bridge]`: live parent-chain feed answers →
-/// `updateAnswer` on the devnet's mock aggregators.
+/// `[services.engine.feed_bridge]`: the parent chain's feed rounds → the
+/// devnet's mirror aggregators. The bridge installs its targets and writes
+/// them silently, so the section names no writer account and no confirmation
+/// window: there is no transaction to sign or to wait for.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FeedBridgeSection {
-    /// Poll cadence for the source aggregators.
+    /// The reconciliation cadence (the primary cadence is the applied block).
     pub poll_interval_ms: u64,
-    /// How long a published answer may stay unconfirmed before the bridge
-    /// re-publishes it (the outcome-unknown reconciliation: an anvil pool is
-    /// not durable and a same-nonce sender can displace ours — measured: a
-    /// deploy sharing the writer account wedged a feed in `pending` forever).
-    /// The deployment declares the window: it must exceed the parent block
-    /// cadence and the pool wait, and the re-send is idempotent.
-    pub confirm_window_ms: u64,
-    /// The account that submits `updateAnswer` on T (auto-impersonate makes
-    /// any address usable; the mock's own access control decides who may).
-    /// Give it a *dedicated* account: sharing one with a concurrent sender
-    /// (e.g. the deployment's deployer, which is anvil account 0) races nonces.
-    pub writer: Address,
-    /// The feeds to bridge (one row per mock aggregator).
+    /// The feeds to bridge (one row per mirror aggregator).
     pub feeds: Vec<FeedSection>,
 }
 
-/// One bridged feed: the parent chain's aggregator is the source, the
-/// devnet's mock aggregator the write target.
+/// One bridged feed: the parent chain's aggregator is the source; the target
+/// is the devnet address the bridge installs the mirror aggregator at (the
+/// canonical aggregator address, listed in `fixture_addresses` so the parent's
+/// diffs never write into it).
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FeedSection {

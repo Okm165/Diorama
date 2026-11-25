@@ -49,12 +49,6 @@ pub use error::{Error, Result};
 pub use http::StatusResponse;
 pub use service::main_entry;
 
-/// Wall-clock milliseconds (the feed bridge's confirmation-window ages) — the
-/// shared definition lives in `diorama_config`'s boot module; this crate-root
-/// binding keeps `crate::now_ms()` the one spelling at the call sites. Not
-/// re-exported: the entry points are this crate's public surface.
-use diorama_config::boot::now_ms;
-
 #[cfg(test)]
 mod design_assertions {
     /// The Rust-for-Rustaceans pin: every public type is

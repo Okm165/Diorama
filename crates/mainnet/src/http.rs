@@ -110,7 +110,6 @@ diorama_devnet::http_status_map!(Error, "admin request failed" {
     // NotConfigured / NotFound the same way).
     Error::FeedBridgeUnconfigured => StatusCode::CONFLICT,
     Error::FeedBridgeUnknown { .. } => StatusCode::NOT_FOUND,
-    Error::FeedBridgeWaiting { .. } => StatusCode::SERVICE_UNAVAILABLE,
 });
 
 /// The engine's control surface: the shared route table plus this profile's
@@ -194,12 +193,6 @@ mod tests {
                 feed: "ETH/USD".into()
             }),
             StatusCode::NOT_FOUND
-        );
-        assert_eq!(
-            status(Error::FeedBridgeWaiting {
-                feed: "ETH/USD".into()
-            }),
-            StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(
             status(Error::WrongChain {

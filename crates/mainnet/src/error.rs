@@ -111,19 +111,11 @@ pub enum Error {
         source: Box<Error>,
     },
 
-    /// The mock and the real aggregator disagree on decimals: writing the
-    /// source's answer unscaled would poison every consumer.
-    #[error("feed `{feed}`: source decimals {have} != target decimals {want}")]
-    FeedBridgeDecimals { feed: String, have: u8, want: u8 },
-
     #[error("feed bridge ABI: {what}: {detail}")]
     FeedBridgeAbi { what: &'static str, detail: String },
 
     #[error("feed bridge: no feed named `{feed}`")]
     FeedBridgeUnknown { feed: String },
-
-    #[error("feed `{feed}`: the target aggregator is not installed yet (the devnet's fixture deploy installs it)")]
-    FeedBridgeWaiting { feed: String },
 }
 
 /// The crate's result: `Result<T>` everywhere (the error is fixed).

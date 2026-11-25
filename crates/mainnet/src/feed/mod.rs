@@ -1,23 +1,29 @@
-//! The feed bridge: the parent chain's live feed answers
-//! → `updateAnswer` on the devnet's mock aggregators.
+//! The feed bridge: the parent chain's live feed rounds → the devnet's
+//! mirror aggregators.
 //!
-//! Why it exists: the consumer harness periodically re-publishes its own mock
-//! answers; in mirror mode **the bridge is the single price writer** for the
-//! mock aggregators (their refresher is off, §17.2). The value's source is the
-//! *parent chain's* aggregator for the same feed (the mirror is a mainnet
-//! mirror: live prices come from mainnet's own Chainlink contracts, read at
-//! the follow head via reth).
+//! **The bridge is the single price writer** of every feed it is configured
+//! for, and it owns the target end to end: it installs the mirror runtime at
+//! the target address itself (the canonical aggregator address, so the
+//! consumer reads the address it reads in production) and writes each source
+//! round onto it. The value's source is the *parent chain's* aggregator for
+//! the same feed, read at the source block the applier last landed on T — the
+//! devnet serves the round mainnet served at that block, never a newer one.
 //!
-//! Scenario discipline: a scenario's crash writes the mock aggregator
-//! directly. The bridge detects that (the target no longer holds what the
-//! bridge last wrote) and **pauses the feed** instead of overwriting the
-//! scenario's value; `resume` hands the feed back. That is the §17.2 rule:
-//! "the bridge pauses the crashed feed (divergence detection) and hand-back
-//! restores".
+//! Stamping carries the source: the target's `updatedAt` is the source
+//! round's own `updatedAt`. T's clock is aligned to the source's block
+//! timestamps, so a round's age on T is its age on mainnet — a feed that is
+//! quiet for its heartbeat reads as old here exactly as it does there, and a
+//! stopped publisher goes stale. Nothing re-stamps a round to keep it fresh.
 //!
-//! Stamping is chain-native by construction: `updateAnswer` records the block
-//! timestamp of the T block that mines the bridge's tx — feeds are stamped in
-//! the devnet chain's own domain, never in wall time.
+//! Every write is silent (`anvil_setStorageAt`): no transaction, no writer
+//! account, no nonce and no block to wait for, so a chain without a producer
+//! cannot wedge the bridge (measured 2026-11-23: 17,781 `nonce too low`
+//! refusals in five hours while T mined nothing).
+//!
+//! Scenario discipline: a scenario's crash writes the target directly. The
+//! bridge detects that (the target no longer holds the round the bridge last
+//! wrote) and **pauses the feed** instead of overwriting the scenario's
+//! value; `resume` hands the feed back.
 pub(crate) mod chainlink;
 pub(crate) mod http;
 pub(crate) mod metrics;
@@ -25,21 +31,17 @@ pub(crate) mod policy;
 
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
-use alloy_primitives::Address;
 use diorama_config::FeedSection;
 use diorama_devnet::facts::Fact;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 pub(crate) use http::admin_routes;
 
-use crate::feed::chainlink::{
-    publish, read_answer, read_answer_with_stamp, read_decimals, read_target_decimals,
-    target_decimals,
-};
+use crate::feed::chainlink::{install, is_installed, read_decimals, read_round, write_round, Round};
 pub(crate) use crate::feed::metrics::FeedBridgeMetrics;
-use crate::feed::policy::{step, Step, ValueState};
+use crate::feed::policy::{step, Step};
 
 /// Who owns a feed's value: the bridge writes it from the source; a scenario
 /// owns it (the pause) until the hand-back.
@@ -91,81 +93,55 @@ impl AtomicOwner {
 /// pass compares against).
 struct FeedRuntime {
     section: FeedSection,
-    values: Mutex<ValueState>,
+    /// The round the bridge last wrote (or found already in step). `None` is
+    /// first contact: a fresh install, a restart, or a hand-back.
+    written: Mutex<Option<Round>>,
     /// Who owns this feed's value: the bridge from the source, or a scenario
     /// (the pause) until the hand-back.
     owner: AtomicOwner,
     /// The last pass fault, when one happened (the verifier caught a wiped
-    /// target error-looping invisibly: /admin/feed showed a stale confirmed
-    /// value and the counter never moved).
+    /// target error-looping invisibly: /admin/feed showed a stale value and
+    /// the counter never moved).
     last_error: Mutex<Option<String>>,
-    /// The source's decimals (read at boot; the target must match).
-    source_decimals: u8,
-    /// The target's decimals, resolved once the target is readable. `None`
-    /// while the target is not installed yet — a fact the bridge *waits* on
-    /// (the devnet's fixture deploy installs the mock aggregators, so refusing
-    /// to boot would couple the mirror's start to that deploy's order).
-    decimals: Mutex<Option<u8>>,
+    /// The source's decimals (read at boot; the install writes the same).
+    decimals: u8,
 }
 
 impl FeedRuntime {
-    /// The target's decimals, resolved the first time the target is readable
-    /// and cached. `None` = not installed yet (the decode of an empty return
-    /// is the *fact*; a transport fault still surfaces).
-    async fn decimals(&self, target_rpc: &diorama_anvil::Rpc) -> Result<Option<u8>> {
-        if let Some(d) = *self
-            .decimals
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-        {
-            return Ok(Some(d));
-        }
-        let Some(decoded) = read_target_decimals(target_rpc, self.section.target).await? else {
-            // An empty return does not decode: the *fact* is "no code yet".
-            return Ok(None);
-        };
-        if decoded != self.source_decimals {
-            return Err(Error::FeedBridgeDecimals {
-                feed: self.section.name.clone(),
-                have: self.source_decimals,
-                want: decoded,
-            });
-        }
+    fn written(&self) -> Option<Round> {
+        *self.written.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_written(&self, round: Option<Round>) {
+        *self.written.lock().unwrap_or_else(PoisonError::into_inner) = round;
+    }
+
+    fn set_last_error(&self, error: Option<String>) {
         *self
-            .decimals
+            .last_error
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(decoded);
-        tracing::info!(
-            feed = %self.section.name,
-            decimals = decoded,
-            "feed target appeared; the bridge starts publishing"
-        );
-        Ok(Some(decoded))
+            .unwrap_or_else(PoisonError::into_inner) = error;
     }
 }
 
-// TRUST: the mock aggregators are the devnet's own price surface. The guards:
-// both sides' decimals must match at boot (an unscaled answer would poison
-// every consumer), and a value the bridge did not write pauses the feed — a
-// scenario's crash is never overwritten.
+// TRUST: the mirror aggregators are the devnet's own price surface. The
+// guards: the install writes the source's decimals (an unscaled answer would
+// poison every consumer), and a round the bridge did not write pauses the
+// feed — a scenario's crash is never overwritten.
 
 pub(crate) struct FeedBridge {
     feeds: Vec<FeedRuntime>,
-    /// The account that submits `updateAnswer` on T (auto-impersonate makes
-    /// any address usable; the mock's own access control decides who may).
-    writer: Address,
     poll: Duration,
-    /// How long a publish may stay unconfirmed before it is re-sent (the
-    /// outcome-unknown reconciliation; config `confirm_window_ms`).
-    confirm_window_ms: u64,
+    /// The cheatcode batch bound the applier uses (the deployment's contract).
+    chunk_size: usize,
     /// Shared with the Ctx so `/metrics` renders the bridge's counters.
     pub metrics: Arc<FeedBridgeMetrics>,
 }
 
 impl FeedBridge {
-    /// Build the bridge: read both sides' decimals for every feed up front
-    /// (a mismatch or an unreachable feed is a boot fault naming it — a
-    /// silently mis-scaled price would poison every scenario).
+    /// Build the bridge: read the source's decimals for every feed up front
+    /// (an unreachable source feed is a boot fault naming it — a silently
+    /// mis-scaled price would poison every scenario).
     pub async fn new(ctx: &Ctx) -> Result<Self> {
         let section = ctx
             .engine
@@ -174,36 +150,26 @@ impl FeedBridge {
             .ok_or(Error::FeedBridgeUnconfigured)?;
         let mut feeds = Vec::with_capacity(section.feeds.len());
         for feed in &section.feeds {
-            feeds.push(Self::feed_runtime(ctx, feed).await?);
+            let decimals = read_decimals(&ctx.source_rpc, feed.source)
+                .await
+                .map_err(|e| Error::FeedBridgeFeed {
+                    feed: feed.name.clone(),
+                    what: "source decimals",
+                    source: Box::new(e),
+                })?;
+            feeds.push(FeedRuntime {
+                section: feed.clone(),
+                written: Mutex::new(None),
+                owner: AtomicOwner::new(FeedOwner::Bridge),
+                last_error: Mutex::new(None),
+                decimals,
+            });
         }
         Ok(Self {
             feeds,
-            writer: section.writer,
             poll: Duration::from_millis(section.poll_interval_ms),
-            confirm_window_ms: section.confirm_window_ms,
+            chunk_size: ctx.engine.loops.chunk_size,
             metrics: ctx.feed_bridge_metrics.clone(),
-        })
-    }
-
-    /// One feed's runtime: read both sides' decimals up front — a mismatch or
-    /// an unreachable *source* is a boot fault naming it (a silently
-    /// mis-scaled price would poison every scenario).
-    async fn feed_runtime(ctx: &Ctx, feed: &FeedSection) -> Result<FeedRuntime> {
-        let source = read_decimals(&ctx.source_rpc, feed.source)
-            .await
-            .map_err(|e| Error::FeedBridgeFeed {
-                feed: feed.name.clone(),
-                what: "source decimals",
-                source: Box::new(e),
-            })?;
-        let decimals = target_decimals(&ctx.target_rpc, feed, source).await?;
-        Ok(FeedRuntime {
-            section: feed.clone(),
-            values: Mutex::new(ValueState::default()),
-            owner: AtomicOwner::new(FeedOwner::Bridge),
-            last_error: Mutex::new(None),
-            source_decimals: source,
-            decimals: Mutex::new(decimals),
         })
     }
 
@@ -212,24 +178,18 @@ impl FeedBridge {
     ///
     /// A source feed answer can only move in a source block, and the applier
     /// mirrors every one, so `ctx.feed_wake` is the primary cadence. The timer
-    /// remains for the cases the wake cannot cover (a heartbeat re-stamp the
-    /// applier did not surface, a bridge that started after the block, a
-    /// source read that failed transiently).
+    /// remains for the cases the wake cannot cover (a bridge that started
+    /// after the block, a source read that failed transiently, a catch-up
+    /// that does not wake per block).
     pub async fn run(self: Arc<Self>, ctx: Arc<Ctx>) {
         loop {
             for feed in &self.feeds {
                 if let Err(e) = self.pass_one(&ctx, feed).await {
                     self.metrics.inc_pass_errors();
-                    *feed
-                        .last_error
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(e.to_string());
+                    feed.set_last_error(Some(e.to_string()));
                     tracing::warn!(feed = %feed.section.name, error = %e, "feed bridge pass failed; will retry");
                 } else {
-                    *feed
-                        .last_error
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+                    feed.set_last_error(None);
                 }
             }
             tokio::select! {
@@ -240,98 +200,108 @@ impl FeedBridge {
         }
     }
 
-    /// One feed, one pass.
-    #[allow(clippy::too_many_lines)] // one state machine: the step arms are the protocol
+    /// One feed, one pass: make sure the target is the bridge's own runtime,
+    /// read both sides, and apply the policy's decision.
     async fn pass_one(&self, ctx: &Ctx, feed: &FeedRuntime) -> Result<()> {
         if feed.owner.load() == FeedOwner::Scenario {
             return Ok(());
         }
-        let Some((decimals, target_now, source_now, source_stamp)) =
-            self.read_state(ctx, feed).await?
-        else {
+        // The source is read at the block T mirrors, not at the source's own
+        // head: a round T's clock has not reached yet would carry a stamp in
+        // T's future. Before the first applied block there is nothing to
+        // mirror.
+        let Some(at) = ctx.plane.state.source_last_block()? else {
             return Ok(());
         };
-        let state = feed_state(feed);
-        let now = crate::now_ms();
-        match step(
-            state,
-            target_now,
-            source_now,
-            source_stamp,
-            now,
-            self.confirm_window_ms,
-        ) {
-            Step::Confirm => {
-                if let Some((answer, source_stamp)) = confirm(feed) {
-                    ctx.plane.facts.publish(Fact::FeedConfirmed {
-                        chain: "t",
-                        feed: feed.section.name.clone(),
-                        target: feed.section.target,
-                        answer,
-                        source_stamp,
-                    });
-                }
-                Ok(())
-            }
-            Step::WaitPending | Step::SkipUnchanged => Ok(()),
-            Step::Publish(answer) => {
-                publish(&ctx.target_rpc, feed.section.target, self.writer, answer).await?;
-                record_publish(feed, &self.metrics, answer, source_stamp, now);
-                ctx.plane.facts.publish(Fact::FeedPublished {
-                    chain: "t",
-                    feed: feed.section.name.clone(),
-                    target: feed.section.target,
-                    answer,
-                    source_stamp,
-                });
-                tracing::info!(feed = %feed.section.name, answer, source_stamp, decimals, "feed bridge published");
-                Ok(())
-            }
-            Step::Pause { found } => {
-                pause_feed(feed, &self.metrics, state, found);
-                ctx.plane.facts.publish(Fact::FeedPaused {
-                    chain: "t",
-                    feed: feed.section.name.clone(),
-                    target: feed.section.target,
-                    found,
-                });
-                Ok(())
-            }
+        self.ensure_installed(ctx, feed).await?;
+        let (source, _) = read_round(&ctx.source_rpc, feed.section.source, Some(at)).await?;
+        let (target, served_round_id) =
+            read_round(&ctx.target_rpc, feed.section.target, None).await?;
+        match step(feed.written(), target, source) {
+            Step::Held => feed.set_written(Some(source)),
+            Step::Publish => self.publish(ctx, feed, source, served_round_id).await?,
+            Step::Pause { found } => self.pause_on(ctx, feed, found),
         }
+        Ok(())
     }
 
-    /// One pass's chain reads: the target's installed decimals/answer and the
-    /// source's answer/stamp. `None` means wait (the target is absent or was
-    /// just forgotten).
-    async fn read_state(
+    /// Write the source's round onto the target and record it as the bridge's.
+    async fn publish(
         &self,
         ctx: &Ctx,
         feed: &FeedRuntime,
-    ) -> Result<Option<(u8, i128, i128, u64)>> {
-        let Some(decimals) = feed.decimals(&ctx.target_rpc).await? else {
-            // The target is not installed yet; wait (the read retries each
-            // pass and the feed starts publishing the moment it appears).
-            return Ok(None);
-        };
-        let (source_now, source_stamp) =
-            read_answer_with_stamp(&ctx.source_rpc, feed.section.source).await?;
-        let Some(target_now) = self.target_answer(ctx, feed).await? else {
-            return Ok(None);
-        };
-        Ok(Some((decimals, target_now, source_now, source_stamp)))
+        source: Round,
+        served_round_id: u128,
+    ) -> Result<()> {
+        write_round(
+            &ctx.target_rpc,
+            feed.section.target,
+            source,
+            served_round_id,
+            self.chunk_size,
+        )
+        .await?;
+        feed.set_written(Some(source));
+        self.metrics.record_update(&feed.section.name);
+        ctx.plane.facts.publish(Fact::FeedPublished {
+            chain: "t",
+            feed: feed.section.name.clone(),
+            target: feed.section.target,
+            answer: source.answer,
+            source_stamp: source.updated_at,
+        });
+        tracing::info!(
+            feed = %feed.section.name,
+            answer = source.answer,
+            source_stamp = source.updated_at,
+            "feed bridge published"
+        );
+        Ok(())
     }
 
-    /// The target's answer; a bridge-ABI fault forgets the target so the next
-    /// pass re-installs it, and a missing target is a wait.
-    async fn target_answer(&self, ctx: &Ctx, feed: &FeedRuntime) -> Result<Option<i128>> {
-        match read_answer(&ctx.target_rpc, feed.section.target).await {
-            Ok(value) => Ok(Some(value)),
-            Err(e @ Error::FeedBridgeAbi { .. }) => {
-                forget_target(feed, &e);
-                Ok(None)
-            }
-            Err(e) => Err(e),
+    /// A scenario owns this feed's value now; the bridge pauses it (resume
+    /// hands back).
+    fn pause_on(&self, ctx: &Ctx, feed: &FeedRuntime, found: Round) {
+        feed.owner.store(FeedOwner::Scenario);
+        self.metrics.record_pause(&feed.section.name);
+        ctx.plane.facts.publish(Fact::FeedPaused {
+            chain: "t",
+            feed: feed.section.name.clone(),
+            target: feed.section.target,
+            found: found.answer,
+        });
+        tracing::warn!(
+            feed = %feed.section.name,
+            written = ?feed.written(),
+            found = ?found,
+            "a scenario owns this feed's value now; the bridge paused it (resume to hand back)"
+        );
+    }
+
+    /// The target holds the mirror runtime with the source's decimals, or the
+    /// bridge installs it now. A fresh fork serves the real aggregator proxy
+    /// at the canonical address (whose round is frozen at the pin), and a
+    /// chain reset takes an install with it; either way the next pass is
+    /// first contact.
+    async fn ensure_installed(&self, ctx: &Ctx, feed: &FeedRuntime) -> Result<()> {
+        if is_installed(&ctx.target_rpc, feed.section.target, feed.decimals).await? {
+            return Ok(());
         }
+        install(
+            &ctx.target_rpc,
+            feed.section.target,
+            feed.decimals,
+            self.chunk_size,
+        )
+        .await?;
+        feed.set_written(None);
+        tracing::info!(
+            feed = %feed.section.name,
+            target = %feed.section.target,
+            decimals = feed.decimals,
+            "feed bridge installed the mirror aggregator at the target"
+        );
+        Ok(())
     }
 
     /// The admin list: each feed's state.
@@ -339,29 +309,20 @@ impl FeedBridge {
         self.feeds
             .iter()
             .map(|f| {
-                let values = *f
-                    .values
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let written = f.written();
                 FeedStatus {
                     name: f.section.name.clone(),
                     target: format!("{:?}", f.section.target).to_lowercase(),
                     source: format!("{:?}", f.section.source).to_lowercase(),
                     owner: f.owner.load(),
-                    confirmed_answer: values.confirmed,
-                    confirmed_source_stamp: values.confirmed_source_stamp,
-                    pending_answer: values.pending,
-                    pending_source_stamp: values.pending_source_stamp,
-                    pending_since_ms: values.pending_since_ms,
+                    confirmed_answer: written.map(|r| r.answer),
+                    confirmed_source_stamp: written.map(|r| r.updated_at),
                     last_error: f
                         .last_error
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .unwrap_or_else(PoisonError::into_inner)
                         .clone(),
-                    decimals: *f
-                        .decimals
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    decimals: f.decimals,
                 }
             })
             .collect()
@@ -374,47 +335,39 @@ impl FeedBridge {
         Ok(())
     }
 
-    /// Hand a feed back to the bridge; the *confirmed* value is forgotten so
-    /// the next pass re-establishes the source's value (the hand-back rule),
-    /// while a value published by `override` is still awaited as pending.
+    /// Hand a feed back to the bridge; the written round is forgotten so the
+    /// next pass is first contact and re-establishes the source's round (the
+    /// hand-back rule).
     pub fn resume(&self, name: &str) -> Result<()> {
         let feed = self.find(name)?;
+        feed.set_written(None);
         feed.owner.store(FeedOwner::Bridge);
-        let mut state = feed
-            .values
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.confirmed = None;
-        state.confirmed_source_stamp = None;
         Ok(())
     }
 
-    /// Own a feed's value now: publish `answer` and pause (a scripted crash).
-    /// Refused while the target is not installed: a "crash" written to an
-    /// empty address would report success and change nothing.
-    pub async fn override_answer(
-        &self,
-        target_rpc: &diorama_anvil::Rpc,
-        name: &str,
-        answer: i128,
-    ) -> Result<()> {
+    /// Own a feed's value now: write `answer` and pause (a scripted crash).
+    /// The round is stamped at T's head — a scenario's observation is made on
+    /// the devnet, at the devnet's time.
+    pub async fn override_answer(&self, ctx: &Ctx, name: &str, answer: i128) -> Result<()> {
         let feed = self.find(name)?;
-        if feed.decimals(target_rpc).await?.is_none() {
-            return Err(Error::FeedBridgeWaiting {
-                feed: name.to_string(),
-            });
-        }
-        publish(target_rpc, feed.section.target, self.writer, answer).await?;
-        let mut state = feed
-            .values
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.pending = Some(answer);
-        state.pending_source_stamp = None;
-        state.pending_since_ms = Some(crate::now_ms());
-        drop(state);
+        self.ensure_installed(ctx, feed).await?;
+        let head = ctx.target_rpc.block_number().await?;
+        let (_, block) = ctx.target_rpc.head_and_block(head).await?;
+        let (_, served_round_id) = read_round(&ctx.target_rpc, feed.section.target, None).await?;
+        // The owner first: a pass racing the write must not read the
+        // scenario's round as its own to overwrite.
         feed.owner.store(FeedOwner::Scenario);
-        Ok(())
+        write_round(
+            &ctx.target_rpc,
+            feed.section.target,
+            Round {
+                answer,
+                updated_at: block.header.timestamp,
+            },
+            served_round_id,
+            self.chunk_size,
+        )
+        .await
     }
 
     fn find(&self, name: &str) -> Result<&FeedRuntime> {
@@ -427,96 +380,6 @@ impl FeedBridge {
     }
 }
 
-/// The feed's value state (a poisoned lock is recovered: the state is a plain
-/// value, not a registry).
-fn feed_state(feed: &FeedRuntime) -> ValueState {
-    *feed
-        .values
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// The confirmation window elapsed: the pending answer and its source stamp
-/// become confirmed. Returns the confirmed pair when there was one, so the
-/// caller can publish the fact (a no-op confirm is not a fact).
-fn confirm(feed: &FeedRuntime) -> Option<(i128, u64)> {
-    let mut state = feed
-        .values
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let confirmed = state.pending.zip(state.pending_source_stamp);
-    state.confirmed = state.pending;
-    state.confirmed_source_stamp = state.pending_source_stamp;
-    state.pending = None;
-    state.pending_source_stamp = None;
-    state.pending_since_ms = None;
-    confirmed
-}
-
-/// Record the published answer and the source stamp behind it; a pending
-/// publish that did not land within the window is re-published (warned).
-fn record_publish(
-    feed: &FeedRuntime,
-    metrics: &FeedBridgeMetrics,
-    answer: i128,
-    source_stamp: u64,
-    now: u64,
-) {
-    let mut state = feed
-        .values
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if state.pending.is_some() {
-        tracing::warn!(
-            feed = %feed.section.name,
-            age_ms = now.saturating_sub(state.pending_since_ms.unwrap_or(now)),
-            answer,
-            source_stamp,
-            "the pending publish did not land within the confirmation window; re-publishing"
-        );
-    }
-    state.pending = Some(answer);
-    state.pending_source_stamp = Some(source_stamp);
-    state.pending_since_ms = Some(now);
-    metrics.record_update(&feed.section.name);
-}
-
-/// Forget the resolved decimals *and* the value state: the target's code is
-/// gone (a re-pin wiped the devnet's fixture deploy, or the operator
-/// re-pointed the feed). The reappeared target is first contact again — the
-/// epoch rule: the devnet's values are gone with the old base. A transport
-/// fault stays a fault (the caller only routes ABI faults here).
-fn forget_target(feed: &FeedRuntime, error: &Error) {
-    *feed
-        .decimals
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-    *feed
-        .values
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = ValueState::default();
-    tracing::warn!(
-        feed = %feed.section.name,
-        target = %feed.section.target,
-        error = %error,
-        "feed target vanished; waiting for it to reappear"
-    );
-}
-
-/// A scenario owns this feed's value now; the bridge pauses it (resume hands
-/// back).
-fn pause_feed(feed: &FeedRuntime, metrics: &FeedBridgeMetrics, state: ValueState, found: i128) {
-    feed.owner.store(FeedOwner::Scenario);
-    metrics.record_pause(&feed.section.name);
-    tracing::warn!(
-        feed = %feed.section.name,
-        confirmed = ?state.confirmed,
-        pending = ?state.pending,
-        found,
-        "a scenario owns this feed's value now; the bridge paused it (resume to hand back)"
-    );
-}
-
 /// The `/admin/feed` list row.
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct FeedStatus {
@@ -525,22 +388,14 @@ pub(crate) struct FeedStatus {
     pub source: String,
     /// Who owns the value now (the pause's own name).
     pub owner: FeedOwner,
-    /// The last value the chain confirmed the bridge wrote.
+    /// The answer of the round the bridge last wrote (or found in step).
     pub confirmed_answer: Option<i128>,
-    /// The source round's `updatedAt` behind `confirmed_answer` — the
-    /// heartbeat identity, so a quiet feed that republished is visible.
+    /// That round's `updatedAt` — the source's own stamp, and the stamp the
+    /// target serves.
     pub confirmed_source_stamp: Option<u64>,
-    /// A publish awaiting its block, when one is in flight.
-    pub pending_answer: Option<i128>,
-    /// The source stamp carried by the in-flight publish.
-    pub pending_source_stamp: Option<u64>,
-    /// When that publish was sent (ms since the epoch): a pending older than
-    /// `confirm_window_ms` means it is about to be re-sent (the outcome-unknown
-    /// reconciliation) — the operator sees the wait, not a silent stall.
-    pub pending_since_ms: Option<u64>,
-    /// The last pass fault (a wiped target, a source outage), when one is
+    /// The last pass fault (a source outage, a refused write), when one is
     /// active: /admin/feed must show a stuck feed, not a stale success.
     pub last_error: Option<String>,
-    /// The target's decimals; `None` while the target is not installed yet.
-    pub decimals: Option<u8>,
+    /// The feed's decimals (the source's; the install writes the same).
+    pub decimals: u8,
 }

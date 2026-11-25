@@ -549,37 +549,35 @@ port = 8080
         assert_eq!(inst.endpoint_defaults, diorama_anvil::PoolPolicy::default());
     }
 
-    /// A feed bridge has no honest confirmation window unless the deployment
-    /// declares one: the old 60 s serde default was an invented freshness
-    /// bound. Omitting it is a load error naming the key.
+    /// The feed bridge writes silently: a section that still names the
+    /// transaction era's writer account or confirmation window is refused by
+    /// name, not ignored (a dead key reads as a control that does nothing).
     #[test]
-    fn a_feed_bridge_requires_its_confirmation_window() {
+    fn a_feed_bridge_names_no_writer_and_no_confirmation_window() {
         let src = format!(
-            "{}\n[services.engine.feed_bridge]\npoll_interval_ms = 1000\nwriter = \"0x00000000000000000000000000000000000000a1\"\nfeeds = [{{ name = \"ETH/USD\", target = \"0x00000000000000000000000000000000000000a2\", source = \"0x00000000000000000000000000000000000000a3\" }}]\n",
+            "{}\n[services.engine.feed_bridge]\npoll_interval_ms = 1000\nfeeds = [{{ name = \"ETH/USD\", target = \"0x00000000000000000000000000000000000000a2\", source = \"0x00000000000000000000000000000000000000a3\" }}]\n",
             minimal_instance()
         );
-        let err = load_str(&src, &wiring()).expect_err("no confirmation window declared");
-        let mut text = err.to_string();
-        let mut source = std::error::Error::source(&err);
-        while let Some(cause) = source {
-            text.push_str(&format!("\n{cause}"));
-            source = cause.source();
-        }
-        assert!(text.contains("confirm_window_ms"), "{text}");
-
-        let declared = src.replace(
-            "poll_interval_ms = 1000",
-            "poll_interval_ms = 1000\nconfirm_window_ms = 60000",
-        );
-        let (inst, _) = load_str(&declared, &wiring()).expect("the declared window loads");
+        let (inst, _) = load_str(&src, &wiring()).expect("the section loads");
         assert_eq!(
             engine(&inst)
                 .feed_bridge
                 .as_ref()
                 .expect("[services.engine.feed_bridge]")
-                .confirm_window_ms,
-            60_000
+                .feeds
+                .len(),
+            1
         );
+        for dead in [
+            "confirm_window_ms = 60000",
+            "writer = \"0x00000000000000000000000000000000000000a1\"",
+        ] {
+            let stale = src.replace(
+                "poll_interval_ms = 1000",
+                &format!("poll_interval_ms = 1000\n{dead}"),
+            );
+            assert!(load_str(&stale, &wiring()).is_err(), "{dead} must be refused");
+        }
     }
 
     #[test]

@@ -1380,15 +1380,10 @@ fn check_engine(eng: &EngineSection, issues: &mut Vec<String>) {
     }
 }
 
-/// One feed bridge: cadence coherence, at least one feed, unique names.
+/// One feed bridge: a cadence, at least one feed, unique names.
 fn check_feed_bridge(fb: &FeedBridgeSection, issues: &mut Vec<String>) {
     if fb.poll_interval_ms == 0 {
         issues.push("services.engine.feed_bridge.poll_interval_ms must be > 0".into());
-    }
-    if fb.confirm_window_ms < fb.poll_interval_ms {
-        issues.push(
-            "services.engine.feed_bridge.confirm_window_ms must be >= poll_interval_ms".into(),
-        );
     }
     if fb.feeds.is_empty() {
         issues.push("services.engine.feed_bridge.feeds must not be empty".into());
