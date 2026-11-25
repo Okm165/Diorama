@@ -75,9 +75,9 @@ Two smaller notes:
 
 ## 4. Verdict
 
-**Can DALOC revoke and realize PnL without MPC? Yes for perps, no for spot.**
+**Can DALOC revoke and realize PnL without holding the agent key? Yes for perps, no for spot.**
 
-- Revocation: chain-native, proof-gated, already implemented — no key, no cosignature.
+- Revocation: chain-native, proof-gated, already implemented — no key needed.
 - Perp unwind: implemented and contract-originated; correctness depends on the builder's
   prices and on the class-transfer semantics.
 - Spot unwind: **not implemented anywhere in the path**. Until a spot-sell arm exists

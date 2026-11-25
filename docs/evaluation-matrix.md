@@ -85,9 +85,9 @@ agent/CM residue returned. Time-to-Active and every revert are logged.
 Read with A–F. Four rows above are superseded by the acceptance run and the rulings in
 [`two-day-closeout-2026-11-23.md`](./two-day-closeout-2026-11-23.md) §8–§9.
 
-1. **Key regime — no MPC dependency (owner ruling).** The agent key is one secp256k1 key the
-   owner (or the vault's curator) generates and holds; the 2-of-2 experiment was reverted
-   (`4075b261`, `b0f9867f`, `1bb5584c`). The venue-signature abstraction still holds
+1. **Key regime — one key the owner holds (owner ruling).** The agent key is one secp256k1 key
+   the owner (or the vault's curator) generates and holds; the earlier shared-key experiment was
+   reverted (`4075b261`, `b0f9867f`, `1bb5584c`). The venue-signature abstraction still holds
    (`VenueSignatureScheme: preimage → digest → recover`), so another venue swaps one object.
    **Liquidation never needs that key**: the ProofExecutor drives every arm of
    `UnifiedMarginAgent`, which *is* the HyperCore account, so no agent ECDSA signature exists

@@ -1,5 +1,7 @@
 # DALOC — 48-hour production-test report (2026-11-22 → 2026-11-23)
 
+> **Superseded on the key regime.** This dated report describes a shared-key design that was removed the same day; the agent key is one key the owner holds ([evaluation-matrix.md](./evaluation-matrix.md) §1). Read its key sections as history.
+
 Scope: the Diorama mirror (chains 1 + 999, local k3s), tested as production. Every number
 below is measured; where it is not, the text says so. The verdict ledger for individual
 drills is [`venue-parity-roadmap.md`](./venue-parity-roadmap.md) — this is the digest.

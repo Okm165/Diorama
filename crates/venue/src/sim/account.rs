@@ -35,7 +35,7 @@ pub(crate) const ISOLATED_MARGIN: &str = "isolated margin";
 pub(crate) const COST_BASIS: &str = "cost basis";
 pub(crate) const FILL_NOTIONAL: &str = "fill notional";
 
-/// One recorded API wallet (the agent identity the consumer's cosigner registers).
+/// One recorded API wallet (the agent identity the account's owner registers).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct AgentWallet {
     pub wallet: Address,

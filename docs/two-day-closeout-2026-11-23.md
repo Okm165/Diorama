@@ -1,5 +1,7 @@
 # DALOC — two-day close-out (2026-11-22 → 2026-11-23)
 
+> **Superseded on the key regime.** This dated report describes a shared-key design that was removed the same day; the agent key is one key the owner holds ([evaluation-matrix.md](./evaluation-matrix.md) §1). Read its key sections as history.
+
 Companion to [`48h-production-test-2026-11-23.md`](./48h-production-test-2026-11-23.md) and
 [`evaluation-matrix.md`](./evaluation-matrix.md). This file is the verdict on the two days:
 what changed in the product, what the mirror actually proves, which assumptions were wrong, and
