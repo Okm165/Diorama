@@ -27,7 +27,9 @@ NS_CCTP="${NS_CCTP:-diorama-cctp}"
 NS_CONSUMER="${NS_CONSUMER:-daloc}"
 PGUSER="${PGUSER:-daloc}"
 PGDATABASE="${PGDATABASE:-daloc}"
-CONSUMER_REGISTRY_PATH="${CONSUMER_REGISTRY_PATH:-/etc/consumer/chain-registry.env}"
+# The consumer's chain registry: the file its gateway names in its own
+# environment (CHAIN_REGISTRY_FILE), unless a path is given here.
+CONSUMER_REGISTRY_PATH="${CONSUMER_REGISTRY_PATH:-}"
 # Conservative decision bounds. Override per deployment only with a recorded
 # reason: these are the values the research conclusions rely on.
 MAINNET_LAG_BOUND="${MAINNET_LAG_BOUND:-60}"
@@ -138,6 +140,8 @@ else
 fi
 
 echo "== consumer deployment code =="
+[ -n "$CONSUMER_REGISTRY_PATH" ] \
+  || CONSUMER_REGISTRY_PATH=$("$K" -n "$NS_CONSUMER" exec deploy/gateway -- printenv CHAIN_REGISTRY_FILE 2>/dev/null | tr -d '\r')
 registry=$("$K" -n "$NS_CONSUMER" exec deploy/gateway -- cat "$CONSUMER_REGISTRY_PATH" 2>/dev/null || true)
 if [ -z "$registry" ]; then
   warning "chain registry unreadable from the gateway; contract-code checks skipped"
@@ -160,6 +164,112 @@ else
     address=$(printf '%s\n' "$registry" | sed -n "s/^${key}=//p")
     check_code "$NS_VENUE" anvil-v "$key" "$address"
   done
+fi
+
+echo "== consumer sale pools =="
+# The pools the consumer prices and sells through: one per pair and fee tier
+# of its swap-rate feeds (the indexer's SWAP_RATE_FEEDS; its liquidation
+# executor and its close's interest swap sell through the same pools),
+# resolved on the factory of the quoter the registry names.
+#
+# Chain 1's pools are the source's, mirrored: a pool must be in the engine's
+# record of accounts followed from the pin (`covered` in /state/cursor.json).
+# A pool outside the watch scope stays at the fork pin while the source trades
+# it; a watched pool not yet in the record is part the pin's state and part
+# the source's until the engine has adopted it.
+#
+# Chain 999 mirrors no pool: the venue follow reads a watched account's
+# balance, nonce and code and the slots its closures declare, never a pool's
+# storage. A pool there is the fork pin's state plus the devnet's own swaps,
+# and the scenario verb is its only writer (config/scenario.toml names the
+# pool; `make price-reset` swaps it to the venue's price, once). Its distance
+# from the venue's oracle is measured against the pool's own fee: an
+# arbitraged pool does not stay outside that band.
+feeds=$("$K" -n "$NS_CONSUMER" exec deploy/indexer -- printenv SWAP_RATE_FEEDS 2>/dev/null || true)
+pool_rows=$(printf '%s' "$feeds" | python3 -I -c '
+import json, sys
+try:
+    feeds = json.load(sys.stdin)
+except Exception:
+    raise SystemExit
+for feed in feeds:
+    for token_in, token_out in feed["pairs"]:
+        print(feed["chain_id"], token_in, token_out, feed["fee_tier"])
+' 2>/dev/null)
+if [ -z "$pool_rows" ] || [ -z "$registry" ]; then
+  bad "the consumer's swap-rate feeds or its registry are unreadable: its pools are not checked against the mirror"
+else
+  t_cast() { "$K" -n "$NS_MAINNET" exec deploy/anvil-t -- cast "$@" --rpc-url http://localhost:8545 2>/dev/null </dev/null | tr -d '\r'; }
+  v_cast() { "$K" -n "$NS_VENUE" exec deploy/anvil-v -- cast "$@" --rpc-url http://localhost:8545 2>/dev/null </dev/null | tr -d '\r'; }
+  covered=$("$K" -n "$NS_MAINNET" exec deploy/engine -- cat /state/cursor.json 2>/dev/null \
+    | json '" ".join(d.get("covered") or [])' | tr 'A-F' 'a-f')
+  watched=$("$K" -n "$NS_MAINNET" exec deploy/engine -- cat /etc/mirror/specialization.toml 2>/dev/null \
+    | awk '/^\[\[watchlist\]\]/ { f = 1; next } /^\[/ { f = 0 } f && /^address/ { gsub(/"/, "", $3); print tolower($3) }' | tr '\n' ' ')
+  scenario_pool() { # scenario_pool <pool> -> "<asset> <first venue market> <asset token>" of the row that names it
+    python3 -I -c '
+import sys, tomllib
+with open(sys.argv[1], "rb") as f:
+    table = tomllib.load(f)
+for asset, row in table.get("asset", {}).items():
+    if row.get("pool_999", "").lower() == sys.argv[2].lower():
+        print(asset, (row.get("venue") or "-").split()[0], row["token_999"])
+' "$(dirname "${BASH_SOURCE[0]}")/../config/scenario.toml" "$1"
+  }
+  while read -r chain token_in token_out fee; do
+    cast_on=t_cast; [ "$chain" = 1 ] || cast_on=v_cast
+    quoter=$(printf '%s\n' "$registry" | sed -n "s/^CHAIN_${chain}_SWAP_QUOTER_ADDRESS=//p")
+    factory=$($cast_on call "$quoter" 'factory()(address)')
+    pool=$($cast_on call "$factory" 'getPool(address,address,uint24)(address)' "$token_in" "$token_out" "$fee")
+    label="chain $chain $token_in -> $token_out fee $fee"
+    if [ -z "$pool" ] || [ "$pool" = "0x0000000000000000000000000000000000000000" ]; then
+      bad "$label: the factory of quoter ${quoter:-<none in the registry>} names no pool"
+      continue
+    fi
+    lower=$(printf '%s' "$pool" | tr 'A-F' 'a-f')
+    if [ "$chain" = 1 ]; then
+      case " $covered " in
+        *" $lower "*) ok "$label: pool $pool is followed from the pin" ; continue ;;
+      esac
+      case " $watched " in
+        *" $lower "*) bad "$label: pool $pool is watched and not yet adopted — part the pin's state, part the source's, until the engine logs 'watched accounts adopted'" ;;
+        *) bad "$label: pool $pool is not in the mainnet mirror's watch scope — it stays at the fork pin while the source trades it (add a [[watchlist]] entry to config/instances/diorama-mainnet/specialization.toml and apply)" ;;
+      esac
+      continue
+    fi
+    set -- $(scenario_pool "$pool")
+    if [ -z "${1:-}" ]; then
+      warning "$label: pool $pool has no writer — no row of config/scenario.toml names it, so it is the fork pin's state plus the devnet's own swaps"
+      continue
+    fi
+    asset=$1; coin=$2; base=$3
+    sqrt=$(v_cast call "$pool" 'slot0()(uint160,int24,uint16,uint16,uint16,uint8,bool)' | head -1 | awk '{print $1}')
+    token0=$(v_cast call "$pool" 'token0()(address)'); token1=$(v_cast call "$pool" 'token1()(address)')
+    dec0=$(v_cast call "$token0" 'decimals()(uint8)'); dec1=$(v_cast call "$token1" 'decimals()(uint8)')
+    oracle=$("$K" -n "$NS_VENUE" exec deploy/engine -- curl -s -m 5 -H 'content-type: application/json' \
+      -d '{"type":"metaAndAssetCtxs"}' http://venue-sim:8090/info 2>/dev/null </dev/null \
+      | json "next((ctx['oraclePx'] for market, ctx in zip(d[0]['universe'], d[1]) if market['name'] == '$coin'), None)")
+    verdict=$(python3 -I -c '
+import sys
+from decimal import Decimal, getcontext
+getcontext().prec = 60
+sqrt, dec0, dec1, base_is_0, oracle, fee = sys.argv[1:7]
+one_per_zero = (Decimal(sqrt) / Decimal(2) ** 96) ** 2 * Decimal(10) ** (int(dec0) - int(dec1))
+price = one_per_zero if base_is_0 == "1" else 1 / one_per_zero
+gap = price / Decimal(oracle) - 1
+band = Decimal(fee) / Decimal(1_000_000)
+print("out" if abs(gap) > band else "in", round(price, 6), round(gap * 100, 3), round(band * 100, 2))
+' "$sqrt" "$dec0" "$dec1" "$([ "${token0,,}" = "${base,,}" ] && echo 1 || echo 0)" "$oracle" "$fee" 2>/dev/null)
+    set -- $verdict
+    if [ "${1:-}" = in ]; then
+      ok "$label: pool $pool at $2, ${3} % from the venue's $coin oracle $oracle (inside its ${4} % fee)"
+    elif [ "${1:-}" = out ]; then
+      warning "$label: pool $pool at $2 is ${3} % from the venue's $coin oracle $oracle, outside its own ${4} % fee — nothing moves it between scenarios: make price-reset ASSET=$asset swaps it to the venue's price"
+    else
+      bad "$label: pool $pool could not be priced against the venue's $coin oracle (slot0 '${sqrt:-unread}', oracle '${oracle:-unread}')"
+    fi
+  done <<EOF_ROWS
+$pool_rows
+EOF_ROWS
 fi
 
 echo "== CCTP bridge =="
