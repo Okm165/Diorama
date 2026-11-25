@@ -53,6 +53,9 @@ T_PIN_MAX_AGE="${T_PIN_MAX_AGE:-9000}"
 # The follow's steady state is the 2-block margin plus the block in flight.
 LAG_MAX="${LAG_MAX:-8}"
 LAG_WAIT_SECS="${LAG_WAIT_SECS:-900}"
+# A cold read through a node answers in a fraction of a second when its fork
+# source does; the forwarder's first retry adds four.
+COLD_READ_MAX_SECS="${COLD_READ_MAX_SECS:-10}"
 
 T_NS=diorama-mainnet
 V_NS=diorama-venue
@@ -139,6 +142,18 @@ V_PIN_HASH=$(curl -s -m 20 -H 'content-type: application/json' \
   -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBlockByNumber\",\"params\":[\"$(printf '0x%x' "$V_PIN")\",false]}" "$V_SOURCE" | jq -r '.result.hash // empty')
 [ -n "$V_PIN_HASH" ] || die "the chain-999 fork source does not serve block $V_PIN"
 [ "$V_PIN" -le "$V_HEAD" ] || die "V_PIN $V_PIN is above the fork source's head $V_HEAD"
+
+# Every fork source the venue names beside the primary must be there too: a
+# fallback that is gone is found here, not on the day the primary fails.
+V_FALLBACKS=$(awk '/^fork_fallback_urls[[:space:]]*=/{f=1} f{print} f && /\]/{exit}' "$V_SPEC" | grep -oE '"https?://[^"]*"' | tr -d '"' || true)
+for url in $V_FALLBACKS; do
+  host=$(echo "$url" | sed -E 's#^https?://([^/]+).*#\1#')
+  [ "$(rpc "$url" eth_chainId '[]')" = 0x3e7 ] || die "the chain-999 fork source $host does not answer chain id 999"
+  hash=$(curl -s -m 20 -H 'content-type: application/json' \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBlockByNumber\",\"params\":[\"$(printf '0x%x' "$V_PIN")\",false]}" "$url" | jq -r '.result.hash // empty')
+  [ "$hash" = "$V_PIN_HASH" ] || die "the chain-999 fork source $host serves block $V_PIN as ${hash:-nothing}, not $V_PIN_HASH"
+  echo "chain 999  fork source $host answers and agrees on the pin block"
+done
 
 echo "chain 1    pin $T_PIN  hash $T_PIN_HASH  (source head $T_HEAD, finalized $T_FINAL, pin is $((T_HEAD - T_PIN)) behind head)"
 echo "chain 999  pin $V_PIN  hash $V_PIN_HASH  ($V_PIN_HOW)"
@@ -259,8 +274,11 @@ for i in "$T_NS" "$V_NS" "$C_NS"; do
   $MAKE --no-print-directory apply INSTANCE="$i" >/dev/null
   echo "$i: applied"
 done
-# The anvils fork before they serve (V from a rate-limited archive: 20 min is
-# its own startup budget); the engines and the bridge wait for them.
+# The forwarders first (each anvil forks through its own), then the anvils,
+# which fork before they serve (V from a public archive: 20 min is its own
+# startup budget); the engines and the bridge wait for them.
+$KUBECTL -n "$T_NS" rollout status deploy/fork-source --timeout=300s
+$KUBECTL -n "$V_NS" rollout status deploy/fork-source --timeout=300s
 $KUBECTL -n "$T_NS" rollout status deploy/anvil-t --timeout=1260s
 $KUBECTL -n "$V_NS" rollout status deploy/anvil-v --timeout=1260s
 $KUBECTL -n "$T_NS" rollout status deploy/engine --timeout=960s
@@ -348,6 +366,26 @@ ready=$($KUBECTL -n "$V_NS" exec deploy/venue-sim -- curl -s -m 10 -o /dev/null 
 markets=$($KUBECTL -n "$V_NS" exec deploy/venue-sim -- curl -s -m 10 -H 'content-type: application/json' -d '{"type":"meta"}' localhost:8090/info | jq -r '.universe | length')
 expect "venue-sim answers" "/readyz $ready, /info meta lists ${markets:-0} markets" \
   test "$ready" = 200 -a "${markets:-0}" -gt 0
+
+# A fresh fork has read almost nothing yet: every first touch of an address is
+# a request to the fork source. Three addresses nobody has touched, read
+# through each node; each must answer inside COLD_READ_MAX_SECS, or the fork
+# is not ready for a consumer whose first minutes are all cold reads.
+cold_reads() { # cold_reads <cast fn> <label> -> "a b c" seconds, 99 for a failed read
+  local i addr t0 out=""
+  for i in 1 2 3; do
+    addr="0x$(printf 'epoch cold read %s %s %s' "$STAMP" "$2" "$i" | sha256sum | cut -c1-40)"
+    t0=$(date +%s%N)
+    if "$1" balance "$addr" >/dev/null 2>&1; then out="$out $(( ($(date +%s%N) - t0) / 1000000 ))"; else out="$out 99000"; fi
+  done
+  echo "$out"
+}
+for side in t v; do
+  [ "$side" = t ] && chain=1 || chain=999
+  got=$(cold_reads "${side}_cast" "$chain"); worst=$(echo "$got" | tr ' ' '\n' | sort -n | tail -1)
+  expect "chain-$chain cold reads" "three untouched addresses through the node:$(echo "$got" | sed 's/ \([0-9]*\)/ \1 ms/g') (bound ${COLD_READ_MAX_SECS}s each; 99000 = failed)" \
+    at_most "$worst" $((COLD_READ_MAX_SECS * 1000))
+done
 
 # The clocks. T's blocks carry the source's block timestamps (the follow
 # margin behind its head, so tens of seconds behind the wall clock); V's carry
