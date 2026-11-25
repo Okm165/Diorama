@@ -51,6 +51,10 @@ pub struct ApiState {
     /// The relayed candle streams (the venue serves candles; the sim has no
     /// trade tape to build them from).
     pub candles: Arc<candles::CandleHub>,
+    /// The last `/readyz` verdict (`None` before the first probe), so a flip
+    /// speaks once with its reason: the epoch of 2026-11-25 had 23 readiness
+    /// 503s and not one line saying which gate refused.
+    pub(crate) last_ready: std::sync::Mutex<Option<bool>>,
 }
 
 impl ApiState {
@@ -80,6 +84,7 @@ impl ApiState {
             ws_pool: None,
             push_interval,
             candles: Arc::new(candles::CandleHub::default()),
+            last_ready: std::sync::Mutex::new(None),
         })
     }
 
@@ -93,8 +98,9 @@ impl ApiState {
         self
     }
 
-    /// Readiness: the market plane has a meta and every configured market's
-    /// context is fresher than `max_stale_ms` (the plan's freshness gate).
+    /// Readiness: the market plane is serving — its meta, dex list and spot
+    /// registry are loaded, every configured market has warmed, and the plane
+    /// delivered a context within `max_stale_ms`.
     #[cfg(test)]
     pub fn ready(&self, max_stale_ms: u64) -> bool {
         self.readiness(max_stale_ms).is_ok()
@@ -102,7 +108,7 @@ impl ApiState {
 
     /// [`Self::ready`] with the **reason** a gate failed: an operator reading a
     /// 503 needs to know whether the plane is down, a registry row is missing,
-    /// or one market's book froze — the body names it.
+    /// or a market has not warmed — the body names it.
     pub fn readiness(&self, max_stale_ms: u64) -> Result<(), String> {
         if self.feed.meta().is_none() {
             return Err("meta not loaded".into());
@@ -129,66 +135,61 @@ impl ApiState {
             return Err("spot token registry not loaded".into());
         }
         let now = crate::now_ms();
-        // **A cached book that froze is a fault; a book nobody asked for is
-        // not.** The book cache is demand-driven: after the relay's grace
-        // window an unread book is evicted and the next ask (an order, an
-        // `l2Book` read, a position) rebuilds it from the live socket or REST.
-        // Requiring every configured market's cached book to be fresh made
-        // readiness flap with a perfectly healthy plane (measured
-        // 2026-11-21: `ws_connected 1`, `rest_errors 0`, ctx 150 ms, and
-        // still `market plane warming up` every time a quiet market's book
-        // aged out — the upstream services then block writes on it). Readiness
-        // now fails a book that exists and stopped updating; a missing book is
-        // acceptable while the live plane is healthy, and the order lane still
-        // refuses a stale book it actually reads.
+        // **Readiness is the plane's, a market's freshness is the market's.**
+        // One replica serves every market, so an unready pod takes all of
+        // them out of the Service (and NodePort 31090) at once. Gating it on
+        // each of the 45 configured markets being fresh made one quiet market
+        // a whole-venue outage: measured 2026-11-25, 23 readiness 503s in the
+        // first 50 min of the epoch with every minute sample of every context
+        // under 1.2 s, no REST fault and no socket reconnect. A quiet HIP-3
+        // market's context arrives on change over the socket and every 8 s
+        // pass over REST, and a pass the rate budget skips (passthrough reads
+        // share it) skips the dex's context call; a cached book the `l2`
+        // channel has nothing to push for ages the same way. Those are one
+        // market's faults, and that market's own lane refuses them (the order
+        // lane refuses a stale book, `sim::validate`). The pod is not serving
+        // when the plane is: no context landed for a configured market yet
+        // (warming), the plane delivered nothing within the window (the
+        // upstream or the stall drill), or the socket is down while a
+        // configured book is not live.
         let plane_healthy = !self.feed.stalled() && self.feed.metrics.ws_up();
-        let book_ready = |coin: &str| match self.feed.book_age(coin, now, max_stale_ms) {
-            crate::feed::BookAge::Scripted | crate::feed::BookAge::Fresh => true,
-            crate::feed::BookAge::Warming => plane_healthy,
-            crate::feed::BookAge::Stale(_) => false,
+        let book_unservable = |coin: &str| {
+            !plane_healthy
+                && !matches!(
+                    self.feed.book_age(coin, now, max_stale_ms),
+                    crate::feed::BookAge::Scripted | crate::feed::BookAge::Fresh
+                )
         };
+        let socket_down =
+            |coin: &str| format!("{coin}: book not ready (the market socket is down)");
+        let mut freshest: Option<u64> = None;
         for coin in &self.feed.markets {
-            match self.feed.stale_ms(coin, now) {
-                Some(stale) if stale <= max_stale_ms => {}
-                Some(stale) => return Err(format!("{coin}: context stale {stale} ms")),
-                None => return Err(format!("{coin}: no live context")),
-            }
-            if !book_ready(coin) {
-                return Err(match self.feed.book_age(coin, now, max_stale_ms) {
-                    crate::feed::BookAge::Stale(age) => format!("{coin}: book frozen {age} ms"),
-                    _ => format!("{coin}: book not ready"),
-                });
+            let Some(stale) = self.feed.stale_ms(coin, now) else {
+                return Err(format!("{coin}: no live context"));
+            };
+            freshest = Some(freshest.map_or(stale, |f| f.min(stale)));
+            if book_unservable(coin) {
+                return Err(socket_down(coin));
             }
         }
+        if let Some(stale) = freshest.filter(|stale| *stale > max_stale_ms) {
+            return Err(format!(
+                "market plane stale: the freshest configured context is {stale} ms old"
+            ));
+        }
         // A mirrored spot pair has a book and an `allMids` entry, but no
-        // `activeAssetCtx` (there is no spot funding). Requiring a ctx would
-        // keep readiness false forever.
-        //
-        // **A quiet spot pair is not a frozen book.** The venue's `l2` channel
-        // pushes on change only, so a pair nobody trades sends nothing for
-        // minutes and its cache stamp ages — measured 2026-11-21: `@142` and
-        // `@151` (HIP-1 pairs) froze 32–37 s with the socket up, no REST
-        // errors and every ctx fresh, flipping `/readyz` 503 while the plane
-        // was healthy. A perp has its ctx to corroborate liveness (a stale
-        // book with a fresh ctx is a real fault); a spot pair has no ctx, so
-        // the cache alone cannot tell "quiet" from "dead" — and the read path
-        // can: `book()` re-reads a stale book over REST and re-stamps it, so
-        // the market is served fresh on demand. Readiness therefore accepts a
-        // stale spot book while the plane is healthy, and the order lane still
-        // refuses/fetches by name when the REST refresh fails.
-        let spot_book_ready = |coin: &str| match self.feed.book_age(coin, now, max_stale_ms) {
-            crate::feed::BookAge::Scripted | crate::feed::BookAge::Fresh => true,
-            crate::feed::BookAge::Warming | crate::feed::BookAge::Stale(_) => plane_healthy,
-        };
+        // `activeAssetCtx` (there is no spot funding), so its warm-up is its
+        // mark. Its book is the perps' rule: a quiet pair's cached book ages
+        // with the socket up (measured 2026-11-21: `@142` and `@151` froze
+        // 32–37 s with every ctx fresh) and `book()` re-reads a stale book over
+        // REST on demand, so only the socket being down while a book is not
+        // live is the plane's fault (the same rule as the perps above).
         for coin in &self.feed.spot_markets {
             if self.feed.mark(coin).is_none() {
                 return Err(format!("{coin}: no mark"));
             }
-            if !spot_book_ready(coin) {
-                return Err(match self.feed.book_age(coin, now, max_stale_ms) {
-                    crate::feed::BookAge::Stale(age) => format!("{coin}: book frozen {age} ms"),
-                    _ => format!("{coin}: book not ready"),
-                });
+            if book_unservable(coin) {
+                return Err(socket_down(coin));
             }
         }
         Ok(())
@@ -299,9 +300,10 @@ pub async fn serve(addr: String, router: Router) -> Result<()> {
 
 #[cfg(test)]
 mod readiness_tests {
-    //! Readiness is a liveness signal, not a completeness claim: the book
+    //! Readiness is the plane's liveness, not a completeness claim: the book
     //! cache is demand-driven, so an idle (evicted) book is not a fault while
-    //! the live plane is healthy — but a cached book that froze is.
+    //! the live plane is healthy, and one market's frozen book or quiet
+    //! context is that market's refusal, not the pod's.
 
     use super::*;
     use crate::feed::{MarketFeed, rest::RestClient};
@@ -343,8 +345,10 @@ mod readiness_tests {
         assert!(state(feed).ready(MarketFeed::MAX_STALE_MS), "an idle cache is not a fault");
     }
 
+    /// DI-05: a frozen book is that market's refusal (the order lane refuses
+    /// it), not the pod's: one replica serves every market.
     #[test]
-    fn a_frozen_cached_book_is_not_ready() {
+    fn a_frozen_cached_book_keeps_the_pod_ready() {
         let feed = feed_with("ETH");
         feed.put_spot_meta(crate::wire::SpotMeta { tokens: vec![], universe: vec![] });
         feed.metrics.mark_ws_up();
@@ -359,17 +363,16 @@ mod readiness_tests {
             },
             crate::now_ms() - 600_000,
         );
-        assert!(!state(feed).ready(MarketFeed::MAX_STALE_MS), "a frozen book refuses readiness");
+        assert!(state(feed).ready(MarketFeed::MAX_STALE_MS), "one frozen book is the market's fault, not the plane's");
     }
 
     /// **A quiet spot pair is not a frozen book.** The venue's `l2` channel
     /// pushes on change only, so a HIP-1 pair nobody trades ages its cache
     /// stamp while the plane is healthy (measured 2026-11-21: `@142`/`@151`
     /// froze 32–37 s). Readiness accepts it — the read path re-fetches over
-    /// REST on demand — while a **perp** with a frozen book still refuses (its
-    /// fresh ctx is what makes the stale book a real fault).
+    /// REST on demand.
     #[test]
-    fn a_quiet_spot_book_is_ready_but_a_frozen_perp_book_is_not() {
+    fn a_quiet_spot_book_is_ready() {
         let feed = feed_with("ETH");
         feed.put_spot_meta(crate::wire::SpotMeta {
             tokens: vec![],
@@ -398,22 +401,6 @@ mod readiness_tests {
         );
         let quiet = state(feed);
         assert!(quiet.ready(MarketFeed::MAX_STALE_MS), "a quiet spot book is served on demand, not a fault: {:?}", quiet.readiness(MarketFeed::MAX_STALE_MS));
-
-        // The same staleness on a **perp** whose ctx is fresh refuses.
-        let feed = feed_with("ETH");
-        feed.put_spot_meta(crate::wire::SpotMeta { tokens: vec![], universe: vec![] });
-        feed.metrics.mark_ws_up();
-        feed.put_book(
-            crate::wire::L2Book {
-                coin: "ETH".into(),
-                time: 1,
-                spread: None,
-                levels: [vec![], vec![]],
-            },
-            crate::now_ms() - 600_000,
-        );
-        let frozen = state(feed);
-        assert!(!frozen.ready(MarketFeed::MAX_STALE_MS), "a perp's frozen book with fresh ctx is a real fault");
     }
 
     #[test]
@@ -422,5 +409,55 @@ mod readiness_tests {
         feed.put_spot_meta(crate::wire::SpotMeta { tokens: vec![], universe: vec![] });
         // The socket never came up: an idle cache cannot be rebuilt on demand.
         assert!(!state(feed).ready(MarketFeed::MAX_STALE_MS), "a dead plane is not ready");
+    }
+
+    /// DI-05: a quiet market whose context aged past the window while the
+    /// plane keeps delivering (measured 2026-11-25: 41 of the 45 configured
+    /// markets are HIP-3 `xyz:*`, whose contexts come on change and on the
+    /// budget-gated REST pass) keeps the pod ready; a plane that delivered
+    /// nothing within the window does not.
+    #[test]
+    fn one_quiet_market_keeps_the_pod_ready_but_a_silent_plane_does_not() {
+        let feed = MarketFeed::memory(vec!["ETH".into(), "BTC".into()]);
+        feed.put_meta(crate::sim::meta_with("ETH", 10), 1);
+        feed.put_spot_meta(crate::wire::SpotMeta {
+            tokens: vec![],
+            universe: vec![],
+        });
+        feed.metrics.mark_ws_up();
+        let now = crate::now_ms();
+        feed.put_ctx("ETH".into(), crate::wire::funding_ctx("101", "101"), now);
+        feed.put_ctx(
+            "BTC".into(),
+            crate::wire::funding_ctx("101", "101"),
+            now - 600_000,
+        );
+        let quiet = state(feed);
+        assert!(
+            quiet.ready(MarketFeed::MAX_STALE_MS),
+            "one quiet market is not an outage: {:?}",
+            quiet.readiness(MarketFeed::MAX_STALE_MS)
+        );
+
+        let feed = MarketFeed::memory(vec!["ETH".into(), "BTC".into()]);
+        feed.put_meta(crate::sim::meta_with("ETH", 10), 1);
+        feed.put_spot_meta(crate::wire::SpotMeta {
+            tokens: vec![],
+            universe: vec![],
+        });
+        feed.metrics.mark_ws_up();
+        feed.put_ctx(
+            "ETH".into(),
+            crate::wire::funding_ctx("101", "101"),
+            now - 600_000,
+        );
+        feed.put_ctx(
+            "BTC".into(),
+            crate::wire::funding_ctx("101", "101"),
+            now - 600_000,
+        );
+        let silent = state(feed);
+        let reason = silent.readiness(MarketFeed::MAX_STALE_MS).unwrap_err();
+        assert!(reason.starts_with("market plane stale"), "{reason}");
     }
 }

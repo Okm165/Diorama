@@ -78,7 +78,23 @@ pub(crate) async fn readyz(State(state): State<Arc<ApiState>>) -> Response {
     if let Err(refusal) = super::sim_gate(&state) {
         return refusal.into_response();
     }
-    match state.readiness(crate::feed::MarketFeed::MAX_STALE_MS) {
+    let verdict = state.readiness(crate::feed::MarketFeed::MAX_STALE_MS);
+    let was = state
+        .last_ready
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .replace(verdict.is_ok());
+    match (&verdict, was) {
+        (Ok(()), Some(false) | None) => {
+            tracing::info!("venue-sim ready: the market plane is serving");
+        }
+        (Err(reason), Some(true)) => tracing::warn!(reason = %reason, "venue-sim not ready"),
+        (Err(reason), None) => {
+            tracing::info!(reason = %reason, "venue-sim not ready yet (warming)");
+        }
+        _ => {}
+    }
+    match verdict {
         Ok(()) => (StatusCode::OK, "ready").into_response(),
         // The body names the failing market: a 503 with no reason is what made
         // the venue's flapping readiness indistinguishable from an outage.
