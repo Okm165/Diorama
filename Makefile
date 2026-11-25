@@ -404,6 +404,26 @@ logs-check: ## Deep log scan: warnings/errors per component (last 30 min, normal
 	    | sort | uniq -c | sort -rn | head -6; \
 	done
 
+##@ Scenarios (one verb for the venue, the feeds and the pool)
+
+# A price scenario moves an asset on every plane together - the simulator's
+# market, the asset's feed on each chain, the pool it is sold into - because a
+# consumer refuses a scenario whose planes disagree. Each component holds its
+# part as state (nothing keeps running); `price-reset` releases all of it.
+# `config/scenario.toml` names the planes per asset; scripts/price.sh is the
+# whole implementation and says what it cannot move (chain 1's pools).
+price: ## Move an asset's price everywhere: make price ASSET=WHYPE PCT=-10 | PRICE=52 [STEPS=3 STEP_SECS=20]
+	@KUBECTL="$(KUBECTL)" ./scripts/price.sh move "$(ASSET)" "$(PRICE)" "$(PCT)" "$(or $(STEPS),1)" "$(or $(STEP_SECS),20)"
+
+price-reset: ## Release scenarios to their sources: make price-reset [ASSET=WHYPE] (every asset and held feed without ASSET)
+	@KUBECTL="$(KUBECTL)" ./scripts/price.sh reset "$(ASSET)"
+
+price-status: ## Every plane's price for an asset, read-only: make price-status [ASSET=WHYPE]
+	@KUBECTL="$(KUBECTL)" ./scripts/price.sh status "$(ASSET)"
+
+feed-outage: ## Stop writing an asset's feeds so they age (price-reset resumes): make feed-outage ASSET=WHYPE
+	@KUBECTL="$(KUBECTL)" ./scripts/price.sh outage "$(ASSET)"
+
 # The selected instance's anvils (one per mirror; the bridge has none), read
 # lazily: the recipes that need them query the cluster when they run, never at
 # parse time (an offline `make help` must not hit the cluster).
@@ -488,4 +508,5 @@ help: ## Show this help
 	secrets snapshot snapshot-force snapshot-diorama-mainnet snapshot-diorama-venue snapshot-diorama-cctp \
 	snapshot-status epoch port-forward endpoints status logs logs-check smoke \
 	mirror-freshness substrate-attest pin-show backfill prune-blobs \
+	price price-reset price-status feed-outage \
 	test-engine config-check config-lint fitness ci lint design-assertions ast-scope help

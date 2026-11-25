@@ -1,0 +1,57 @@
+# The scenario verb's asset table: where one asset's price lives on each plane
+# of the harness. `scripts/price.sh` reads it (make price / price-reset /
+# feed-outage / price-status); no service does.
+#
+# A price scenario moves all of an asset's planes to one number, because a
+# consumer refuses a scenario in which they disagree: the venue's mark and
+# oracle, the on-chain feed on every chain that has one, and the AMM pool a
+# sale goes through.
+#
+#   venue     the simulator's markets for the asset, space-separated (a perp,
+#             a spot pair). The first one is the reference a percentage move
+#             is taken from.
+#   feed_1    the feed's name on the mainnet engine's GET /admin/feed
+#   feed_999  the feed's name on the venue engine's GET /admin/feed
+#   pool_999  a v3 pool on chain 999 that prices the asset against a
+#             USD-pegged token, with token_999 the asset's own token in it
+#
+# An asset that is not listed here and is the name of both a simulator market
+# and a chain-999 feed (the simulator's prints, e.g. xyz:GOLD) needs no row:
+# its venue market and its feed carry the same name.
+#
+# Chain 1 names no pool on purpose. Its pools are forked mainnet pools the
+# engine mirrors from the source at every block: a swap large enough to move
+# one would leave a pool that is half the scenario's and half mainnet's. A
+# chain-1 scenario moves the feed and the venue; a sale there still executes
+# at the real market price.
+
+[chain.999]
+# The swap router a pool move goes through (SwapRouter02's exactInputSingle
+# with a sqrtPriceLimitX96: the swap stops at the target price).
+swap_router = "0x6D99e7f6747AF2cDbB5164b6DD50e40D4fDe1e77"
+
+[asset.WHYPE]
+venue = "HYPE @107"
+feed_999 = "WHYPE/USD"
+# WHYPE/USDC 0.3 % (measured 2026-11-25: 9,505 WHYPE and 203,075 USDC).
+pool_999 = "0xe712D505572b3f84C1B4deB99E1BeAb9dd0E23c9"
+token_999 = "0x5555555555555555555555555555555555555555"
+
+[asset.WETH]
+venue = "ETH"
+feed_1 = "WETH/USD (guard)"
+
+[asset.WBTC]
+venue = "BTC"
+feed_1 = "WBTC/USD (guard)"
+
+[asset.STETH]
+feed_1 = "STETH/USD (guard)"
+
+[asset.USDC]
+feed_1 = "USDC/USD (guard)"
+feed_999 = "USDC/USD"
+
+[asset.USDT]
+feed_1 = "USDT/USD (guard)"
+feed_999 = "USDT/USD"

@@ -496,6 +496,39 @@ make substrate-attest                # read-only substrate invariants
 make logs-check                      # warnings/errors per component, normalized
 ```
 
+**A price scenario is one verb, for every plane at once:**
+
+```sh
+make price ASSET=WHYPE PCT=-10        # or PRICE=52; STEPS=3 STEP_SECS=20 walks it in steps
+make price-reset [ASSET=WHYPE]        # back to the sources (everything, without ASSET)
+make feed-outage ASSET=WHYPE          # stop writing the asset's feeds: they age
+make price-status [ASSET=WHYPE]       # every plane's price, read-only
+```
+
+A consumer refuses a scenario whose planes disagree, so `make price` moves an
+asset's venue markets (`venue-sim` `POST /control/price`), its feed on every
+chain that has one, and the chain-999 pool it is sold into to one number,
+seconds apart. `config/scenario.toml` names the planes per asset. Nothing
+keeps running: the simulator owns the market, each engine holds the feed and
+restates the scripted answer every 300 s (`scripted_feed_heartbeat_secs`), the
+pool stays where a price-limited swap left it. Chain 1's pools are not moved
+(they are forked mainnet pools the engine mirrors every block) and the output
+says so on each run.
+
+Both engines serve one feed contract on port 8080 (`diorama_devnet::named_feeds`),
+so a caller only changes the URL between chains:
+
+| route | body | effect |
+|---|---|---|
+| `GET /admin/feed` | | every feed: `name`, `owner` (`bridge` or `scenario`), the served answer and stamp, `scripted_answer` |
+| `POST /admin/feed/override` | `{"name": "...", "answer": <raw, the feed's decimals>}` | a scenario holds the feed at the answer; the engine restates it at the scripted heartbeat |
+| `POST /admin/feed/pause` | `{"name": "..."}` | the outage: the feed's writer stops and the round ages |
+| `POST /admin/feed/resume` | `{"name": "..."}` | the feed returns to its source's value |
+
+Chain 1's feeds are the bridge's five; chain 999's are the three adapter words
+the follow mirrors and the simulator's prints. A hold lives with the engine
+process: a restarted engine puts every feed back on its source.
+
 **The reset is one command, for both chains at once:**
 
 ```sh
