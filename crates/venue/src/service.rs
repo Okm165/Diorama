@@ -201,9 +201,13 @@ fn spawn_plane_heartbeat(
             tracing::info!(
                 coins = %coins.join(" "),
                 via = %via,
-                // The chain side beside the market: 0 = the sim's own
-                // Core<->EVM bridge has consumed V's head (the market and
-                // the blocks in one line).
+                // The chain side beside the market: how old V's newest block
+                // is (V mines one a second). The bridge's block lag read 0
+                // through a 198 s stall (measured 2026-11-25 13:51-13:53Z):
+                // it is caught up to a chain that is not moving.
+                v_head_age_s = %bridge
+                    .head_age_s(now)
+                    .map_or_else(|| "-".to_owned(), |s| s.to_string()),
                 v_bridge_lag = bridge.lag_blocks(),
                 accounts = sim.metrics.accounts.load(std::sync::atomic::Ordering::Relaxed),
                 owned_levels = feed.owned_levels(),

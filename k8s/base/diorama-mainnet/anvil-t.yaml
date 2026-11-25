@@ -294,15 +294,36 @@ spec:
             # the same load forever (measured on V 2026-11-14 at 60 x 5 s).
             failureThreshold: 240
           readinessProbe:
-            # **Ready must mean serving, not merely listening.** The TCP probe
-            # answers while anvil is mid-fork, so the pod reported Ready and
-            # every dependent burned 30 s RPC timeouts against it (measured
-            # 2026-11-18: the node was OOM-killed at 21:14Z, and the indexer's
-            # chain-1 scans failed until 23:18Z). The exec probe runs the same
-            # `eth_blockNumber` read the dependents' scans open with: Ready
-            # only when the node answers reads.
+            # **Ready means the chain is live: a state read answers and the head
+            # is recent.** The TCP probe answered mid-fork (measured 2026-11-18:
+            # after an OOM kill the indexer's chain-1 scans failed for two
+            # hours against a Ready pod), and `eth_blockNumber` answers while
+            # state reads hang and no block comes (measured on V 2026-11-25:
+            # 3 ms answers through a 198 s stall). The probe reads the head's
+            # timestamp and one account's balance (the zero address: in every
+            # fork's cache after the first probe), each bounded at 4 s so a hung
+            # node fails the probe before the 10 s timeout kills it, and fails a
+            # head older than 90 s. T has no miner of its own: the engine stamps
+            # each block with its source block's time and follows two blocks
+            # behind, so the head trails the wall by 31-36 s (measured
+            # 2026-11-25), plus the source's slot gap, 12 s and 24 s on a missed
+            # slot; 90 s holds three missed slots in a row and fails when the
+            # source or the engine has stopped.
+            #
+            # The engine is what makes T's head recent, so it must reach a T that
+            # is not Ready: it talks to the `anvil-t-engine` Service below, which
+            # publishes not-ready addresses. Through this Service it would be
+            # cut off by the very check it is needed to pass (every epoch starts
+            # T at the pin's time, and every restart at its last block's).
             exec:
-              command: ["/bin/sh", "-c", "cast block-number --rpc-url http://127.0.0.1:8545"]
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  now=$(date +%s)
+                  ts=$(cast block latest -f timestamp --rpc-url http://127.0.0.1:8545 --rpc-timeout 4) || exit 1
+                  cast balance 0x0000000000000000000000000000000000000000 --rpc-url http://127.0.0.1:8545 --rpc-timeout 4 >/dev/null || exit 1
+                  age=$((now - ts)); [ "$age" -le 90 ] || { echo "head is ${age} s old (bound 90 s)"; exit 1; }
             # A state dump stops the RPC server while it serializes the chain
             # (measured on V: 7.5 s for a 2 GB chain). A 5 s timeout counts a
             # dump as a failure and every killed probe leaks a zombie `cast`
@@ -343,4 +364,20 @@ spec:
   ports:
     # anvil serves WebSocket upgrades on the same port as HTTP (the plan's A18:
     # "delivery is event-driven" - eth_subscribe over ws://...:8545).
+    - { name: http, port: 8545, targetPort: 8545 }
+---
+# The engine's door to T. T's readiness fails while its head is old, and the
+# engine is what makes the head recent (T mines only when the engine applies a
+# source block), so the engine reaches T through this Service, which lists the
+# pod whether or not it is Ready. Every other client keeps `anvil-t`, which
+# drops a stalled or frozen T.
+apiVersion: v1
+kind: Service
+metadata:
+  name: anvil-t-engine
+  labels: { app.kubernetes.io/name: anvil-t, app.kubernetes.io/part-of: diorama-mainnet }
+spec:
+  selector: { app.kubernetes.io/name: anvil-t }
+  publishNotReadyAddresses: true
+  ports:
     - { name: http, port: 8545, targetPort: 8545 }

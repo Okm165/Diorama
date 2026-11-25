@@ -319,8 +319,9 @@ impl Bridge {
             .target_rpc
             .block_by_number(head, diorama_anvil::Txs::Hashes)
             .await?;
-        self.sim
-            .observe_chain_time(block.header.timestamp.saturating_mul(1_000));
+        let ms = block.header.timestamp.saturating_mul(1_000);
+        self.sim.observe_chain_time(ms);
+        self.metrics.set_head_time_ms(ms);
         self.observed_head.store(head, Ordering::Relaxed);
         Ok(())
     }

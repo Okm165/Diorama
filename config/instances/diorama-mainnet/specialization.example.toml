@@ -22,8 +22,11 @@ chain_id = 1
 roles = ["bal", "traces", "historical", "batch"]
 http = ["http://10.4.4.100:30645"]
 
+# The engine reaches T through `anvil-t-engine`, which lists T while it is not
+# Ready: T's readiness fails on an old head, and the engine is what advances it
+# (k8s/base/diorama-mainnet/anvil-t.yaml). Every other client uses `anvil-t`.
 [endpoints.anvil]
-http = ["http://anvil-t:8545"]
+http = ["http://anvil-t-engine:8545"]
 chain_id = 1
 
 # The fully local topology (`k8s/components/local-reth`: this instance's own

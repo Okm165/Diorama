@@ -337,12 +337,31 @@ spec:
             # looped it forever (measured 2026-11-14 ~23:0xZ). 240×5s = 20 min.
             failureThreshold: 240
           readinessProbe:
-            # **Ready must mean serving, not merely listening** — same shape as
-            # anvil-t (measured 2026-11-18: a TCP-Ready pod mid-fork burned 30 s
-            # RPC timeouts in every dependent). Ready only when the node answers
-            # `eth_blockNumber`, the read every scanner opens with.
+            # **Ready means the chain is live: a state read answers and the head
+            # is recent.** `eth_blockNumber` alone was not that: measured
+            # 2026-11-25 13:50:42-13:54:01, V mined no block for 198 s while
+            # `eth_blockNumber` answered in 3 ms and every state read hung past
+            # 30 s (the indexer's feed reads, the underwriter's capacity read),
+            # and the pod stayed Ready through all four stalls of the epoch.
+            # The probe reads the head's timestamp and one account's balance
+            # (the zero address: in every fork's cache after the first probe),
+            # each bounded at 4 s so a hung node fails the probe before the
+            # 10 s timeout kills it, and fails a head older than 10 s. V's
+            # interval miner stamps a block every second at the wall clock;
+            # measured outside the stalls: block gaps of 1-2 s and the head
+            # 1-3 s behind the wall. A state dump stops the RPC for 7.5 s and
+            # fails one probe on the read, not on the age. Three failures, so
+            # V leaves the Service 30-40 s into a stall and returns on the
+            # first good probe (the stalls measured 45 s and 198 s).
             exec:
-              command: ["/bin/sh", "-c", "cast block-number --rpc-url http://127.0.0.1:8545"]
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  now=$(date +%s)
+                  ts=$(cast block latest -f timestamp --rpc-url http://127.0.0.1:8545 --rpc-timeout 4) || exit 1
+                  cast balance 0x0000000000000000000000000000000000000000 --rpc-url http://127.0.0.1:8545 --rpc-timeout 4 >/dev/null || exit 1
+                  age=$((now - ts)); [ "$age" -le 10 ] || { echo "head is ${age} s old (bound 10 s)"; exit 1; }
             # The 900 s state dump stops the RPC server for 7.4-7.5 s (measured
             # twice in 30 min on 2026-11-24: 20:01:42Z and 20:31:58Z, each an 8 s
             # block-production gap). The old 5 s/5 s/3 shape counted a dump as a
