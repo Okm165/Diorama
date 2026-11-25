@@ -143,31 +143,42 @@ note = "wstETH"
 address = "0x68b3465833fb72A70ecDF485E0e4C7bD8665Fc45"
 note = "Universal Router"
 
+# The pools the consumer reads: one per pair and fee tier of its swap-rate
+# feeds, which are also the pools its liquidation executor and its close's
+# interest swap sell through (`factory.getPool(tokenIn, tokenOut, fee)` on the
+# chain's quoter). The follow applies only the accounts this list names (the
+# native BAL carries every changed slot, the scope decides which accounts are
+# mirrored), so an unwatched pool stays at the fork pin while the source
+# trades it: measured 2026-11-25 19:41Z, 7 h 34 min after the pin, the
+# WBTC/USDC pool was at tick 63752 on T and 64018 on the source at T's
+# applied block (2.7 % apart) and the USDT/USDC pool held L 3.43e16 against
+# the source's 3.04e16. `make substrate-attest` fails when a feed names a
+# pool this list does not. An entry added to a running mirror is adopted:
+# the engine folds its changes since the pin before it counts as followed
+# (`crates/devnet/src/adopt.rs`).
 [[watchlist]]
 address = "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640"
-note = "UniV3 WETH/USDC 0.05%"
+note = "UniV3 WETH/USDC 0.05% (swap-rate feed; the executor's WETH sale)"
 
-# The wstETH pools the DALOC executor and its swap-rate feeds read. The
-# follow applies only the accounts this list names (the native BAL carries
-# every changed slot, the scope decides which accounts are mirrored), so an
-# unwatched pool stays at the fork pin while the source trades it: measured
-# 2026-11-25, the t100 pool was pinned at tick 2229 / L 8.099e24 while the
-# source at the applied cursor was 2227 / 6.729e24, and the t500/USDC pools
-# were 24 ticks behind. The deep wstETH/WETH market is the 0.01% pool; the
-# 0.05% pool is the executor's configured tier and is deliberately thin on
-# mainnet (0.4 WETH), which is why the sale route is a two-hop question, not
-# a pool-seed one.
 [[watchlist]]
-address = "0x109830a1AAaD605BbF02a9dFA7B0B92EC2FB7dAa"
-note = "UniV3 wstETH/WETH 0.01% (the deep market pool)"
+address = "0x99ac8cA7087fA4A2A1FB6357269965A2014ABc35"
+note = "UniV3 WBTC/USDC 0.3% (swap-rate feed; the executor's WBTC sale)"
 
+[[watchlist]]
+address = "0x3416cF6C708Da44DB2624D63ea0AAef7113527C6"
+note = "UniV3 USDT/USDC 0.01% (swap-rate feed; the executor's USDT sale)"
+
+# The two wstETH pools the swap-rate feeds still poll. Since the consumer
+# prices a bearing token as its underlying and sells it by its unwrap, no
+# quote reads these rates; the entries go when the feeds drop the pairs. The
+# 0.05% wstETH/WETH pool is thin on mainnet (0.4 WETH).
 [[watchlist]]
 address = "0xD340B57AAcDD10F96FC1CF10e15921936F41E29c"
-note = "UniV3 wstETH/WETH 0.05% (the executor's configured tier)"
+note = "UniV3 wstETH/WETH 0.05% (swap-rate feed)"
 
 [[watchlist]]
 address = "0x4622Df6fB2d9Bee0DCDaCF545aCDB6a2b2f4f863"
-note = "UniV3 wstETH/USDC 0.05% (the direct sale route)"
+note = "UniV3 wstETH/USDC 0.05% (swap-rate feed)"
 
 [[watchlist]]
 address = "0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2"

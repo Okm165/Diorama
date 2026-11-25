@@ -813,31 +813,41 @@ port = 8096
         let (inst, unresolved) = Instance::inspect(&path).unwrap();
         std::fs::remove_dir_all(&dir).ok();
         assert_eq!(inst.instance.name, "diorama-mainnet");
-        // 45 watchlist entries (re-audited 2026-11-25): the market/protocol
-        // addresses a fresh clone watches, including the three wstETH pools
-        // the executor and its swap-rate feeds read. The 46 project-side and
-        // beacon contracts the earlier template carried are not watched on the
+        // 46 watchlist entries (re-audited 2026-11-25): the market/protocol
+        // addresses a fresh clone watches, including the five pools the
+        // consumer's swap-rate feeds read. The 46 project-side and beacon
+        // contracts the earlier template carried are not watched on the
         // parent chain (the project deploy owns them on T). Update this count
         // deliberately when the audit changes.
         assert_eq!(
             inst.watchlist.len(),
-            45,
+            46,
             "the audited example watchlist is complete"
         );
-        // The wstETH pools are not incidental: an unwatched pool stays at the
-        // fork pin while the source trades it (2026-11-25: the t100 pool was
-        // pinned at tick 2229 while the source's applied cursor was 2227).
+        // The pools are not incidental: an unwatched pool stays at the fork
+        // pin while the source trades it (2026-11-25 19:41Z: the WBTC/USDC
+        // pool was at tick 63752 on T while the source was at 64018). One per
+        // pair and tier of the consumer's chain-1 swap-rate feeds: WETH/USDC
+        // 500, WBTC/USDC 3000, USDT/USDC 100, wstETH/WETH 500, wstETH/USDC 500.
         for pool in [
-            "0x109830a1AAaD605BbF02a9dFA7B0B92EC2FB7dAa",
+            "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640",
+            "0x99ac8cA7087fA4A2A1FB6357269965A2014ABc35",
+            "0x3416cF6C708Da44DB2624D63ea0AAef7113527C6",
             "0xD340B57AAcDD10F96FC1CF10e15921936F41E29c",
             "0x4622Df6fB2d9Bee0DCDaCF545aCDB6a2b2f4f863",
         ] {
-            let address: alloy_primitives::Address = pool.parse().expect("a wstETH pool");
+            let address: alloy_primitives::Address = pool.parse().expect("a pool");
             assert!(
                 inst.watchlist.iter().any(|w| w.address == address),
-                "the wstETH pool {pool} is watched"
+                "the pool {pool} is watched"
             );
         }
+        // The wstETH/WETH 0.01% pool is read by nothing: no feed quotes that
+        // tier and the executor's `swapRoutes[wstETH]` is empty.
+        let unread: alloy_primitives::Address = "0x109830a1AAaD605BbF02a9dFA7B0B92EC2FB7dAa"
+            .parse()
+            .expect("a pool");
+        assert!(inst.watchlist.iter().all(|w| w.address != unread));
         assert_eq!(l1(&inst).fork_offset, 128);
         // The template carries no pin: the pin is the epoch's identity and
         // `make epoch` writes it into the deployment's own file. A pin copied
