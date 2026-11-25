@@ -168,6 +168,32 @@ async fn forward(State(forwarder): State<Arc<Forwarder>>, body: Bytes) -> Respon
     forwarder.forward(body).await
 }
 
+/// The instance's fork sources, each with the host its log lines may carry.
+fn upstreams_of(instance: &diorama_config::Instance) -> Vec<Upstream> {
+    instance
+        .fork_upstreams()
+        .into_iter()
+        .map(|url| Upstream {
+            host: reqwest::Url::parse(&url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .unwrap_or_else(|| "?".to_owned()),
+            url,
+        })
+        .collect()
+}
+
+/// The upstream client. HTTP/1 only, on purpose: a request that timed out
+/// must not leave its connection behind for the retry to reuse (HTTP/1 drops
+/// it; a multiplexed connection would carry the next stream too).
+fn client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .http1_only()
+        .connect_timeout(Duration::from_secs(3))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .build()
+}
+
 /// Serve the forwarder for the instance at `config` until the process ends.
 pub async fn run<E>(config: &std::path::Path) -> Result<(), E>
 where
@@ -187,29 +213,11 @@ where
         .as_ref()
         .map(|engine| engine.fork_source.clone())
         .ok_or_else(|| fault("fork source", "the instance has no [services.engine]".to_owned()))?;
-    let upstreams: Vec<Upstream> = instance
-        .fork_upstreams()
-        .into_iter()
-        .map(|url| Upstream {
-            host: reqwest::Url::parse(&url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_owned))
-                .unwrap_or_else(|| "?".to_owned()),
-            url,
-        })
-        .collect();
+    let upstreams = upstreams_of(&instance);
     if upstreams.is_empty() {
         return Err(fault("fork source", "the instance names no fork source".to_owned()));
     }
-    // One request per connection attempt matters here: a request that timed
-    // out must not leave its connection behind for the retry to reuse (HTTP/1
-    // drops it; a multiplexed connection would carry the next stream too).
-    let client = reqwest::Client::builder()
-        .http1_only()
-        .connect_timeout(Duration::from_secs(3))
-        .pool_idle_timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| fault("fork source http client", e.to_string()))?;
+    let client = client().map_err(|e| fault("fork source http client", e.to_string()))?;
     let addr = format!("{}:{}", section.addr, section.port);
     tracing::info!(
         sources = ?upstreams.iter().map(|u| u.host.as_str()).collect::<Vec<_>>(),
