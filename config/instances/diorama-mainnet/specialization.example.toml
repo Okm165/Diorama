@@ -7,57 +7,45 @@
 # the tracked, complete template; copy it to `specialization.toml` for a
 # deployment.
 
-# The chain-1 EVM plane (http only; any EVM node — local reth here).
-# Local only by policy: no latency, no public-RPC dependency.
+# The chain-1 source: one Ethereum node, http only. It must serve the native
+# block-access-list rung (EIP-7928, `eth_getBlockAccessList`), the debug/trace
+# rung, state at historical blocks and batch bodies; the boot audit probes
+# each claim per endpoint and capability-gated calls route on them. Measured
+# 2026-11-25 on this deployment's node (reth v2.8.0, chain id 1, not syncing):
+# state is served at least 40,000 blocks back, and there is no WebSocket
+# listener, so `heads_ws` is not claimed.
 #
-# The claims are the node's measured facts, not its brand: reth serves the
-# native BAL rung (EIP-7928), the `debug_*` trace rung, state at historical
-# blocks (its 10,064-block window) and batch bodies; it serves NO WebSocket
-# listener (re-measured 2026-11-17: /proc/net/tcp in the reth pod shows
-# listeners on 8545 and 8551 only, an upgrade on 8545 is refused with 403,
-# and 8546 is closed — so no `heads_ws` and no `ws` list). They are what
-# the boot audit probes per endpoint and what capability-gated admission
-# routes on — an unqualified endpoint would be admitted to every call but
-# credited with nothing.
+# The fork pin must stay inside the node's state window: a pin older than the
+# window makes every unwritten read fail with "pruned history".
 [endpoints.evm]
 chain_id = 1
-# Measured 2026-11-17 on the live reth: eth_getBlockAccessList (bal),
-# debug_traceBlockByNumber with prestateTracer/diffMode (traces), state reads
-# inside its 10,064-block window (historical; reth.toml account/storage
-# distance=10064) and batch bodies all answered.
-http = ["http://reth:8545"]
+roles = ["bal", "traces", "historical", "batch"]
+http = ["http://10.4.4.100:30645"]
 
 [endpoints.anvil]
 http = ["http://anvil-t:8545"]
 chain_id = 1
 
-[endpoints.engine_api]
-http = ["http://reth:8551"]
+# The fully local topology (`k8s/components/local-reth`: this instance's own
+# reth + lighthouse) points `[endpoints.evm]` at `http://reth:8545` and adds
+# the three sections below. They are commented out because their presence is
+# the switch: an `engine_api` endpoint plus a `jwt_path` starts the source
+# sync against a reth this deployment does not run.
+# [endpoints.engine_api]
+# http = ["http://reth:8551"]
+# [endpoints.beacon]
+# http = ["http://lighthouse:5052"]
+# [services.engine.source_sync]
+# jwt_path = "/secrets/jwt.hex"
 
-[endpoints.beacon]
-http = ["http://lighthouse:5052"]
-
-# The explicit fork base. A configured pin preserves the deployment epoch
-# across restarts; omit it to resolve a fresh pin at start-up. The pin must stay
-# inside reth's state window (`reth.toml` account/storage history, 10,064
-# blocks): an older pin makes every unwritten read fail with "pruned history
-# unavailable", which freezes chain 1 while the block head still advances.
-# `make mainnet-repin` resolves a fresh pin and starts a new epoch.
+# The explicit fork base — the epoch's identity. `make epoch T_PIN=<block>`
+# writes this line (and resets everything that belongs to the old epoch); it
+# is not edited by hand. A configured pin preserves the epoch across restarts:
+# the anvil boots from its own state file and refuses to fall back to the pin
+# once it has a history. Absent, the anvil resolves `source head − fork_offset`
+# at every start, which is a new epoch on every restart.
 [chains.l1]
-# Pinned 2026-11-17 for the chain-1 mirror bootstrap (register §8.27 rule b):
-# a changed fork pin is a new epoch, and a re-resolved pin above the deploy
-# block loses the epoch's contracts. This pin (reth head 26437497 at
-# resolution minus the 128-block offset) is at/below the deploy block and
-# inside reth's 10,064-block state window, so the epoch's contracts survive
-# every restart while the pin stands. A future deliberate re-pin edits this
-# line first.
-#
-# Measured 2026-11-17 (not inherited): `anvil_nodeInfo` on the live anvil-t
-# reports forkConfig.forkBlockNumber=26437369, /state/pin holds 26437369, and
-# the engine's cursor.json says epoch_pin=26437369 — all three agree. reth
-# head was 26437688 at measurement (319 blocks above the pin, inside the
-# window).
-fork_pin = 26437369
+# fork_pin = 26491516
 
 [services.engine]
 # The deployment's state root: the engine pod's own PVC mount path.
@@ -275,8 +263,3 @@ note = "Aave WBTC source: WBTC/BTC aggregator"
 [[watchlist]]
 address = "0xe1D97bF61901B075E9626c8A2340a7De385861Ef"
 note = "Aave oracle source: wstETH/USD"
-
-# The generated reth<->lighthouse JWT, mounted as a file (`make secrets`
-# creates it; the path on the engine pod is this deployment's fact).
-[services.engine.source_sync]
-jwt_path = "/secrets/jwt.hex"

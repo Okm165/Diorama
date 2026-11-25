@@ -793,15 +793,14 @@ port = 8096
             "the audited example watchlist is complete"
         );
         assert_eq!(l1(&inst).fork_offset, 128);
-        // Pinned 2026-11-17 (measured: anvil_nodeInfo, /state/pin and the
-        // engine cursor all agree on 26437369).
-        assert_eq!(l1(&inst).fork_pin, Some(26_437_369));
+        // The template carries no pin: the pin is the epoch's identity and
+        // `make epoch` writes it into the deployment's own file. A pin copied
+        // from a template is a block some other host measured, already outside
+        // the engine's replay bound by the time it is read.
+        assert_eq!(l1(&inst).fork_pin, None);
         assert_eq!(
             inst.export_env("anvil").unwrap(),
-            vec![
-                "FORK_OFFSET=128".to_string(),
-                "FORK_PIN=26437369".to_string()
-            ]
+            vec!["FORK_OFFSET=128".to_string()]
         );
         // 10 probes: the Aave USDT price probe was removed after the
         // stable-feed pulse pinned USDT to 1.0 and the probe had no tolerance
