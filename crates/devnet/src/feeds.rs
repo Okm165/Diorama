@@ -115,6 +115,11 @@ pub async fn read_feed_answer(rpc: &Rpc, feed: Address) -> Result<Option<i128>> 
     read_answer(rpc, feed).await
 }
 
+/// The feed's `updatedAt` (slot 1): when its current round was written.
+pub async fn read_feed_updated_at(rpc: &Rpc, feed: Address) -> Result<Option<u64>> {
+    read_u64(rpc, feed, SLOT_TIMESTAMP).await
+}
+
 /// The feed's own `decimals` (slot 2, the mirror runtime's layout). `None` when
 /// slot 2 is not a plain integer — a foreign layout the caller must not guess at.
 pub async fn read_feed_decimals(rpc: &Rpc, feed: Address) -> Result<Option<u8>> {

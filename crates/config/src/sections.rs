@@ -289,6 +289,12 @@ pub struct PrintSyncSection {
     /// The largest single write, as bps of the current answer. Must stay under
     /// the consumer's 2000 bps single-round bound with margin.
     pub max_step_bps: u16,
+    /// Restate an unmoved print once its round is this old, while the sim's
+    /// oracle for the coin is live: the deadband is the feed's deviation
+    /// threshold, this is its heartbeat, and with both the loop is the feed's
+    /// only writer. Absent = no heartbeat (a quiet print ages).
+    #[serde(default)]
+    pub heartbeat_secs: Option<u64>,
     /// The feeds to follow: the sim coin and the mirror aggregator address.
     pub feeds: Vec<PrintSyncFeed>,
 }

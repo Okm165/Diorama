@@ -19,6 +19,13 @@
 //! by construction. A scenario control that moves a feed is followed, not
 //! fought: the next pass steps from whatever the chain holds.
 //!
+//! The loop is each feed's **only writer**. The deadband is the feed's
+//! deviation threshold; `heartbeat_secs` is its heartbeat: an unmoved print is
+//! restated once its round is that old, and only while the sim's own oracle
+//! for the coin is live — a stalled market plane writes nothing, so the print
+//! ages and the consumer's staleness rule can fire. Nothing else re-stamps a
+//! round to keep it looking fresh.
+//!
 //! The step function is pure and pinned by a table; the loop is the IO shell.
 
 use std::collections::HashMap;
@@ -95,7 +102,11 @@ pub(crate) fn spawn(sim_section: &diorama_config::VenueSimSection, feed: &Arc<Ma
     let url = format!("{}/admin/feed", admin_base.trim_end_matches('/'));
     let anvil_url = anvil_url.clone();
     let interval = Duration::from_millis(sync.interval_ms);
-    let (deadband_bps, max_step_bps) = (sync.deadband_bps, sync.max_step_bps);
+    let policy = Policy {
+        deadband_bps: sync.deadband_bps,
+        max_step_bps: sync.max_step_bps,
+        heartbeat_secs: sync.heartbeat_secs,
+    };
     let timeout = Duration::from_secs(sim_section.rpc_timeout_secs);
     let feed = Arc::clone(feed);
     tokio::spawn(async move {
@@ -106,17 +117,45 @@ pub(crate) fn spawn(sim_section: &diorama_config::VenueSimSection, feed: &Arc<Ma
         let mut decimals: HashMap<Address, u32> = HashMap::new();
         loop {
             for (coin, address) in &feeds {
-                follow_one(&rpc, &feed, &http, &url, &mut decimals, coin, *address, deadband_bps, max_step_bps).await;
+                follow_one(&rpc, &feed, &http, &url, &mut decimals, coin, *address, policy).await;
             }
             tokio::time::sleep(interval).await;
         }
     });
 }
 
+/// The section's write policy (the pass's three numbers, named).
+#[derive(Clone, Copy)]
+struct Policy {
+    deadband_bps: u16,
+    max_step_bps: u16,
+    heartbeat_secs: Option<u64>,
+}
+
+/// Whether an unmoved print is due its heartbeat: the round is at least
+/// `heartbeat_secs` old **and** the sim's oracle for the coin was updated
+/// within the market plane's staleness window. A publisher that has stopped
+/// hearing its source must not vouch for the price.
+#[must_use]
+pub(crate) fn heartbeat_due(
+    heartbeat_secs: Option<u64>,
+    updated_at_s: u64,
+    oracle_at_ms: Option<u64>,
+    now_ms: u64,
+) -> bool {
+    let (Some(heartbeat), Some(oracle_at)) = (heartbeat_secs, oracle_at_ms) else {
+        return false;
+    };
+    let round_age_s = (now_ms / 1000).saturating_sub(updated_at_s);
+    let oracle_live = now_ms.saturating_sub(oracle_at) <= MarketFeed::MAX_STALE_MS;
+    oracle_live && round_age_s >= heartbeat
+}
+
 /// One feed's pass: read the oracle and the chain's answer, and step the print
-/// when the drift clears the deadband. Every early return is "nothing to do or
-/// nothing this loop may safely touch" — a foreign layout, a coin the sim does
-/// not carry, or a drift inside the deadband.
+/// when the drift clears the deadband (or restate it on its heartbeat). Every
+/// early return is "nothing to do or nothing this loop may safely touch" — a
+/// feed that is not installed, a coin the sim does not carry, or a drift
+/// inside the deadband.
 #[allow(clippy::too_many_arguments)] // one pass's inputs, named; a struct would hide the call contract
 async fn follow_one(
     rpc: &Rpc,
@@ -126,27 +165,25 @@ async fn follow_one(
     decimals: &mut HashMap<Address, u32>,
     coin: &str,
     address: Address,
-    deadband_bps: u16,
-    max_step_bps: u16,
+    policy: Policy,
 ) {
     let Some(oracle) = feed.oracle(coin) else { return };
-    let scale_by = match decimals.get(&address) {
-        Some(d) => *d,
-        None => match diorama_devnet::feeds::read_feed_decimals(rpc, address).await {
-            Ok(Some(d)) => {
-                decimals.insert(address, u32::from(d));
-                u32::from(d)
-            }
-            // A feed whose layout cannot be read is not this loop's to guess at.
-            _ => return,
-        },
+    let Some((current, scale_by)) = installed_print(rpc, decimals, address).await else {
+        return;
     };
     let Some(oracle) = scale(oracle, scale_by) else { return };
-    let Ok(Some(current)) = diorama_devnet::feeds::read_feed_answer(rpc, address).await else {
-        return;
-    };
-    let Some(answer) = next_print(current, oracle, deadband_bps, max_step_bps) else {
-        return;
+    let (answer, heartbeat) = if let Some(answer) =
+        next_print(current, oracle, policy.deadband_bps, policy.max_step_bps)
+    {
+        (answer, false)
+    } else {
+        let Ok(Some(updated_at)) = diorama_devnet::feeds::read_feed_updated_at(rpc, address).await else {
+            return;
+        };
+        if !heartbeat_due(policy.heartbeat_secs, updated_at, feed.last_ctx_at(coin), crate::now_ms()) {
+            return;
+        }
+        (current, true)
     };
     let request = diorama_devnet::feeds::FeedControlRequest {
         feed: address,
@@ -161,7 +198,8 @@ async fn follow_one(
                 before = current,
                 oracle,
                 answer,
-                "print_sync: stepped the mirror print toward the sim oracle"
+                heartbeat,
+                "print_sync: wrote the mirror print (a step toward the sim oracle, or its heartbeat)"
             );
         }
         Ok(response) => {
@@ -175,6 +213,35 @@ async fn follow_one(
     }
 }
 
+/// The feed's current answer and decimals, when a mirror feed is installed at
+/// `address`.
+///
+/// The answer is read first: a feed that is not installed yet reads zero in
+/// every slot, and its zero `decimals` must never be remembered — the install
+/// lands later (the consumer's deploy), and a print scaled at 0 decimals would
+/// be walked down 15 % a pass toward a price a hundred million times too small.
+async fn installed_print(
+    rpc: &Rpc,
+    decimals: &mut HashMap<Address, u32>,
+    address: Address,
+) -> Option<(i128, u32)> {
+    let current = diorama_devnet::feeds::read_feed_answer(rpc, address).await.ok()??;
+    if current <= 0 {
+        return None;
+    }
+    if let Some(known) = decimals.get(&address) {
+        return Some((current, *known));
+    }
+    match diorama_devnet::feeds::read_feed_decimals(rpc, address).await {
+        Ok(Some(d)) if d > 0 => {
+            decimals.insert(address, u32::from(d));
+            Some((current, u32::from(d)))
+        }
+        // Half-installed, or a layout this loop must not guess at.
+        _ => None,
+    }
+}
+
 fn parse_feeds(section: &PrintSyncSection) -> Vec<(String, Address)> {
     section
         .feeds
@@ -185,7 +252,27 @@ fn parse_feeds(section: &PrintSyncSection) -> Vec<(String, Address)> {
 
 #[cfg(test)]
 mod tests {
-    use super::next_print;
+    use super::{heartbeat_due, next_print};
+
+    /// The heartbeat restates a quiet print once its round is old enough, and
+    /// only while the sim still hears its own source: a stalled market plane
+    /// must let the print age.
+    #[test]
+    fn the_heartbeat_needs_an_old_round_and_a_live_oracle() {
+        let now = 10_000_000u64; // ms
+        let secs = now / 1000;
+        let live = Some(now - 5_000);
+        // Not configured: never.
+        assert!(!heartbeat_due(None, 0, live, now));
+        // The round is younger than the heartbeat: not yet.
+        assert!(!heartbeat_due(Some(300), secs - 299, live, now));
+        // Old enough, oracle live: due.
+        assert!(heartbeat_due(Some(300), secs - 300, live, now));
+        // Old enough, but the oracle has not been heard inside the staleness
+        // window (or never): the print must age.
+        assert!(!heartbeat_due(Some(300), secs - 900, Some(now - 31_000), now));
+        assert!(!heartbeat_due(Some(300), secs - 900, None, now));
+    }
 
     /// The decision table: the deadband holds a quiet feed quiet, a real drift
     /// steps toward the oracle, and a step larger than the cap is clamped — the

@@ -174,10 +174,16 @@ markets = ["BTC", "ETH", "HYPE", "SOL", "xyz:SP500", "xyz:XYZ100", "xyz:GOLD", "
 # loop writes through the engine's journaled `/admin/feed` control, so an
 # operator's scenario move is followed, not fought. `max_step_bps` must stay
 # under the consumer's 2000 bps bound with margin.
+# This loop is each feed's only writer: the deadband is the deviation
+# threshold and `heartbeat_secs` the heartbeat — an unmoved print is restated
+# once its round is that old, and only while the sim's oracle for the coin is
+# live, so a stalled market plane lets the print age into the consumer's
+# staleness rule. Nothing else may re-stamp these feeds.
 # [services.venue_sim.print_sync]
 # interval_ms = 15000
 # deadband_bps = 100
 # max_step_bps = 1500
+# heartbeat_secs = 300
 # feeds = [
 #   { coin = "xyz:SOXL", feed = "0x00000000000000000000000000000000000e2114" },
 # ]
