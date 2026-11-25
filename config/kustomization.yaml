@@ -1,0 +1,18 @@
+# The scenario table as a mounted file: `config/scenario.toml`, the one file
+# the scenario verb (scripts/price.sh, from a checkout) and the venue
+# simulator (from this ConfigMap, at /etc/scenario/scenario.toml) both read.
+# The simulator is the sender of every chain-999 pool move - the arbitrageur
+# between scenarios and the scenario verb's own pool step - so the rows that
+# declare a pool's writer are the rows its pod boots from.
+#
+# Only the venue overlay includes this unit (chain 1 names no pool). The
+# generated name's hash suffix rolls venue-sim when the table changes, so an
+# edited row is live after `make apply INSTANCE=diorama-venue` and never
+# before.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+configMapGenerator:
+  - name: venue-scenario
+    files:
+      - scenario.toml=scenario.toml

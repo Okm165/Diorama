@@ -33,6 +33,7 @@
 //! label; `age_ms` = the served book's staleness age (wall ms since the last
 //! live context update — the freshness gate's figure, not a clock).
 mod api;
+mod arbitrage;
 mod bridge;
 mod ctx;
 mod driver;
@@ -94,6 +95,8 @@ mod design_assertions {
         is_normal::<crate::sim::account::Position>();
         is_normal::<crate::sim::account::Liquidation>();
         is_normal::<crate::api::ApiState>();
+        is_normal::<crate::arbitrage::Arbitrageur>();
+        is_normal::<crate::arbitrage::Fault>();
         is_normal::<crate::bridge::Bridge>();
         is_normal::<crate::bridge::metrics::BridgeMetrics>();
         is_normal::<crate::wire::InfoRequest>();

@@ -6,6 +6,7 @@
 //! venue for untouched ones), the control router drives scenarios. The error
 //! mapping keeps the taxonomy's meaning on the wire: control refusals are
 //! 4xx, a warming market plane is 503, a venue fault is 502.
+pub(crate) mod arbitrage;
 pub(crate) mod candles;
 pub(crate) mod control;
 pub(crate) mod cors;
@@ -51,6 +52,9 @@ pub struct ApiState {
     /// The relayed candle streams (the venue serves candles; the sim has no
     /// trade tape to build them from).
     pub candles: Arc<candles::CandleHub>,
+    /// The arbitrageur of the scenario table's chain-999 pools, when the
+    /// deployment mounts the table: the control API's pool routes are its.
+    pub(crate) arbitrage: Option<Arc<crate::arbitrage::Arbitrageur>>,
     /// The last `/readyz` verdict (`None` before the first probe), so a flip
     /// speaks once with its reason: the epoch of 2026-11-25 had 23 readiness
     /// 503s and not one line saying which gate refused.
@@ -84,8 +88,20 @@ impl ApiState {
             ws_pool: None,
             push_interval,
             candles: Arc::new(candles::CandleHub::default()),
+            arbitrage: None,
             last_ready: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Attach the arbitrageur (the deployment's scenario table declares
+    /// chain-999 pools): the control API serves its status, step and holds.
+    #[must_use]
+    pub(crate) fn with_arbitrageur(
+        mut self,
+        arbitrageur: Option<Arc<crate::arbitrage::Arbitrageur>>,
+    ) -> Self {
+        self.arbitrage = arbitrageur;
+        self
     }
 
     /// Attach the market websocket lane's pool so `/metrics` can expose its
@@ -283,6 +299,10 @@ pub fn control_router(state: Arc<ApiState>) -> Router {
             "/control/state/{address}",
             get(control::get_state).post(control::post_state),
         )
+        .route("/control/arbitrage", get(arbitrage::status))
+        .route("/control/arbitrage/step", post(arbitrage::step))
+        .route("/control/arbitrage/hold", post(arbitrage::hold))
+        .route("/control/arbitrage/release", post(arbitrage::release))
         .route("/control/reset", post(control::reset))
         .route("/control/epoch_new", post(control::epoch_new))
         .with_state(state)

@@ -579,6 +579,14 @@ impl MarketFeed {
         o.prices.contains_key(coin) || o.books.contains_key(coin) || self.stalled()
     }
 
+    /// Whether a scenario owns this coin's **price** (`/control/price`,
+    /// `/control/crash`, `/control/rally`). An owned price is the scenario's
+    /// present: it is current however long ago it was set, where a live price
+    /// is only as current as its last update.
+    pub fn price_is_owned(&self, coin: &str) -> bool {
+        self.read_overrides().prices.contains_key(coin)
+    }
+
     /// Whether this coin's hourly funding rate is scenario-owned and still
     /// inside its declared deadline. The price inputs are unaffected.
     pub fn funding_is_owned(&self, coin: &str) -> bool {

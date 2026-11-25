@@ -235,10 +235,13 @@ markets = ["BTC", "ETH", "HYPE", "SOL", "xyz:SP500", "xyz:XYZ100", "xyz:GOLD", "
 # and observations are not declarable, its token balances live in fixture
 # tokens the devnet owns whole, and every slot a devnet swap writes becomes
 # the devnet's (COW). The pools a consumer sells through on this chain are the
-# fork pin's state plus the devnet's own swaps; `config/scenario.toml` names
-# the pool a price scenario moves, and nothing moves it between scenarios
-# (measured 2026-11-25 19:39Z: WHYPE/USDC 0.3 % at 57.07 where a price-reset
-# left it at 14:48Z, the source's pool at 61.55, the venue at 61.35).
+# fork pin's state plus the devnet's own swaps, so they have a writer of their
+# own: `config/scenario.toml` names each pool, the venue market it is held to
+# and the arbitrageur that trades it back whenever it leaves its own fee band
+# (the venue simulator, `services.venue_sim.scenario_file`). Before it,
+# nothing moved a pool between scenarios (measured 2026-11-25 19:39Z:
+# WHYPE/USDC 0.3 % at 57.07 where a price-reset left it at 14:48Z, the
+# source's pool at 61.55, the venue at 61.35).
 [[watchlist]]
 address = "0xb88339CB7199b77E23DB6E890353E22632Ba630f"
 note = "USDC (999): the CCTP burn/mint token and the at-pin probe's contract"

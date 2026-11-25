@@ -35,6 +35,11 @@ resources:
   # pod of this instance mounts at /etc/mirror, and their generator. The
   # generator FAILS the build when the specialization is absent.
   - ../../../config/instances/diorama-venue
+  # The scenario table (config/scenario.toml), mounted into venue-sim at
+  # /etc/scenario: the chain-999 pools and the arbitrageur that keeps them at
+  # the venue's price. The mainnet overlay has no counterpart: chain 1 names
+  # no pool (its pools are the source's, mirrored).
+  - ../../../config
 
 # The cluster facts every claim and every repo image derives from: the one
 # storage-class substitution point and the one registry point (components/

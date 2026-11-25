@@ -60,6 +60,7 @@ diorama-venue|chains.venue.fork_pin|host-fact
 diorama-venue|chains.venue.fork_url|live-read
 diorama-venue|services.engine.state_dir|live-read
 diorama-venue|services.venue_sim.state_dir|live-read
+diorama-venue|services.venue_sim.scenario_file|live-read
 diorama-venue|endpoints.t_rpc|live-dead
 diorama-venue|services.cctp_bridge.state_dir|live-dead
 #

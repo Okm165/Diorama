@@ -25,6 +25,7 @@ pub mod boot;
 mod endpoints;
 mod env;
 mod instance;
+mod scenario;
 mod sections;
 
 pub use endpoints::{Capability, EndpointEntry, EndpointGroup, Endpoints, WsEndpoints};
@@ -33,6 +34,10 @@ pub use env::{require_resolved, require_resolved_logged};
 pub use instance::{
     ChainKind, ChainL1, ChainVenue, Chains, FollowHead, Instance, InstanceMeta, Profile,
     WatchEntry, RETH_STATE_WINDOW_BLOCKS,
+};
+pub use scenario::{
+    ScenarioArbitrageur, ScenarioAsset, ScenarioChain, ScenarioPool, ScenarioStock, ScenarioTable,
+    SCENARIO_POOL_CHAIN,
 };
 pub use sections::{
     BeaconSection, CctpChain, CctpLane, CctpSection, ClosuresSection, EngineAnvil, EngineSection,

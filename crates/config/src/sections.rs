@@ -268,6 +268,12 @@ pub struct VenueSimSection {
     /// the sim walks — the measured 2026-11-21 drift).
     #[serde(default)]
     pub print_sync: Option<PrintSyncSection>,
+    /// The scenario table (`config/scenario.toml`, mounted): the chain-999
+    /// pools, the venue market each is held to, and the arbitrageur that
+    /// keeps them there. Absent = no arbitrageur and no pool route on the
+    /// control API (a simulator run without a devnet chain's pools).
+    #[serde(default)]
+    pub scenario_file: Option<PathBuf>,
 }
 
 /// `[services.venue_sim.print_sync]`: the mirror's on-chain print follow.

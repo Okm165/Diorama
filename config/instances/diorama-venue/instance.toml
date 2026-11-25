@@ -48,3 +48,9 @@ chunk_size = 500
 [services.venue_sim]
 engine_admin_url = "@engine_admin"
 anvil_url = "@anvil"
+# The scenario table (config/scenario.toml), mounted by the venue overlay's
+# `venue-scenario` ConfigMap: the chain-999 pools, the venue market each is
+# held to, and the arbitrageur's account and stock. With it the simulator
+# keeps those pools inside their own fee band around the venue's price and
+# serves the pool routes (/control/arbitrage*) the scenario verb calls.
+scenario_file = "/etc/scenario/scenario.toml"

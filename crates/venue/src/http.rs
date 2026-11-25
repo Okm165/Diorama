@@ -75,6 +75,9 @@ diorama_devnet::http_status_map!(Error, "request failed" {
     Error::BadRequest { .. } => StatusCode::BAD_REQUEST,
     Error::NotFound { .. } | Error::NoMarket { .. } => StatusCode::NOT_FOUND,
     Error::NotConfigured { .. } => StatusCode::CONFLICT,
+    // A pool move the arbitrageur could not make: the request was understood
+    // and the chain's (or the inventory's) state refuses it.
+    Error::Arbitrage(_) => StatusCode::CONFLICT,
     // The upstream boundaries (anvil, the venue API): a transport fault is a
     // bad gateway, not this service's fault.
     Error::Rpc(_) | Error::ApiStatus { .. } | Error::ApiExhausted { .. } | Error::Http(_) => StatusCode::BAD_GATEWAY,
@@ -202,5 +205,12 @@ mod tests {
             }),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+        // A pool move the arbitrageur could not make is the state's refusal,
+        // with the fault's own words as the body.
+        let silent = crate::arbitrage::Fault::NoReference {
+            asset: "WHYPE".into(),
+            market: "HYPE".into(),
+        };
+        assert_eq!(status(silent.into()), StatusCode::CONFLICT);
     }
 }

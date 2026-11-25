@@ -39,6 +39,7 @@ pub async fn sim_entry(args: Vec<String>) -> crate::Result<()> {
     );
     spawn_bridge(&sim_section, &sim, &feed, &bridge_metrics)?;
     crate::print_sync::spawn(&sim_section, &feed, state.http.clone());
+    spawn_arbitrageur(&state);
     spawn_tick(
         &sim,
         &feed,
@@ -113,7 +114,8 @@ fn build_planes(
             Duration::from_secs(sim_section.admin_timeout_secs),
             Duration::from_millis(sim_section.tick_interval_ms),
         )?
-        .with_ws_pool(ws_pool.clone()),
+        .with_ws_pool(ws_pool.clone())
+        .with_arbitrageur(build_arbitrageur(sim_section, &feed)?),
     );
     Ok(Planes {
         feed,
@@ -123,6 +125,49 @@ fn build_planes(
         bridge_metrics,
         state,
     })
+}
+
+/// The arbitrageur of the mounted scenario table's chain-999 pools
+/// (`services.venue_sim.scenario_file`). No table, or a table with no pool,
+/// is a simulator without one. A table that declares pools on a deployment
+/// with no V or no engine faucet is a boot error: a declared writer that
+/// cannot write must not start as if it could.
+fn build_arbitrageur(
+    sim_section: &diorama_config::VenueSimSection,
+    feed: &Arc<crate::feed::MarketFeed>,
+) -> crate::Result<Option<Arc<crate::arbitrage::Arbitrageur>>> {
+    let Some(path) = &sim_section.scenario_file else {
+        return Ok(None);
+    };
+    let table = diorama_config::ScenarioTable::load(path)?;
+    let Some(declared) = table.pool_chain() else {
+        return Ok(None);
+    };
+    let (Some(anvil_url), Some(engine_admin)) =
+        (&sim_section.anvil_url, &sim_section.engine_admin_url)
+    else {
+        return Err(crate::Error::NotConfigured {
+            what: "services.venue_sim.anvil_url and engine_admin_url (the scenario table declares chain-999 pools)",
+        });
+    };
+    let rpc = diorama_anvil::Rpc::new(anvil_url, Duration::from_secs(sim_section.rpc_timeout_secs))?;
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(sim_section.admin_timeout_secs))
+        .build()?;
+    let chain = Arc::new(crate::arbitrage::AnvilChain::new(rpc, http, engine_admin, declared));
+    Ok(crate::arbitrage::Arbitrageur::from_table(&table, chain, feed.clone()).map(Arc::new))
+}
+
+/// The arbitrageur's passes, when the deployment has one.
+fn spawn_arbitrageur(state: &Arc<crate::api::ApiState>) {
+    let Some(arbitrageur) = &state.arbitrage else {
+        return;
+    };
+    tracing::info!(
+        kept = %arbitrageur.kept().join(" "),
+        "arbitrageur: keeping the scenario table's chain-999 pools at the venue's price (inside each pool's own fee band)"
+    );
+    tokio::spawn(arbitrageur.clone().run());
 }
 
 /// Load the instance and require this pod's wiring to be resolved: one
