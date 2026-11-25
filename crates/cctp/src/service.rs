@@ -800,10 +800,24 @@ async fn install_attester(
     Ok(())
 }
 
-/// Top the relay wallet up to the configured low threshold when it falls
-/// below it (§15.4's boot funding; `anvil_setBalance` on both chains). The
-/// threshold is the deployment's own value — the same one the gas alert
-/// reads — so the top-up has no second, hardcoded amount to drift from.
+/// How many low thresholds a top-up writes. A top-up to exactly the threshold
+/// put the wallet back under it after one transaction (measured 2026-11-25
+/// 12:28:18: the chain-1 wrapper deploy left 0.0984 ETH under the 0.1 ETH
+/// floor, and the next tick warned again); ten floors leave nine floors of gas
+/// before the next top-up (0.9 ETH with the defaults, hundreds of relays).
+const STIPEND_FLOORS: u64 = 10;
+
+/// The balance a top-up writes, or `None` while the wallet is at or above the
+/// low threshold: [`STIPEND_FLOORS`] times the threshold.
+fn stipend(balance: U256, low: U256) -> Option<U256> {
+    (balance < low).then(|| low.saturating_mul(U256::from(STIPEND_FLOORS)))
+}
+
+/// Top the relay wallet up when it falls below the configured low threshold
+/// (§15.4's boot funding; `anvil_setBalance` on both chains), to
+/// [`STIPEND_FLOORS`] times that threshold. The threshold is the deployment's
+/// own value — the same one the gas alert reads — so the top-up has no second
+/// amount to drift from.
 pub(crate) async fn fund_relayer(
     chains: &[Chain],
     wallet: crate::Address,
@@ -811,13 +825,14 @@ pub(crate) async fn fund_relayer(
 ) -> crate::Result<()> {
     for chain in chains {
         let balance = chain.native_balance(wallet).await?;
-        if balance < low {
-            chain.fund_native(wallet, low).await?;
-            tracing::warn!(
+        if let Some(amount) = stipend(balance, low) {
+            chain.fund_native(wallet, amount).await?;
+            tracing::info!(
                 chain = chain.name,
                 relayer = %wallet,
                 was = %balance,
-                "relay wallet below the low threshold; devnet stipend set"
+                now = %amount,
+                "relay wallet was below the low threshold; devnet stipend set"
             );
         }
     }
@@ -829,6 +844,25 @@ mod tests {
     use super::*;
     use crate::chains::DOMAIN_ETHEREUM;
     use crate::transfer::tests_support::sample_wallet;
+
+    /// CC-07: after a top-up, the transaction that followed it on 2026-11-25
+    /// (the chain-1 wrapper deploy, 0.001612151147705452 ETH of gas) leaves
+    /// the wallet above the low threshold; a wallet at or above it is left
+    /// alone.
+    #[test]
+    fn a_top_up_survives_the_next_transaction() {
+        let low = U256::from(100_000_000_000_000_000_u64);
+        let topped = stipend(U256::ZERO, low).expect("an empty wallet is topped up");
+        assert_eq!(topped, U256::from(1_000_000_000_000_000_000_u64));
+        let after_deploy = topped - U256::from(1_612_151_147_705_452_u64);
+        assert_eq!(
+            stipend(after_deploy, low),
+            None,
+            "one transaction must not re-trigger it"
+        );
+        assert_eq!(stipend(low, low), None);
+        assert_eq!(stipend(low - U256::from(1), low), Some(topped));
+    }
 
     /// A recorded wrapper is reused only after the chain answers: a read fault
     /// must not read as "no wrapper" and deploy a second one while messages
