@@ -45,6 +45,16 @@ IMG_TAR      := target/diorama-img.tar
 PATH         := $(HOME)/.cargo/bin:$(PATH)
 export PATH
 
+# The identity of this repo's images: the commit their sources were last
+# changed in. `make build` tags each image with it and writes the tag into the
+# manifest that names the image, so a rebuilt image is a changed pod template:
+# `make diff` shows the drift and `make apply` rolls it. (A fixed tag rebuilt in
+# place changed nothing in the template, and fixes sat in the repository for
+# days without ever reaching the cluster.) The manifest edit is committed like
+# any other change; it does not move the tag, which follows the sources only.
+BUILD_INPUTS := Cargo.toml Cargo.lock Dockerfile crates bins config/defaults.toml
+IMAGE_TAG    := $(shell git log -1 --format=%h -- $(BUILD_INPUTS) 2>/dev/null)
+
 # The images a manifest of the selected instance pins (`localhost/…` are this
 # repo's builds, one binary per image, `--build-arg BIN=<binary>`).
 INSTANCE_MANIFESTS := k8s/base/$(INSTANCE) $(OVERLAY)
@@ -187,20 +197,33 @@ deps: ## Pull + import the selected instance's pinned third-party images (no bui
 # builds of the same tag printed one digest while crates/anvil differed). A
 # deploy image must be reproducible from the tree, never "probably the tree";
 # the dependency layer costs ~30 s uncached.
-build: ## Build + import every image the selected instance needs (local builds fresh, no layer cache)
+#
+# The tag is the sources' commit (IMAGE_TAG), so uncommitted sources have no
+# name to be built under and are refused, and an image already in the cluster
+# store under this tag is this build (REBUILD=1 builds it again anyway).
+build: ## Build + import the instance's images, tagged with their sources' commit and written into the manifests
+	@[ -n "$(IMAGE_TAG)" ] || { echo "no commit touches the image sources ($(BUILD_INPUTS))" >&2; exit 1; }
+	@[ -z "$$(git status --porcelain -- $(BUILD_INPUTS))" ] || { \
+	  echo "the image sources have uncommitted changes; commit them first (the image tag names a commit):" >&2; \
+	  git status --short -- $(BUILD_INPUTS) >&2; exit 1; }
 	@for ref in $(LOCAL_IMAGES); do \
-	  bin=$${ref##*/}; bin=$${bin%%:*}; \
+	  name=$${ref%:*}; bin=$${name##*/}; want="$$name:$(IMAGE_TAG)"; \
 	  if [ ! -f "bins/$$bin/src/main.rs" ]; then \
 	    printf "  %-62s manifest only (bins/%s has no source yet)\n" "$$ref" "$$bin"; continue; \
 	  fi; \
-	  printf "== %s (build)\n" "$$ref"; \
-	  $(RUNTIME) build --no-cache -q -f Dockerfile --build-arg BIN=$$bin -t "$$ref" . || exit 1; \
-	  rm -f "$(IMG_TAR)"; \
-	  $(RUNTIME) save -o "$(IMG_TAR)" "$$ref" || exit 1; \
-	  $(CTR) images import "$(IMG_TAR)" >/dev/null || exit 1; \
+	  if [ -z "$(REBUILD)" ] && $(CTR) images ls -q 2>/dev/null | grep -qxF "$$want"; then \
+	    printf "== %s (already built from this commit)\n" "$$want"; \
+	  else \
+	    printf "== %s (build)\n" "$$want"; \
+	    $(RUNTIME) build --no-cache -q -f Dockerfile --build-arg BIN=$$bin -t "$$want" . || exit 1; \
+	    rm -f "$(IMG_TAR)"; \
+	    $(RUNTIME) save -o "$(IMG_TAR)" "$$want" || exit 1; \
+	    $(CTR) images import "$(IMG_TAR)" >/dev/null || exit 1; \
+	  fi; \
+	  grep -rlF "image: $$name:" k8s/base --include="*.yaml" | xargs -r sed -i "s#image: $$name:[^ ]*#image: $$want#"; \
 	done
 	@rm -f "$(IMG_TAR)"
-	@echo "local images built + imported: $(LOCAL_IMAGES)"
+	@echo "local images at $(IMAGE_TAG): $(foreach ref,$(LOCAL_IMAGES),$(firstword $(subst :, ,$(ref))))"
 	@$(MAKE) --no-print-directory deps INSTANCE=$(INSTANCE)
 	@$(MAKE) --no-print-directory check-pins INSTANCE=$(INSTANCE)
 
@@ -249,11 +272,10 @@ check-pins: ## Verify every image reference is pinned by tag+digest and present 
 	if [ $$fail -eq 0 ]; then echo "all images pinned by tag+digest and present"; \
 	else echo "pin check FAILED"; exit 1; fi
 
-deploy-engine: build ## Rebuild + redeploy the selected instance's engine
-	$(KUBECTL_NS) rollout restart deploy/engine
+deploy-engine: build apply ## Build at the sources' commit, apply (the new tag rolls the pods), wait for the engine
 	@# Bound the wait by the Deployment's own progressDeadlineSeconds (the
 	@# Kubernetes default is 600s when unset), not a second hardcoded timeout.
-	@deadline=$($(KUBECTL) -n $(NS) get deploy/engine -o jsonpath='{.spec.progressDeadlineSeconds}' 2>/dev/null); \
+	@deadline=$$($(KUBECTL) -n $(NS) get deploy/engine -o jsonpath='{.spec.progressDeadlineSeconds}' 2>/dev/null); \
 	 $(KUBECTL_NS) rollout status deploy/engine --timeout="$${deadline:-600}s"
 
 ##@ Secrets (a machine has no key: created here, never tracked)
@@ -485,6 +507,6 @@ help: ## Show this help
 
 .PHONY: up spec-present harness-env apply diff delete bind-claims unbind-claims deps build import registry-push check-pins deploy-engine \
 	secrets snapshot snapshot-force snapshot-diorama-mainnet snapshot-diorama-venue snapshot-diorama-cctp \
-	snapshot-status reset port-forward endpoints status logs logs-check smoke \
-	mirror-freshness substrate-attest pin-show repin venue-repin backfill prune-blobs \
+	snapshot-status epoch port-forward endpoints status logs logs-check smoke \
+	mirror-freshness substrate-attest pin-show backfill prune-blobs \
 	test-engine config-check config-lint fitness ci lint design-assertions ast-scope help
