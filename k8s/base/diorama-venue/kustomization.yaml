@@ -9,6 +9,7 @@ kind: Kustomization
 resources:
   - ../shared
   - pvcs.yaml
+  - fork-source.yaml
   - anvil-v.yaml
   - engine.yaml
   - venue-sim.yaml

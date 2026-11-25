@@ -108,6 +108,13 @@ http = ["http://engine:8080"]
 # choice. It is deliberately NOT a member of the `@evm` read pool (measured:
 # the keyed planes refuse batched calls).
 fork_url = "https://rpc.hyperliquid.xyz/evm"
+# Further fork sources behind it, in preference order: the `fork-source`
+# forwarder anvil V forks through fails over to them when the primary does not
+# answer. Every one must serve pinned state - a read by block hash far below
+# its head returns that block's value. Measure it (two reads of a moving slot,
+# by hash, at the pin and well below) before listing an endpoint: a
+# latest-only endpoint answers the same calls and poisons a fork silently.
+# fork_fallback_urls = ["https://hyperliquid-rpc.publicnode.com", "https://rpc.sentio.xyz/hyperevm"]
 
 
 [services.engine]

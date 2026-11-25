@@ -49,8 +49,10 @@ spec:
               # The anvil fork source is the specialization's [endpoints.evm]
               # pool (its first URL) - the chain-1 source's single home. One
               # fact, one spelling: a read of the mounted file, never an env.
-              EVM_URL=$(awk '/^\[endpoints\.evm\]/{f=1;next} /^\[/{f=0} f && /^http[[:space:]]*=/{match($0,/"[^"]*"/); print substr($0,RSTART+1,RLENGTH-2); exit}' /etc/mirror/specialization.toml)
-              [ -n "$EVM_URL" ] || { echo "ERROR: fork source missing from /etc/mirror/specialization.toml ([endpoints.evm] http)"; exit 1; }
+              # ...read through the instance's fork-source forwarder (bounded
+              # attempts on the group; fork-source.yaml says why anvil must not
+              # talk to a source directly).
+              EVM_URL=http://fork-source:8544
               # Always wait for the fork source first, even when the pin is
               # persisted: anvil forks at start-up, so restarting while the
               # source is restarting would crash-loop (measured: "failed to
@@ -120,8 +122,10 @@ spec:
               # The anvil fork source is the specialization's [endpoints.evm]
               # pool (its first URL) - the chain-1 source's single home. One
               # fact, one spelling: a read of the mounted file, never an env.
-              EVM_URL=$(awk '/^\[endpoints\.evm\]/{f=1;next} /^\[/{f=0} f && /^http[[:space:]]*=/{match($0,/"[^"]*"/); print substr($0,RSTART+1,RLENGTH-2); exit}' /etc/mirror/specialization.toml)
-              [ -n "$EVM_URL" ] || { echo "ERROR: fork source missing from /etc/mirror/specialization.toml ([endpoints.evm] http)"; exit 1; }
+              # ...read through the instance's fork-source forwarder (bounded
+              # attempts on the group; fork-source.yaml says why anvil must not
+              # talk to a source directly).
+              EVM_URL=http://fork-source:8544
               # Re-resolve the pin on *every container start*, not just every
               # pod start: k8s restarts only the container on OOM (T's normal
               # cycle), so the init container's pin would age with the pod and
@@ -159,6 +163,14 @@ spec:
               # The archive is the epoch's only dependable base; the pin is
               # chosen so it stays inside the pool's serving depth.
               echo "anvil-t: fork-url=$EVM_URL pin=$PIN"
+              # The forwarder first: anvil reads the fork block from it at start
+              # and exits if it is not there yet (both come up together on an
+              # apply), which would be a restart for no reason.
+              i=0
+              until cast chain-id --rpc-url "$EVM_URL" >/dev/null 2>&1; do
+                i=$((i+1)); [ "$i" -lt 150 ] || { echo "anvil-t: the fork source at $EVM_URL did not answer in 5 minutes" >&2; exit 1; }
+                sleep 2
+              done
               # The engine owns block production on both chains: without
               # --no-mining, every raw tx / cheatcode write would automine its
               # own block and the engine's mine(1) would produce empty blocks
@@ -180,6 +192,15 @@ spec:
               # Pre-launch mirror: the unoptimized creation code needs ~106.4M
               # gas for the largest deploy, above the production 60M block
               # limit. Raise the block limit until the optimized release build.
+              # The three fork-request flags, set against the forwarder's contract
+              # (anvil 1.8.6 defaults: 45000 ms, 5, 1000 ms). The forwarder
+              # answers a request - with the source's answer, or with 503 when
+              # no attempt got one - inside 18 s, so --timeout 20000 is never
+              # what ends a request; 503 is the refusal anvil retries. One retry:
+              # the forwarder has already tried three times, and anvil asks for
+              # an account twice over (one call, then its three-call fallback),
+              # so each retry here doubles how long a dead source holds the
+              # node - measured with --retries 2: 94 s before the read failed.
               # The chain's content is the pod's own state file. The engine's pin
               # does NOT restore a deployment made after it: a re-fork at the pin
               # deletes every block above it and re-mines the same heights with
@@ -238,6 +259,9 @@ spec:
                 --transaction-block-keeper 100000 \
                 --state /state/anvil-state.json \
                 --state-interval 300 \
+                --timeout 20000 \
+                --retries 1 \
+                --fork-retry-backoff 1000 \
                 --no-rate-limit \
                 --no-request-size-limit \
                 --no-fork-node-info

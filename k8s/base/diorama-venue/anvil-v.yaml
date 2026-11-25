@@ -48,8 +48,10 @@ spec:
               # fork_url — a read of the mounted file, never an env. It is
               # deliberately not a member of the read pool (the measured
               # archive plane refuses the pool's batched calls).
-              EVM_FORK_URL=$(awk '/^\[chains\.venue\]/{f=1;next} /^\[/{f=0} f && /^fork_url[[:space:]]*=/{match($0,/"[^"]*"/); print substr($0,RSTART+1,RLENGTH-2); exit}' /etc/mirror/specialization.toml)
-              [ -n "$EVM_FORK_URL" ] || { echo "ERROR: fork_url missing from /etc/mirror/specialization.toml ([chains.venue])"; exit 1; }
+              # ...read through the instance's fork-source forwarder (bounded
+              # attempts over fork_url and its fallbacks; fork-source.yaml says
+              # why anvil must not talk to a source directly).
+              EVM_FORK_URL=http://fork-source:8544
               # An explicit pin preserves the epoch across a source change. A
               # re-pin to the source's current head is a *new base*: the driver
               # clears the shadow registry (measured 2026-11-01, a restart moved
@@ -107,8 +109,10 @@ spec:
             - |
               # The fork source is the specialization's [chains.venue]
               # fork_url — a read of the mounted file, never an env.
-              EVM_FORK_URL=$(awk '/^\[chains\.venue\]/{f=1;next} /^\[/{f=0} f && /^fork_url[[:space:]]*=/{match($0,/"[^"]*"/); print substr($0,RSTART+1,RLENGTH-2); exit}' /etc/mirror/specialization.toml)
-              [ -n "$EVM_FORK_URL" ] || { echo "ERROR: fork_url missing from /etc/mirror/specialization.toml ([chains.venue])"; exit 1; }
+              # ...read through the instance's fork-source forwarder (bounded
+              # attempts over fork_url and its fallbacks; fork-source.yaml says
+              # why anvil must not talk to a source directly).
+              EVM_FORK_URL=http://fork-source:8544
               # An explicit pin keeps the epoch across a source change. Without
               # it, re-resolve on *every container start* (k8s restarts only the
               # container on OOM): a fresh base is an epoch, and the driver
@@ -128,6 +132,14 @@ spec:
                 fi
               fi
               echo "anvil-v: fork-url=$EVM_FORK_URL pin=$PIN"
+              # The forwarder first: anvil reads the fork block from it at start
+              # and exits if it is not there yet (both come up together on an
+              # apply), which would be a restart for no reason.
+              i=0
+              until cast chain-id --rpc-url "$EVM_FORK_URL" >/dev/null 2>&1; do
+                i=$((i+1)); [ "$i" -lt 150 ] || { echo "anvil-v: the fork source at $EVM_FORK_URL did not answer in 5 minutes" >&2; exit 1; }
+                sleep 2
+              done
               # Why these flags (the parity list):
               #   --block-time 1       V's declared block producer: one block a
               #                        second, HyperEVM's own small-block
@@ -177,6 +189,23 @@ spec:
               #                        (2026-11-02 02:19Z). daloc also stores a
               #                        block witness per settlement, so pruning
               #                        is no longer load-bearing for proof.
+              #   --timeout 20000 --retries 1 --fork-retry-backoff 1000
+              #                        the fork-request flags, set against the
+              #                        forwarder's contract (anvil 1.8.6 defaults:
+              #                        45000 ms, 5, 1000 ms). The forwarder
+              #                        answers inside 18 s - the source's answer,
+              #                        or 503 when no attempt got one - so the
+              #                        20 s is never what ends a request; 503 is
+              #                        the refusal anvil retries (a timeout it
+              #                        never does). One retry: the forwarder has
+              #                        tried three times already, and anvil asks
+              #                        for an account twice over (one call, then
+              #                        its three-call fallback), so each retry
+              #                        doubles how long a dead source holds the
+              #                        node (measured with --retries 2: 94 s).
+              #                        Measured 2026-11-25 without any of this:
+              #                        two unanswered reads, 45 s each, no
+              #                        retry, no block in either window.
               # The chain's content is the pod's own state file. The engine's pin
               # does NOT restore a deployment made after it: a re-fork at the pin
               # deletes every block above it and re-mines the same heights with
@@ -257,6 +286,9 @@ spec:
                 --transaction-block-keeper 100000 \
                 --state /state/anvil-state.json \
                 --state-interval 900 \
+                --timeout 20000 \
+                --retries 1 \
+                --fork-retry-backoff 1000 \
                 --no-rate-limit \
                 --no-request-size-limit \
                 --no-fork-node-info

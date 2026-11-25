@@ -15,5 +15,6 @@ kind: Kustomization
 resources:
   - ../shared
   - pvcs.yaml
+  - fork-source.yaml
   - anvil-t.yaml
   - engine.yaml
