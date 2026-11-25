@@ -44,6 +44,11 @@ pub struct StatusResponse {
     /// while it refuses to apply the gap.
     guard: &'static str,
     watchlist: usize,
+    /// The watched accounts followed from the fork pin up to the cursor
+    /// (`crate::adopt`). A watched account missing here was added to a
+    /// running mirror and is not adopted yet; `null` is a state file with no
+    /// record. A consumer checks the contracts it reads against this list.
+    covered: Option<std::collections::BTreeSet<alloy_primitives::Address>>,
     time_offset_seconds: u64,
     /// Every source endpoint the engine's read pool may use.
     sources: Vec<String>,
@@ -87,6 +92,7 @@ pub(crate) async fn status_doc(ctx: &Ctx) -> Result<StatusResponse> {
         gap_limit,
         guard: guard_state(lag, gap_limit),
         watchlist: ctx.mirror.scope().watch().accounts.len(),
+        covered: ctx.plane.state.covered()?,
         time_offset_seconds: ctx.plane.time_offset.load(Ordering::Relaxed),
         sources: ctx.source_rpc.urls().to_vec(),
         source_pool: ctx.source_rpc.pool().snapshot(),

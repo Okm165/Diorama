@@ -173,7 +173,7 @@ echo "== consumer sale pools =="
 # resolved on the factory of the quoter the registry names.
 #
 # Chain 1's pools are the source's, mirrored: a pool must be in the engine's
-# record of accounts followed from the pin (`covered` in /state/cursor.json).
+# record of accounts followed from the pin (`covered` on its /status).
 # A pool outside the watch scope stays at the fork pin while the source trades
 # it; a watched pool not yet in the record is part the pin's state and part
 # the source's until the engine has adopted it.
@@ -201,7 +201,7 @@ if [ -z "$pool_rows" ] || [ -z "$registry" ]; then
 else
   t_cast() { "$K" -n "$NS_MAINNET" exec deploy/anvil-t -- cast "$@" --rpc-url http://localhost:8545 2>/dev/null </dev/null | tr -d '\r'; }
   v_cast() { "$K" -n "$NS_VENUE" exec deploy/anvil-v -- cast "$@" --rpc-url http://localhost:8545 2>/dev/null </dev/null | tr -d '\r'; }
-  covered=$("$K" -n "$NS_MAINNET" exec deploy/engine -- cat /state/cursor.json 2>/dev/null \
+  covered=$("$K" -n "$NS_MAINNET" exec deploy/engine -- curl -sf localhost:8080/status 2>/dev/null \
     | json '" ".join(d.get("covered") or [])' | tr 'A-F' 'a-f')
   watched=$("$K" -n "$NS_MAINNET" exec deploy/engine -- cat /etc/mirror/specialization.toml 2>/dev/null \
     | awk '/^\[\[watchlist\]\]/ { f = 1; next } /^\[/ { f = 0 } f && /^address/ { gsub(/"/, "", $3); print tolower($3) }' | tr '\n' ' ')
