@@ -152,7 +152,19 @@ topic_index = 2
 
 [[services.engine.closures.fixed]]
 contract = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6"
-slots = ["0x3e54e5ae16d7bdb0bade122edbe34ab784fcd78c6d535e29aff3bc7d357e7586"]
+# The RedStone multi-feed adapter's price words, mirrored from the source by
+# the follow. Each word packs the value with the relayer's own data and block
+# timestamps, so V serves the source's round under the source's stamp and the
+# follow is these feeds' only writer. Measured on the source 2026-11-25 (all
+# four words moving): the first slot is the original closure; the other three
+# are the feeds a consumer reads through the adapter — HYPE/USD, USDC/USD and
+# USDT/USD (`keccak256(abi.encode(feedId, base))`).
+slots = [
+  "0x3e54e5ae16d7bdb0bade122edbe34ab784fcd78c6d535e29aff3bc7d357e7586",
+  "0xb692dfd2cff8d1b91937faa2a326701955105f5602cc6a3241129c30300e44f1",
+  "0x7aada5bbdeff4f9b7fc0b59d57da790f37a4be5cb19d9d13155fc5338a92c8f0",
+  "0x7f593fea103ca6afe49df27814c60e9f233f40d08087af9391cecb61fb555f61",
+]
 
 [services.venue_sim]
 # The deployment's state root: the sim pod's own PVC mount path.
