@@ -120,8 +120,8 @@ pub async fn deal(
 fn no_slot(fault: Option<diorama_anvil::Error>, probes: Vec<ProbeRecord>) -> DealOutcome {
     let error = match fault {
         Some(e) => format!("balance-slot probe failed: {e}"),
-        None => "no standard balance slot found in slots 0..16 (non-standard layout): \
-                 write the slot yourself with anvil_setStorageAt"
+        None => "no balance slot found in slots 0..16 or at the upgradeable ERC-20 slot 51 \
+                 (non-standard layout): write the slot yourself with anvil_setStorageAt"
             .to_string(),
     };
     DealOutcome {
@@ -262,10 +262,9 @@ fn deal_sentinel() -> U256 {
     (U256::from(0x5eed_0000u64) << 192) | U256::from(0x1234_5678u64)
 }
 
-/// Probe slots 0..16 for the balance slot: write the sentinel into the mapping
-/// slot with a `stateDiff` override and read `balanceOf` back — one `eth_call`
-/// per probe, no mining, ~5 ms. 0..16 covers the standard layouts plus the
-/// common packed ones (USDC's `balanceAndBlacklistStates` sits at slot 9).
+/// Probe the candidate slots for the balance slot: write the sentinel into the
+/// mapping slot with a `stateDiff` override and read `balanceOf` back — one
+/// `eth_call` per probe, no mining, ~5 ms. See [`balance_slot_candidates`].
 ///
 /// Returns the found slot (with its hex index), the first four probe records
 /// (the error shape carries them) and the first probe *fault*: a probe that
@@ -299,6 +298,23 @@ async fn probe_candidate(
     }
 }
 
+/// The slot OpenZeppelin's `ERC20Upgradeable` keeps `_balances` at: the
+/// initializer's word, then `ContextUpgradeable`'s fifty-slot gap. Measured on
+/// HyperEVM 2026-11-25: USDT0 (the LayerZero OFT at 0xB8CE…5ebb) answers the
+/// sentinel at mapping base 51 and at no base in 0..16 — the faucet refused
+/// it as a non-standard layout, so the one token of the USDT0/USDC pool the
+/// harness could not mint was the pool's own asset.
+const UPGRADEABLE_ERC20_BALANCES_SLOT: u64 = 51;
+
+/// The mapping bases a token's balances are looked for at, in order: 0..16
+/// covers the plain layouts and the common packed ones (USDC's
+/// `balanceAndBlacklistStates` sits at slot 9, WHYPE's balances at 3), then
+/// the upgradeable ERC-20's slot. Each is a layout a listed token was
+/// measured to use; a token outside them is reported, not guessed at.
+fn balance_slot_candidates() -> impl Iterator<Item = u64> {
+    (0u64..16).chain(std::iter::once(UPGRADEABLE_ERC20_BALANCES_SLOT))
+}
+
 /// A discovered ERC-20 balance slot: its mapping index and its hex form.
 struct DiscoveredSlot {
     idx: U256,
@@ -325,7 +341,7 @@ async fn discover_balance_slot(
     let sentinel_bytes = sentinel.to_be_bytes::<32>();
     let mut probes: Vec<ProbeRecord> = Vec::new();
     let mut fault: Option<diorama_anvil::Error> = None;
-    for slot in 0u64..16 {
+    for slot in balance_slot_candidates() {
         let idx = diorama_anvil::mapping_slot(to, U256::from(slot));
         let idx_hex = format!("0x{idx:064x}");
         let probe = match probe_candidate(target, token, data, B256::from(idx), sentinel).await {
@@ -358,5 +374,36 @@ async fn discover_balance_slot(
         found: None,
         probes,
         fault,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::{address, b256};
+
+    /// The bases the faucet looks at are the layouts its tokens were measured
+    /// to use: USDC's packed word at 9, WHYPE's balances at 3, and USDT0's —
+    /// OpenZeppelin's upgradeable ERC-20 — at 51, which 0..16 alone missed.
+    #[test]
+    fn the_candidates_cover_every_measured_layout() {
+        let candidates: Vec<u64> = balance_slot_candidates().collect();
+        for measured in [3, 9, UPGRADEABLE_ERC20_BALANCES_SLOT] {
+            assert!(candidates.contains(&measured), "base {measured} is not probed");
+        }
+        assert_eq!(candidates.len(), 17, "0..16 and the upgradeable slot, each once");
+        assert_eq!(candidates.last(), Some(&51));
+    }
+
+    /// The word the probe overrides for base 51 is the one USDT0 answered the
+    /// sentinel from on V (2026-11-25, the arbitrageur's account).
+    #[test]
+    fn the_upgradeable_base_maps_to_the_word_usdt0_answered_from() {
+        let account = address!("00000000000000000000000000000000005ce0a1");
+        let word = diorama_anvil::mapping_slot(account, U256::from(UPGRADEABLE_ERC20_BALANCES_SLOT));
+        assert_eq!(
+            B256::from(word),
+            b256!("bb8ede2725294f6f2db66ddb592849c93c6ac4167b667315403b2257bae3b147")
+        );
     }
 }
