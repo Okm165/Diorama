@@ -20,10 +20,14 @@
 //! cannot wedge the bridge (measured 2026-11-23: 17,781 `nonce too low`
 //! refusals in five hours while T mined nothing).
 //!
-//! Scenario discipline: a scenario's crash writes the target directly. The
-//! bridge detects that (the target no longer holds the round the bridge last
-//! wrote) and **pauses the feed** instead of overwriting the scenario's
-//! value; `resume` hands the feed back.
+//! Scenario discipline, the named-feed contract both engines serve
+//! (`diorama_devnet::named_feeds`): `override` holds a feed at a scripted
+//! answer, which the bridge restates at the scripted heartbeat so the
+//! scenario does not go stale by itself; `pause` is the outage — the bridge
+//! stops and the round ages; `resume` hands the feed back to its source. A
+//! write that did not come through those doors is a scenario too: the bridge
+//! detects it (the target no longer holds the round it last wrote) and
+//! pauses the feed instead of overwriting the value.
 pub(crate) mod chainlink;
 pub(crate) mod http;
 pub(crate) mod metrics;
@@ -33,7 +37,7 @@ use crate::ctx::Ctx;
 use crate::error::{Error, Result};
 use diorama_config::FeedSection;
 use diorama_devnet::facts::Fact;
-use std::sync::atomic::{AtomicU8, Ordering};
+use diorama_devnet::named_feeds::{restate_due, FeedOwner, FeedStatus};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -45,49 +49,23 @@ use crate::feed::chainlink::{
 pub(crate) use crate::feed::metrics::FeedBridgeMetrics;
 use crate::feed::policy::{step, Step};
 
-/// Who owns a feed's value: the bridge writes it from the source; a scenario
-/// owns it (the pause) until the hand-back.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum FeedOwner {
-    Bridge,
-    Scenario,
+/// What a scenario holds a feed at, if anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// Nothing: the bridge follows the source.
+    Source,
+    /// The outage: nobody writes the feed, and its round ages.
+    Paused,
+    /// A scripted answer, restated at the scripted heartbeat.
+    Scripted(i128),
 }
 
-impl FeedOwner {
-    /// The byte the atomic carries.
-    fn byte(self) -> u8 {
+impl Hold {
+    fn owner(self) -> FeedOwner {
         match self {
-            FeedOwner::Bridge => 0,
-            FeedOwner::Scenario => 1,
+            Hold::Source => FeedOwner::Bridge,
+            Hold::Paused | Hold::Scripted(_) => FeedOwner::Scenario,
         }
-    }
-
-    /// The byte back (an unknown value reads as the bridge's own: the safe
-    /// default).
-    fn of_byte(byte: u8) -> Self {
-        match byte {
-            0 => FeedOwner::Bridge,
-            _ => FeedOwner::Scenario,
-        }
-    }
-}
-
-/// An atomic [`FeedOwner`] (Rust has no atomic enums): the pass's read path
-/// never takes the values lock.
-struct AtomicOwner(AtomicU8);
-
-impl AtomicOwner {
-    fn new(owner: FeedOwner) -> Self {
-        Self(AtomicU8::new(owner.byte()))
-    }
-
-    fn load(&self) -> FeedOwner {
-        FeedOwner::of_byte(self.0.load(Ordering::Relaxed))
-    }
-
-    fn store(&self, owner: FeedOwner) {
-        self.0.store(owner.byte(), Ordering::Relaxed);
     }
 }
 
@@ -98,9 +76,8 @@ struct FeedRuntime {
     /// The round the bridge last wrote (or found already in step). `None` is
     /// first contact: a fresh install, a restart, or a hand-back.
     written: Mutex<Option<Round>>,
-    /// Who owns this feed's value: the bridge from the source, or a scenario
-    /// (the pause) until the hand-back.
-    owner: AtomicOwner,
+    /// What a scenario holds the feed at.
+    hold: Mutex<Hold>,
     /// The last pass fault, when one happened (the verifier caught a wiped
     /// target error-looping invisibly: /admin/feed showed a stale value and
     /// the counter never moved).
@@ -116,6 +93,14 @@ impl FeedRuntime {
 
     fn set_written(&self, round: Option<Round>) {
         *self.written.lock().unwrap_or_else(PoisonError::into_inner) = round;
+    }
+
+    fn hold(&self) -> Hold {
+        *self.hold.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn set_hold(&self, hold: Hold) {
+        *self.hold.lock().unwrap_or_else(PoisonError::into_inner) = hold;
     }
 
     fn set_last_error(&self, error: Option<String>) {
@@ -136,6 +121,8 @@ pub(crate) struct FeedBridge {
     poll: Duration,
     /// The cheatcode batch bound the applier uses (the deployment's contract).
     chunk_size: usize,
+    /// How old a scripted round may get before the bridge restates it.
+    scripted_heartbeat_secs: u64,
     /// Shared with the Ctx so `/metrics` renders the bridge's counters.
     pub metrics: Arc<FeedBridgeMetrics>,
 }
@@ -162,7 +149,7 @@ impl FeedBridge {
             feeds.push(FeedRuntime {
                 section: feed.clone(),
                 written: Mutex::new(None),
-                owner: AtomicOwner::new(FeedOwner::Bridge),
+                hold: Mutex::new(Hold::Source),
                 last_error: Mutex::new(None),
                 decimals,
             });
@@ -171,6 +158,7 @@ impl FeedBridge {
             feeds,
             poll: Duration::from_millis(section.poll_interval_ms),
             chunk_size: ctx.engine.loops.chunk_size,
+            scripted_heartbeat_secs: ctx.engine.scripted_feed_heartbeat_secs,
             metrics: ctx.feed_bridge_metrics.clone(),
         })
     }
@@ -202,11 +190,15 @@ impl FeedBridge {
         }
     }
 
-    /// One feed, one pass: make sure the target is the bridge's own runtime,
-    /// read both sides, and apply the policy's decision.
+    /// One feed, one pass: a held feed is the scenario's (restated when it is
+    /// scripted and due, left alone when it is paused); otherwise make sure
+    /// the target is the bridge's own runtime, read both sides, and apply the
+    /// policy's decision.
     async fn pass_one(&self, ctx: &Ctx, feed: &FeedRuntime) -> Result<()> {
-        if feed.owner.load() == FeedOwner::Scenario {
-            return Ok(());
+        match feed.hold() {
+            Hold::Source => {}
+            Hold::Paused => return Ok(()),
+            Hold::Scripted(answer) => return self.restate_if_due(ctx, feed, answer).await,
         }
         // The source is read at the block T mirrors, not at the source's own
         // head: a round T's clock has not reached yet would carry a stamp in
@@ -232,6 +224,52 @@ impl FeedBridge {
             Step::Publish => self.publish(ctx, feed, source, served_round_id).await?,
             Step::Pause { found } => self.pause_on(ctx, feed, found),
         }
+        Ok(())
+    }
+
+    /// Restate a scripted answer once its round is the scripted heartbeat old
+    /// on T's own clock. A target that no longer holds the scripted answer
+    /// was moved through another door (the silent `/admin/feed` control): the
+    /// bridge stops restating and leaves the value alone.
+    async fn restate_if_due(&self, ctx: &Ctx, feed: &FeedRuntime, answer: i128) -> Result<()> {
+        let Some((target, served_round_id)) =
+            read_target_round(&ctx.target_rpc, feed.section.target).await?
+        else {
+            return Ok(());
+        };
+        if target.answer != answer {
+            feed.set_hold(Hold::Paused);
+            tracing::warn!(
+                feed = %feed.section.name,
+                scripted = answer,
+                found = target.answer,
+                "the scripted answer was moved by another writer; the bridge stops restating it"
+            );
+            return Ok(());
+        }
+        let head_ts = head_timestamp(ctx).await?;
+        if !restate_due(head_ts, target.updated_at, self.scripted_heartbeat_secs) {
+            return Ok(());
+        }
+        let round = Round {
+            answer,
+            updated_at: head_ts,
+        };
+        write_round(
+            &ctx.target_rpc,
+            feed.section.target,
+            round,
+            served_round_id,
+            self.chunk_size,
+        )
+        .await?;
+        feed.set_written(Some(round));
+        tracing::info!(
+            feed = %feed.section.name,
+            answer,
+            stamp = head_ts,
+            "feed bridge restated the scripted answer (its heartbeat)"
+        );
         Ok(())
     }
 
@@ -272,7 +310,7 @@ impl FeedBridge {
     /// A scenario owns this feed's value now; the bridge pauses it (resume
     /// hands back).
     fn pause_on(&self, ctx: &Ctx, feed: &FeedRuntime, found: Round) {
-        feed.owner.store(FeedOwner::Scenario);
+        feed.set_hold(Hold::Paused);
         self.metrics.record_pause(&feed.section.name);
         ctx.plane.facts.publish(Fact::FeedPaused {
             chain: "t",
@@ -328,13 +366,18 @@ impl FeedBridge {
             .iter()
             .map(|f| {
                 let written = f.written();
+                let hold = f.hold();
                 FeedStatus {
                     name: f.section.name.clone(),
                     target: format!("{:?}", f.section.target).to_lowercase(),
                     source: format!("{:?}", f.section.source).to_lowercase(),
-                    owner: f.owner.load(),
+                    owner: hold.owner(),
                     confirmed_answer: written.map(|r| r.answer),
                     confirmed_source_stamp: written.map(|r| r.updated_at),
+                    scripted_answer: match hold {
+                        Hold::Scripted(answer) => Some(answer),
+                        Hold::Source | Hold::Paused => None,
+                    },
                     last_error: f
                         .last_error
                         .lock()
@@ -346,10 +389,12 @@ impl FeedBridge {
             .collect()
     }
 
-    /// Pause a feed (the scenario takes the value).
+    /// The outage: the bridge stops writing this feed and nothing restates
+    /// its round, so it ages past the consumer's bound.
     pub fn pause(&self, name: &str) -> Result<()> {
         let feed = self.find(name)?;
-        feed.owner.store(FeedOwner::Scenario);
+        feed.set_hold(Hold::Paused);
+        tracing::warn!(feed = %feed.section.name, "feed paused: its round ages until resume");
         Ok(())
     }
 
@@ -359,35 +404,38 @@ impl FeedBridge {
     pub fn resume(&self, name: &str) -> Result<()> {
         let feed = self.find(name)?;
         feed.set_written(None);
-        feed.owner.store(FeedOwner::Bridge);
+        feed.set_hold(Hold::Source);
+        tracing::info!(feed = %feed.section.name, "feed resumed: the bridge follows the source again");
         Ok(())
     }
 
-    /// Own a feed's value now: write `answer` and pause (a scripted crash).
-    /// The round is stamped at T's head — a scenario's observation is made on
-    /// the devnet, at the devnet's time.
+    /// Hold a feed at `answer`: write it now and restate it at the scripted
+    /// heartbeat. The round is stamped at T's head — a scenario's observation
+    /// is made on the devnet, at the devnet's time.
     pub async fn override_answer(&self, ctx: &Ctx, name: &str, answer: i128) -> Result<()> {
         let feed = self.find(name)?;
         self.ensure_installed(ctx, feed).await?;
-        let head = ctx.target_rpc.block_number().await?;
-        let (_, block) = ctx.target_rpc.head_and_block(head).await?;
         let served_round_id = read_target_round(&ctx.target_rpc, feed.section.target)
             .await?
             .map_or(0, |(_, id)| id);
-        // The owner first: a pass racing the write must not read the
-        // scenario's round as its own to overwrite.
-        feed.owner.store(FeedOwner::Scenario);
+        let round = Round {
+            answer,
+            updated_at: head_timestamp(ctx).await?,
+        };
+        // The hold first: a pass racing the write must not read the
+        // scenario's round as a foreign one, nor as its own to overwrite.
+        feed.set_hold(Hold::Scripted(answer));
         write_round(
             &ctx.target_rpc,
             feed.section.target,
-            Round {
-                answer,
-                updated_at: block.header.timestamp,
-            },
+            round,
             served_round_id,
             self.chunk_size,
         )
-        .await
+        .await?;
+        feed.set_written(Some(round));
+        tracing::warn!(feed = %feed.section.name, answer, stamp = round.updated_at, "feed overridden: a scenario holds its answer");
+        Ok(())
     }
 
     fn find(&self, name: &str) -> Result<&FeedRuntime> {
@@ -400,22 +448,10 @@ impl FeedBridge {
     }
 }
 
-/// The `/admin/feed` list row.
-#[derive(Debug, serde::Serialize)]
-pub(crate) struct FeedStatus {
-    pub name: String,
-    pub target: String,
-    pub source: String,
-    /// Who owns the value now (the pause's own name).
-    pub owner: FeedOwner,
-    /// The answer of the round the bridge last wrote (or found in step).
-    pub confirmed_answer: Option<i128>,
-    /// That round's `updatedAt` — the source's own stamp, and the stamp the
-    /// target serves.
-    pub confirmed_source_stamp: Option<u64>,
-    /// The last pass fault (a source outage, a refused write), when one is
-    /// active: /admin/feed must show a stuck feed, not a stale success.
-    pub last_error: Option<String>,
-    /// The feed's decimals (the source's; the install writes the same).
-    pub decimals: u8,
+/// T's head timestamp: the devnet's own clock, which a scripted round is
+/// stamped and aged on.
+async fn head_timestamp(ctx: &Ctx) -> Result<u64> {
+    let head = ctx.target_rpc.block_number().await?;
+    let (_, block) = ctx.target_rpc.head_and_block(head).await?;
+    Ok(block.header.timestamp)
 }

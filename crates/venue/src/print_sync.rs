@@ -202,6 +202,12 @@ async fn follow_one(
                 "print_sync: wrote the mirror print (a step toward the sim oracle, or its heartbeat)"
             );
         }
+        // A scenario holds the feed by name (`/admin/feed/override` or
+        // `/pause` on the engine): the engine's door is shut on purpose, and
+        // this loop writes again on the pass after the resume.
+        Ok(response) if response.status() == reqwest::StatusCode::CONFLICT => {
+            tracing::debug!(coin = %coin, "print_sync: the feed is held by a scenario; not written");
+        }
         Ok(response) => {
             tracing::warn!(
                 coin = %coin,

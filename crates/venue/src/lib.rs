@@ -38,6 +38,7 @@ mod ctx;
 mod driver;
 mod error;
 mod feed;
+mod feeds;
 mod follow;
 mod http;
 mod metrics;

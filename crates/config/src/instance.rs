@@ -1324,6 +1324,36 @@ fn check_engine_bounds(eng: &EngineSection, issues: &mut Vec<String>) {
     if eng.drift_rotate_bytes == 0 {
         issues.push("services.engine.drift_rotate_bytes must be > 0".into());
     }
+    if eng.scripted_feed_heartbeat_secs == 0 {
+        issues.push("services.engine.scripted_feed_heartbeat_secs must be > 0".into());
+    }
+    check_oracle_words(eng, issues);
+}
+
+/// The named oracle words: unique names, and every word is one the follow
+/// mirrors (a fixed closure of its adapter). A word the follow does not write
+/// would be listed as following its source while nothing wrote it.
+fn check_oracle_words(eng: &EngineSection, issues: &mut Vec<String>) {
+    let mut names = HashSet::new();
+    for (i, word) in eng.oracle_words.iter().enumerate() {
+        if word.name.is_empty() || !names.insert(word.name.as_str()) {
+            issues.push(format!(
+                "services.engine.oracle_words[{i}].name `{}` must be non-empty and unique",
+                word.name
+            ));
+        }
+        let mirrored = eng
+            .closures
+            .fixed
+            .iter()
+            .any(|fixed| fixed.contract == word.adapter && fixed.slots.contains(&word.slot));
+        if !mirrored {
+            issues.push(format!(
+                "services.engine.oracle_words[{i}] `{}`: its slot is not in a [[services.engine.closures.fixed]] of adapter {}, so the follow would never write it",
+                word.name, word.adapter
+            ));
+        }
+    }
 }
 
 /// The engine's section: the anvil shape, the beacon list, the source-sync

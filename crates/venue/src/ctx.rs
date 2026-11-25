@@ -62,6 +62,9 @@ pub struct Ctx {
     /// forever (measured live: ~40 emitters per window, mostly different
     /// bots). A restart re-reports the first window's set once.
     pub(crate) uncovered_seen: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The named feeds `/admin/feed` serves and the holds a scenario has on
+    /// them (the oracle words the follow mirrors, the simulator's prints).
+    pub(crate) feeds: crate::feeds::NamedFeeds,
 }
 
 impl Ctx {
@@ -73,7 +76,22 @@ impl Ctx {
         source_urls: &Endpoints,
         v_url: &str,
     ) -> Result<Self> {
+        // The simulator's prints, by coin: the same file names them for the
+        // simulator's follow loop, and this engine's feed routes hold them.
+        let prints: Vec<(String, alloy_primitives::Address)> = cfg
+            .services
+            .venue_sim
+            .as_ref()
+            .and_then(|sim| sim.print_sync.as_ref())
+            .map(|sync| {
+                sync.feeds
+                    .iter()
+                    .filter_map(|f| f.feed.parse().ok().map(|a| (f.coin.clone(), a)))
+                    .collect()
+            })
+            .unwrap_or_default();
         let (_chain, engine) = cfg.take_venue()?;
+        let feeds = crate::feeds::NamedFeeds::new(&engine, prints);
         let plane = Plane::from_engine(&engine)?;
         let drift = Drift::from_engine(&engine)?;
         // The engine's configured RPC budget, the same one the source reads
@@ -103,6 +121,7 @@ impl Ctx {
             venue_metrics,
             drift,
             uncovered_seen,
+            feeds,
         })
     }
 }
@@ -141,6 +160,10 @@ impl Engine for Ctx {
 
     fn profile_metrics(&self) -> String {
         self.venue_metrics.render()
+    }
+
+    fn scenario_holds_feed(&self, feed: alloy_primitives::Address) -> bool {
+        self.feeds.holds_print(feed)
     }
 
     fn status(&self) -> BoxFuture<'_, Result<Self::Status>> {

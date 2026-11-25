@@ -41,6 +41,13 @@ boot_timeout_secs = 900
 # The drift log's rotation threshold (one retained generation beside the live
 # file). A deployment's forensic-retention policy, not a protocol constant.
 drift_rotate_bytes = 16777216
+# The scripted heartbeat: while a scenario holds a feed at an answer
+# (`/admin/feed/override`), its engine restates that answer once the round is
+# this old, so a scenario does not go stale by itself. One number for both
+# engines and every feed: it is the simulator's print heartbeat too, and it
+# sits inside the tightest staleness bound a consumer applies (an hour). A
+# paused feed is never restated - that is the outage.
+scripted_feed_heartbeat_secs = 300
 
 [services.engine.anvil]
 # The devnet chain the engine drives: the `anvil` endpoint group every mirror

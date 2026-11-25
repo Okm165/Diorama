@@ -338,6 +338,14 @@ pub struct EngineSection {
     /// Optional: the feed bridge (absent = the devnet's own price writers own
     /// the mocks, the pre-mirror arrangement).
     pub feed_bridge: Option<FeedBridgeSection>,
+    /// How often an engine restates a feed's scripted answer while a scenario
+    /// holds it (`/admin/feed/override`): the scripted round's own heartbeat,
+    /// one number for both engines, inside every consumer's staleness bound.
+    pub scripted_feed_heartbeat_secs: u64,
+    /// The venue profile's mirrored oracle words, named: the feeds
+    /// `/admin/feed` lists beside the simulator's prints. Empty = none.
+    #[serde(default)]
+    pub oracle_words: Vec<OracleWord>,
     /// Canonical addresses the devnet's fixture deploy replaces via
     /// `anvil_setCode` (the consumer's mock tokens and seeded aTokens): whole-account
     /// owned, so the parent diffs never clobber them. The list is
@@ -349,6 +357,19 @@ pub struct EngineSection {
     /// derivation). Empty = watchlist account fields only.
     #[serde(default)]
     pub closures: ClosuresSection,
+}
+
+/// One named oracle word of a RedStone multi-feed adapter: the packed
+/// `(value, blockTimestamp, dataTimestamp)` word the follow mirrors from the
+/// source through a fixed closure, and the `/admin/feed` routes script by
+/// name. `feed` is the aggregator address a consumer reads the word through.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OracleWord {
+    pub name: String,
+    pub adapter: Address,
+    pub slot: U256,
+    pub feed: Address,
 }
 
 /// `[services.engine.feed_bridge]`: the parent chain's feed rounds → the

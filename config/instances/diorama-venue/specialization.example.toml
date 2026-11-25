@@ -162,6 +162,30 @@ slots = [
   "0x7f593fea103ca6afe49df27814c60e9f233f40d08087af9391cecb61fb555f61",
 ]
 
+# The adapter's words by name: the chain-999 feeds `/admin/feed` lists beside
+# the simulator's prints, and that `/admin/feed/override`, `/pause` and
+# `/resume` hold by name (the same routes and shapes the mainnet engine serves
+# for chain 1). `feed` is the aggregator a consumer reads the word through.
+# Every word here is one of the fixed closure's slots above: the follow is its
+# writer until a scenario holds it.
+[[services.engine.oracle_words]]
+name = "WHYPE/USD"
+adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6"
+slot = "0xb692dfd2cff8d1b91937faa2a326701955105f5602cc6a3241129c30300e44f1"
+feed = "0xb60224122830FD6cF5119f548477a190310D2c94"
+
+[[services.engine.oracle_words]]
+name = "USDC/USD"
+adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6"
+slot = "0x7aada5bbdeff4f9b7fc0b59d57da790f37a4be5cb19d9d13155fc5338a92c8f0"
+feed = "0xEdC6287D3D41b322AF600317628D7E226DD3add4"
+
+[[services.engine.oracle_words]]
+name = "USDT/USD"
+adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6"
+slot = "0x7f593fea103ca6afe49df27814c60e9f233f40d08087af9391cecb61fb555f61"
+feed = "0x61376924BAbe5A0Fa982FfF2c8be8013Be3D6Bb6"
+
 [services.venue_sim]
 # The deployment's state root: the sim pod's own PVC mount path.
 state_dir = "/state"

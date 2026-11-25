@@ -13,7 +13,7 @@ use crate::admin::{
 use crate::deal::{DealOutcome, DealRequest};
 use crate::engine::Engine;
 use crate::facts::Fact;
-use crate::feeds::{FeedControlOutcome, FeedControlRequest};
+use crate::feeds::FeedControlRequest;
 use crate::probes::ProbeOutcome;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -169,15 +169,31 @@ async fn admin_deal<E: Engine>(
 async fn admin_feed<E: Engine>(
     State(ctx): State<Arc<E>>,
     Json(req): Json<FeedControlRequest>,
-) -> crate::Result<Json<FeedControlOutcome>, E::Error> {
-    let outcome = ctx.admin().feed_control(&req).await?;
+) -> axum::response::Response {
+    // A feed a scenario holds by name is not this door's to write: the feed's
+    // own unscripted writer comes through here, and a hold means it stops.
+    if ctx.scenario_holds_feed(req.feed) {
+        return (
+            StatusCode::CONFLICT,
+            format!(
+                "feed {} is held by a scenario (/admin/feed/override or /admin/feed/pause); \
+                 POST /admin/feed/resume releases it",
+                req.feed
+            ),
+        )
+            .into_response();
+    }
+    let outcome = match ctx.admin().feed_control(&req).await {
+        Ok(outcome) => outcome,
+        Err(e) => return E::Error::from(e).into_response(),
+    };
     if outcome.ok {
         ctx.plane().facts.publish(Fact::DealApplied {
             chain: ctx.label(),
             address: req.feed,
         });
     }
-    Ok(Json(outcome))
+    Json(outcome).into_response()
 }
 
 /// `/admin/rewind` — undo the engine's journaled writes over the last

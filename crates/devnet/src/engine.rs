@@ -104,6 +104,15 @@ pub trait Engine: Send + Sync + Sized + 'static {
     /// The mirror's `/status` document.
     fn status(&self) -> BoxFuture<'_, crate::Result<Self::Status, Self::Error>>;
 
+    /// Whether a scenario holds `feed` through the mirror's named-feed routes
+    /// (`/admin/feed/override`, `/pause`). The silent `POST /admin/feed`
+    /// control refuses a held feed: its unscripted writer comes through that
+    /// door and must not fight a scenario or end an outage.
+    fn scenario_holds_feed(&self, feed: alloy_primitives::Address) -> bool {
+        let _ = feed;
+        false
+    }
+
     /// The chain tag facts and the status carry ("t" | "v").
     fn label(&self) -> &'static str {
         self.mirror().label()

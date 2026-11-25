@@ -37,6 +37,7 @@ pub use instance::{
 pub use sections::{
     BeaconSection, CctpChain, CctpLane, CctpSection, ClosuresSection, EngineAnvil, EngineSection,
     EngineSource, FeedBridgeSection, FeedSection, FixedSlotsSpec, HttpSection, JournalSection,
+    OracleWord,
     LaneFee, LoopsSection, MappingSpec, PrintSyncFeed, PrintSyncSection, Probe, RelayerMode,
     Services, SourceSyncSection, Sweep, VenueSimSection, VerifierSection,
 };
@@ -443,6 +444,35 @@ probes = []
 [services.engine.http]
 port = 8080
 "#
+    }
+
+    /// A named oracle word is a feed the follow must already mirror: a word
+    /// that is in no fixed closure would be listed as following its source
+    /// while nothing wrote it, so the load refuses it by name.
+    #[test]
+    fn a_named_oracle_word_must_be_one_the_follow_mirrors() {
+        let adapter = "0x00000000000000000000000000000000000000ad";
+        let word = format!(
+            "\n[[services.engine.oracle_words]]\nname = \"WHYPE/USD\"\nadapter = \"{adapter}\"\nslot = \"0x07\"\nfeed = \"0x00000000000000000000000000000000000000fe\"\n"
+        );
+        let unmirrored = format!("{}{word}", minimal_venue_instance());
+        let (inst, _) = load_str(&unmirrored, &[]).expect("the shape loads");
+        let err = inst.check().expect_err("the word is in no closure");
+        let text = format!("{err}");
+        assert!(
+            text.contains("oracle_words[0]") && text.contains("WHYPE/USD"),
+            "{text}"
+        );
+
+        let mirrored = format!(
+            "{}\n[[services.engine.closures.fixed]]\ncontract = \"{adapter}\"\nslots = [\"0x07\"]\n{word}",
+            minimal_venue_instance()
+        );
+        let (inst, _) = load_str(&mirrored, &[]).expect("a mirrored word loads");
+        inst.check().expect("and checks");
+        assert_eq!(engine(&inst).oracle_words.len(), 1);
+        // The scripted heartbeat is the workspace's one number (defaults.toml).
+        assert_eq!(engine(&inst).scripted_feed_heartbeat_secs, 300);
     }
 
     #[test]

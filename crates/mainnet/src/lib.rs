@@ -60,7 +60,7 @@ mod design_assertions {
         is_normal::<crate::ctx::Ctx>();
         is_normal::<crate::metrics::MainnetMetrics>();
         is_normal::<crate::feed::FeedBridge>();
-        is_normal::<crate::feed::FeedStatus>();
+        is_normal::<diorama_devnet::named_feeds::FeedStatus>();
         is_normal::<crate::feed::FeedBridgeMetrics>();
         is_normal::<crate::source_sync::beacon::BeaconClient>();
         is_normal::<crate::source_sync::beacon::TopUpBody>();
