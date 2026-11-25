@@ -39,7 +39,7 @@ spec:
       terminationGracePeriodSeconds: 25
       containers:
         - name: fork-source
-          image: localhost/diorama-venue-engine:deebd48
+          image: localhost/diorama-venue-engine:1d6f4a0
           imagePullPolicy: IfNotPresent
           args: ["fork-source", "--config", "/etc/mirror/instance.toml"]
           ports:
