@@ -27,6 +27,8 @@ const MIRROR_FEED_CODE: &str = include_str!("../../assets/mirror_price_feed.hex"
 const SLOT_ANSWER: u64 = 0;
 const SLOT_UPDATED_AT: u64 = 1;
 const SLOT_DECIMALS: u64 = 2;
+/// The description string; an empty one is a zero word.
+const SLOT_DESCRIPTION: u64 = 3;
 const SLOT_INITIALIZED: u64 = 4;
 const SLOT_ROUND: u64 = 5;
 
@@ -106,23 +108,51 @@ pub(crate) async fn is_installed(
     Ok(U256::from_be_bytes(word.0) == U256::from(decimals))
 }
 
-/// Install the mirror runtime at `target`: the code, the decimals and the
-/// initialized flag. The answer words are the first publish's.
+/// The target's round and round id, or `None` when the words under the
+/// runtime do not decode as a round (an answer wider than a price, a stamp
+/// wider than a time): the target is not serving a feed, whatever put the
+/// words there. A transport fault stays a fault.
+pub(crate) async fn read_target_round(
+    rpc: &diorama_anvil::Rpc,
+    target: Address,
+) -> Result<Option<(Round, u128)>> {
+    match read_round(rpc, target, None).await {
+        Ok(round) => Ok(Some(round)),
+        Err(Error::FeedBridgeAbi { .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Install the mirror runtime at `target`: the code and **every word of its
+/// layout**. The target is the canonical aggregator address, and on a fresh
+/// fork it still carries the real proxy's storage: the proxy's slot 0 is its
+/// owner's address, which the mirror runtime would serve as the answer
+/// (measured 2026-11-25 on the first epoch this bridge installed its own
+/// targets: every feed failed each pass on an answer that was an address).
+/// The round words start at zero; the first publish writes them.
 pub(crate) async fn install(
     rpc: &diorama_anvil::Rpc,
     target: Address,
     decimals: u8,
     chunk_size: usize,
 ) -> Result<()> {
-    let writes = [
+    apply(rpc, &install_writes(target, decimals), chunk_size).await
+}
+
+/// The install's writes: the runtime, then slots 0 through 5 in order.
+fn install_writes(target: Address, decimals: u8) -> [Write; 7] {
+    [
         Write::Code {
             address: target,
             value: mirror_feed_code(),
         },
+        storage(target, SLOT_ANSWER, U256::ZERO),
+        storage(target, SLOT_UPDATED_AT, U256::ZERO),
         storage(target, SLOT_DECIMALS, U256::from(decimals)),
+        storage(target, SLOT_DESCRIPTION, U256::ZERO),
         storage(target, SLOT_INITIALIZED, U256::from(1)),
-    ];
-    apply(rpc, &writes, chunk_size).await
+        storage(target, SLOT_ROUND, U256::ZERO),
+    ]
 }
 
 /// Write one round: the answer, the stamp the round was observed at, and a
@@ -169,4 +199,32 @@ async fn apply(rpc: &diorama_anvil::Rpc, writes: &[Write], chunk_size: usize) ->
         });
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_primitives::address;
+
+    /// The install leaves no word of the layout to whatever the address held
+    /// before: the runtime, then slots 0 through 5, each exactly once.
+    #[test]
+    fn the_install_writes_every_word_of_the_layout() {
+        let target = address!("5f4eC3Df9cbd43714FE2740f5E3616155c5b8419");
+        let writes = install_writes(target, 8);
+        assert!(matches!(&writes[0], Write::Code { address, value } if *address == target && !value.is_empty()));
+        let words: Vec<(U256, U256)> = writes[1..]
+            .iter()
+            .map(|w| match w {
+                Write::Storage { address, slot, value } if *address == target => (*slot, *value),
+                other => panic!("not a storage write to the target: {other:?}"),
+            })
+            .collect();
+        let expected: Vec<(U256, U256)> = [0u64, 0, 8, 0, 1, 0]
+            .iter()
+            .enumerate()
+            .map(|(slot, value)| (U256::from(slot), U256::from(*value)))
+            .collect();
+        assert_eq!(words, expected);
+    }
 }

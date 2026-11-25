@@ -39,7 +39,9 @@ use std::time::Duration;
 
 pub(crate) use http::admin_routes;
 
-use crate::feed::chainlink::{install, is_installed, read_decimals, read_round, write_round, Round};
+use crate::feed::chainlink::{
+    install, is_installed, read_decimals, read_round, read_target_round, write_round, Round,
+};
 pub(crate) use crate::feed::metrics::FeedBridgeMetrics;
 use crate::feed::policy::{step, Step};
 
@@ -215,8 +217,16 @@ impl FeedBridge {
         };
         self.ensure_installed(ctx, feed).await?;
         let (source, _) = read_round(&ctx.source_rpc, feed.section.source, Some(at)).await?;
-        let (target, served_round_id) =
-            read_round(&ctx.target_rpc, feed.section.target, None).await?;
+        let Some((target, served_round_id)) =
+            read_target_round(&ctx.target_rpc, feed.section.target).await?
+        else {
+            // The runtime is there but its words are not a round: the target
+            // is not serving a feed. Install it again (every word) and let the
+            // next pass make first contact — one line, not a fault per pass.
+            self.install_target(ctx, feed, "its words did not decode as a round")
+                .await?;
+            return Ok(());
+        };
         match step(feed.written(), target, source) {
             Step::Held => feed.set_written(Some(source)),
             Step::Publish => self.publish(ctx, feed, source, served_round_id).await?,
@@ -287,6 +297,13 @@ impl FeedBridge {
         if is_installed(&ctx.target_rpc, feed.section.target, feed.decimals).await? {
             return Ok(());
         }
+        self.install_target(ctx, feed, "the target did not hold the mirror aggregator")
+            .await
+    }
+
+    /// Install the mirror aggregator at the feed's target and forget what the
+    /// bridge wrote there before.
+    async fn install_target(&self, ctx: &Ctx, feed: &FeedRuntime, why: &'static str) -> Result<()> {
         install(
             &ctx.target_rpc,
             feed.section.target,
@@ -299,6 +316,7 @@ impl FeedBridge {
             feed = %feed.section.name,
             target = %feed.section.target,
             decimals = feed.decimals,
+            why,
             "feed bridge installed the mirror aggregator at the target"
         );
         Ok(())
@@ -353,7 +371,9 @@ impl FeedBridge {
         self.ensure_installed(ctx, feed).await?;
         let head = ctx.target_rpc.block_number().await?;
         let (_, block) = ctx.target_rpc.head_and_block(head).await?;
-        let (_, served_round_id) = read_round(&ctx.target_rpc, feed.section.target, None).await?;
+        let served_round_id = read_target_round(&ctx.target_rpc, feed.section.target)
+            .await?
+            .map_or(0, |(_, id)| id);
         // The owner first: a pass racing the write must not read the
         // scenario's round as its own to overwrite.
         feed.owner.store(FeedOwner::Scenario);
