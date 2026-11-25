@@ -384,7 +384,7 @@ fn uncovered_emitters(scope: &Scope, plan: &[Key], touched: &TouchedSet) -> Vec<
 
 /// Merge one block's BAL into the window accumulator (last change wins per
 /// key: the post-state readers take the last entry).
-fn merge_into(acc: &mut BTreeMap<Address, AccountChanges>, incoming: BlockAccessList) {
+pub(crate) fn merge_into(acc: &mut BTreeMap<Address, AccountChanges>, incoming: BlockAccessList) {
     for acct in incoming {
         match acc.entry(acct.address) {
             Entry::Vacant(v) => {

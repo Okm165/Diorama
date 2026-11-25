@@ -78,7 +78,7 @@ async fn prepend_devnet_txs(target_rpc: &Rpc, n: u64, rounds_max: u8) -> Result<
 /// out-of-band waits for the shadow loop's next tick, so a parent apply
 /// landing in that window clobbers it too. A scan fault holds the apply —
 /// writing on stale marks is exactly the clobber this prevents.
-async fn mark_own_writes(ctx: &Ctx) -> Result<()> {
+pub(crate) async fn mark_own_writes(ctx: &Ctx) -> Result<()> {
     let watermark = ctx.plane.shadow_scanned_upto.load(Ordering::Relaxed);
     scan_own_blocks(ctx, watermark).await
 }

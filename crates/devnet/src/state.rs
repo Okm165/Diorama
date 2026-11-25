@@ -8,8 +8,9 @@
 //!   - `reth_last_hash` detects upstream reorgs between consecutive blocks.
 use crate::error::Result;
 use crate::store;
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +58,13 @@ pub struct Persisted {
     /// time-dependent contracts see a clock behind their own state.
     #[serde(default)]
     pub time_offset_seconds: Option<u64>,
+    /// The watched accounts whose every source change since the fork pin is
+    /// on the devnet up to the cursor (the mainnet applier's record; see
+    /// [`crate::adopt`]). A watched account outside it was added to a running
+    /// mirror and is adopted before it joins. Absent in a state file written
+    /// before the record existed: no account is known to be covered.
+    #[serde(default)]
+    pub covered: Option<BTreeSet<Address>>,
 }
 
 pub struct StateFile {
@@ -171,6 +179,16 @@ impl crate::shared::Shared<StateFile> {
     /// The devnet's clock offset (seconds ahead of the parent, persisted).
     pub fn set_time_offset_seconds(&self, seconds: u64) -> Result<()> {
         self.lock()?.data.time_offset_seconds = Some(seconds);
+        Ok(())
+    }
+
+    /// The watched accounts the cursor's history covers (absent: no record).
+    pub fn covered(&self) -> Result<Option<BTreeSet<Address>>> {
+        Ok(self.lock()?.data.covered.clone())
+    }
+
+    pub fn set_covered(&self, covered: BTreeSet<Address>) -> Result<()> {
+        self.lock()?.data.covered = Some(covered);
         Ok(())
     }
 }

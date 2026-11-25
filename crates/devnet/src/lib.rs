@@ -12,6 +12,7 @@
 pub(crate) const CURSOR_ARTIFACT: &str = "cursor state";
 
 pub mod admin;
+pub mod adopt;
 pub mod bal;
 pub mod closure;
 pub mod cow;

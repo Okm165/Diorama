@@ -93,6 +93,7 @@ async fn next_block(ctx: &Ctx) -> Result<Next> {
     let cursor = validate_cursor(ctx, head).await?;
     let (start, start_kind) = resume_point(&ctx.target_rpc, cursor.as_ref(), head).await?;
     if start_kind == state::Start::Rebased {
+        crate::adopt::cover_all(ctx)?;
         on_rebase(&ctx.target_rpc, head, follow, start).await?;
     }
     if start > follow {
@@ -275,6 +276,7 @@ pub(crate) async fn apply_loop(ctx: Arc<Ctx>) {
     let status_interval = ctx.engine.loops.status_log_interval_ms;
     let mut last_status = 0u64;
     let via = diorama_devnet::engine::source_host(ctx.source_rpc.url());
+    let mut adoption = None;
     loop {
         // The follow's heartbeat (the configured cadence, the same shape on
         // both mirrors): the steady DEBUG line only speaks for an idle chain.
@@ -311,11 +313,25 @@ pub(crate) async fn apply_loop(ctx: Arc<Ctx>) {
                     wake_feed_if_near_head(&ctx, n);
                 }
             }
-            Ok(Next::Idle) => tokio::time::sleep(poll).await,
+            Ok(Next::Idle) => idle(&ctx, &mut adoption, poll).await,
             Err(e) => {
                 tracing::warn!(error = %e, "apply loop poll failed");
                 tokio::time::sleep(poll).await;
             }
+        }
+    }
+}
+
+/// Nothing to apply. The applier's spare time is the adoption's: a watched
+/// account the cursor's history does not cover is folded a block per pass
+/// (`crate::adopt`); with nothing pending the pass sleeps.
+async fn idle(ctx: &Ctx, adoption: &mut Option<crate::adopt::InFlight>, poll: Duration) {
+    match crate::adopt::step(ctx, adoption).await {
+        Ok(crate::adopt::Progress::Worked) => {}
+        Ok(crate::adopt::Progress::Idle) => tokio::time::sleep(poll).await,
+        Err(e) => {
+            tracing::warn!(error = %e, "adoption pass failed (will retry)");
+            tokio::time::sleep(poll).await;
         }
     }
 }
