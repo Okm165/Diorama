@@ -306,10 +306,11 @@ impl<'a> Composer<'a> {
         let valued: HashSet<Key> = touched.values.iter().map(Write::key).collect();
         let mut writes: Vec<Write> = touched.values.clone();
         // The read anchors: the source at the window's end (reth serves that
-        // block; the public venue RPC serves its latest — the block parameter
-        // is ignored, measured), the target at its own head (the devnet
-        // chain's height is not the source's: a window end above it is out of
-        // range).
+        // block; the public venue pool serves only its members' latest, so
+        // its `ForwardSource` answers from a head at or past the end and
+        // never behind an earlier read), the target at its own head (the
+        // devnet chain's height is not the source's: a window end above it
+        // is out of range).
         let target_at = self.target.head().await?;
         // The planned keys' reads ride batches (one mixed body per side): a
         // wide window's plan reaches thousands of keys — every transfer's

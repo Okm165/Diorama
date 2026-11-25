@@ -8,7 +8,7 @@
 //! | decision | venue (here) | mainnet (`crates/mainnet/src/profile.rs`) |
 //! |---|---|---|
 //! | label | `"v"` | `"t"` |
-//! | source | HL public API (latest reads) | reth (local full node) |
+//! | source | HL public API (latest reads, never from an older head) | reth (local full node) |
 //! | BAL rung | synthesized (envelopes → closures → reads) | native (`eth_getBlockAccessList`), trace fallback |
 //! | reset | chain-instance canary | cursor hash / below base |
 //! | clock | native | align to the parent block + live offset |
@@ -33,7 +33,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 /// The venue mirror's bundle: the HL public API as the truth (two views —
-/// the pin-exact hand-back source and the latest-reading follow source; the
+/// the pin-exact hand-back source and the forward-reading follow source; the
 /// pin guard would refuse the follow's reads, so the roles are two objects
 /// over one handle), the pin canary, the declared scope, and the policies the
 /// driver reads.
@@ -95,7 +95,7 @@ pub fn build(engine: &EngineSection, deps: Deps) -> Wiring {
     } = deps;
     let pin = Arc::new(AtomicU64::new(diorama_devnet::pin::PIN_UNRESOLVED));
     let source: Arc<dyn Source> = crate::source::pinned(source_rpc.clone(), pin.clone());
-    let follow: Arc<dyn Source> = crate::source::follow(source_rpc);
+    let follow: Arc<dyn Source> = crate::source::follow(source_rpc, state.clone());
     let reset: Arc<dyn ResetDetector> = Arc::new(PinCanary::new(state));
     let scope = Scope::from_config(watch, &engine.closures);
     let target: Arc<dyn Source> = diorama_devnet::source::target(target_rpc);
@@ -154,7 +154,15 @@ mod tests {
                 diorama_devnet::pin::PIN_UNRESOLVED,
             )),
         );
-        let follow: Arc<dyn Source> = crate::source::follow(rpc);
+        // An absent cursor file: the follow source only needs the handle.
+        let state = diorama_devnet::Shared::new(
+            "cursor state",
+            diorama_devnet::state::StateFile::open(
+                std::env::temp_dir().join("diorama-venue-profile-test-absent/cursor.json"),
+            )
+            .unwrap(),
+        );
+        let follow: Arc<dyn Source> = crate::source::follow(rpc, state);
         let watched = alloy_primitives::Address::repeat_byte(0xaa);
         let scope =
             Scope::from_config(std::collections::HashSet::from([watched]), &engine.closures);

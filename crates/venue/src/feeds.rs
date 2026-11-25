@@ -16,9 +16,9 @@
 //!
 //! Under an override the engine itself restates the scripted answer at the
 //! scripted heartbeat; under a pause nothing does, and the round ages. A
-//! resume puts the source's current word back at once (the adapter is
-//! mirrored at latest, so that is the value the follow would write at the
-//! relayer's next update) or lets `print_sync` step the print back.
+//! resume puts the source's current word back at once (through the follow's
+//! own read, so it is the word the follow's next window would find) or lets
+//! `print_sync` step the print back.
 //!
 //! The hold is this process's state. A word found marked at boot with no hold
 //! behind it is one a previous process left; it is released, because a
@@ -514,11 +514,19 @@ fn is_marked(ctx: &Ctx, adapter: Address, slot: U256) -> Result<bool> {
 
 /// Hand the word back to the follow and put the source's current value on V
 /// now. The mark goes first, so an update the relayer lands meanwhile is the
-/// follow's to write; the read is the source at latest, which is what the
-/// follow mirrors this adapter at.
+/// follow's to write. The read is the follow's own — its source, in its turn,
+/// at or past the head the source reports now — so the word is never one the
+/// follow has already moved V past (the plain `latest` read it replaces was
+/// answered by whichever pool member was picked: measured 2026-11-25, a
+/// release at 14:48:16Z put back the round stamped 14:41:35 while the source
+/// served 14:48:15).
 async fn release_word(ctx: &Ctx, adapter: Address, slot: U256) -> Result<()> {
     unmark(ctx, adapter, slot)?;
-    let word = ctx.source_rpc.storage_at_latest(adapter, slot).await?;
+    let _turn = ctx.source_turn.lock().await;
+    let source = ctx.mirror.follow_source();
+    let head = source.head().await?;
+    let word = source.storage_at(adapter, slot, head).await?;
+    ctx.plane.save_state()?;
     ctx.target_rpc
         .anvil_set_storage_at(adapter, slot, word)
         .await?;

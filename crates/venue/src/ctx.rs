@@ -62,6 +62,11 @@ pub struct Ctx {
     /// forever (measured live: ~40 emitters per window, mostly different
     /// bots). A restart re-reports the first window's set once.
     pub(crate) uncovered_seen: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The turn to put source state on V. Two tasks do it — a follow window
+    /// and a feed's release — and each reads the source, then writes V; held
+    /// from the read through the write, the turn keeps one task's older read
+    /// from landing over the other's newer one.
+    pub(crate) source_turn: tokio::sync::Mutex<()>,
     /// The named feeds `/admin/feed` serves and the holds a scenario has on
     /// them (the oracle words the follow mirrors, the simulator's prints).
     pub(crate) feeds: crate::feeds::NamedFeeds,
@@ -121,6 +126,7 @@ impl Ctx {
             venue_metrics,
             drift,
             uncovered_seen,
+            source_turn: tokio::sync::Mutex::new(()),
             feeds,
         })
     }

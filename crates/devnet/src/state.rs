@@ -38,6 +38,14 @@ pub struct Persisted {
     /// Height of the last processed source block (continuity check guard).
     #[serde(default, alias = "reth_last_block")]
     pub source_last_block: Option<u64>,
+    /// The highest source block a mirrored state read was answered at, on a
+    /// source that serves only its latest state (the venue's follow; a source
+    /// that serves history reads each window at its own block and leaves this
+    /// absent). It runs ahead of `source_last_block` — the window's logs end
+    /// at one block, the state is whatever head answered — and no later read
+    /// may be answered from a head behind it.
+    #[serde(default)]
+    pub source_state_block: Option<u64>,
     /// Fork pin of the current epoch (anvil forkBlockNumber). A change starts
     /// a new epoch: the shadow registry is cleared (marks *and* values - the
     /// old base's derivations must not be replayed onto the moved base) and
@@ -116,6 +124,28 @@ impl crate::shared::Shared<StateFile> {
         state.data.source_last_block = Some(n);
         state.data.source_last_hash = Some(hash);
         Ok(())
+    }
+
+    /// The highest source block a state read was answered at (absent until
+    /// the first anchor): the floor of every later read.
+    pub fn source_state_block(&self) -> Result<Option<u64>> {
+        Ok(self.lock()?.data.source_state_block)
+    }
+
+    /// The devnet's base *is* the source's state at `n` (the anchor at a fork
+    /// pin): the floor starts there, whatever an earlier epoch read.
+    pub fn set_source_state_block(&self, n: u64) -> Result<()> {
+        self.lock()?.data.source_state_block = Some(n);
+        Ok(())
+    }
+
+    /// A state read was answered at `n`: the floor rises to it and never
+    /// falls. Returns the floor now in force.
+    pub fn raise_source_state_block(&self, n: u64) -> Result<u64> {
+        let mut state = self.lock()?;
+        let floor = state.data.source_state_block.map_or(n, |at| at.max(n));
+        state.data.source_state_block = Some(floor);
+        Ok(floor)
     }
 
     /// Forget the follow-marker pair (a detected reorg: the recorded source

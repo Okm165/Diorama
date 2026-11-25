@@ -434,11 +434,12 @@ async fn audit_endpoint(
     confirmed
 }
 
-/// A source over a raw RPC: the reads are forwarded verbatim and the
-/// capabilities are the caller's declaration. For reads that are
-/// latest-by-design (the venue's follow reads the public RPC at
-/// latest, where the pin guard would refuse every read) and for tools; the
-/// pin-exact shape for unshadow restores is [`PinnedSource`] over this.
+/// A source over a raw RPC: the reads are forwarded verbatim, at the block
+/// the caller names, and the capabilities are the caller's declaration. Exact
+/// on an endpoint that serves that block's state (the devnet target, tools);
+/// over an endpoint that serves only its latest state it is the inside of the
+/// two shapes that make such reads exact: [`PinnedSource`] (the unshadow
+/// restore, at the pin) and [`ForwardSource`] (the follow, never backwards).
 pub struct RawSource {
     rpc: Arc<diorama_anvil::Rpc>,
     capabilities: Capabilities,
@@ -543,6 +544,185 @@ impl Source for RawSource {
 
     fn touched_kind(&self) -> crate::bal::DiffKind {
         crate::bal::DiffKind::Poll
+    }
+}
+
+/// A latest-only source read forward: the follow's shape for a pool whose
+/// members serve only their own latest state and do not share a head.
+///
+/// Measured 2026-11-25 on the public HyperEVM pool: of six members, two ignore
+/// the block parameter and answer from their latest state, and one of those
+/// ran 329-363 blocks (six minutes) behind the rest; asked for a block it does
+/// not have, it answers that state instead of an error. A window's reads were
+/// sent at the window's end *by number* to whichever member the pool picked,
+/// so a read that landed on the lagging member came back six minutes old,
+/// differed from what V already held, and was written over it: the RedStone
+/// adapter word stepped back one or two rounds, fifteen times in two hours,
+/// and the next window put the newer word back.
+///
+/// The read is therefore never addressed by number. Every body is read at
+/// `latest` between two head witnesses
+/// ([`diorama_anvil::Rpc::read_keys_at_head`]), and it is accepted only from a
+/// member whose head has reached both the block the caller asks for (the
+/// window's end: a key the window's logs touched must be read after the
+/// touch) and the highest head any earlier read was answered at. That second
+/// floor is the cursor's `source_state_block`: it is raised by every read and
+/// persisted with the cursor, so no key is ever read, in this process or the
+/// next, at a block older than one it was read at before. Envelopes (headers,
+/// logs, system transactions) are addressed by number and pass through.
+pub struct ForwardSource {
+    inner: RawSource,
+    state: crate::shared::Shared<crate::state::StateFile>,
+}
+
+impl ForwardSource {
+    /// The handle is shared (`Arc`), and so is the state file: the floor is
+    /// the cursor's own field, read and raised through its accessors.
+    pub fn new(
+        rpc: Arc<diorama_anvil::Rpc>,
+        state: crate::shared::Shared<crate::state::StateFile>,
+        capabilities: Capabilities,
+    ) -> Self {
+        Self {
+            inner: RawSource::new(rpc, capabilities),
+            state,
+        }
+    }
+
+    /// The plan, read forward: the floor is the higher of `block` and the
+    /// recorded one, and the read raises the recorded one to the head it was
+    /// answered at.
+    async fn forward(
+        &self,
+        keys: &[diorama_anvil::Key],
+        block: u64,
+    ) -> diorama_anvil::Result<Vec<diorama_anvil::Value>> {
+        let floor = self
+            .state
+            .source_state_block()
+            .map_err(|error| floor_fault(&error))?
+            .map_or(block, |read_at| read_at.max(block));
+        let read = self.inner.rpc.read_keys_at_head(keys, floor).await?;
+        self.state
+            .raise_source_state_block(read.head)
+            .map_err(|error| floor_fault(&error))?;
+        Ok(read.values)
+    }
+
+    /// One key through the same door, as its own kind.
+    async fn one<T>(
+        &self,
+        key: diorama_anvil::Key,
+        block: u64,
+        kind: fn(diorama_anvil::Value) -> Option<T>,
+    ) -> diorama_anvil::Result<T> {
+        let value = self.forward(&[key], block).await?.pop();
+        value
+            .and_then(kind)
+            .ok_or_else(|| diorama_anvil::Error::Corrupt {
+                what: "forward source",
+                detail: format!("{key:?} was not answered as its own kind"),
+            })
+    }
+}
+
+/// The floor's lock is poisoned: the read cannot be placed after the earlier
+/// ones, so it is refused.
+fn floor_fault(error: &crate::Error) -> diorama_anvil::Error {
+    diorama_anvil::Error::Corrupt {
+        what: "forward source",
+        detail: error.to_string(),
+    }
+}
+
+impl Source for ForwardSource {
+    fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+    }
+
+    fn head(&self) -> BoxFuture<'_, diorama_anvil::Result<u64>> {
+        self.inner.head()
+    }
+
+    fn header(&self, n: u64) -> BoxFuture<'_, diorama_anvil::Result<alloy_rpc_types_eth::Header>> {
+        self.inner.header(n)
+    }
+
+    fn balance_at(
+        &self,
+        address: Address,
+        block: u64,
+    ) -> BoxFuture<'_, diorama_anvil::Result<U256>> {
+        Box::pin(
+            self.one(diorama_anvil::Key::Balance(address), block, |v| match v {
+                diorama_anvil::Value::Balance(balance) => Some(balance),
+                _ => None,
+            }),
+        )
+    }
+
+    fn nonce_at(&self, address: Address, block: u64) -> BoxFuture<'_, diorama_anvil::Result<u64>> {
+        Box::pin(
+            self.one(diorama_anvil::Key::Nonce(address), block, |v| match v {
+                diorama_anvil::Value::Nonce(nonce) => Some(nonce),
+                _ => None,
+            }),
+        )
+    }
+
+    fn storage_at(
+        &self,
+        address: Address,
+        slot: U256,
+        block: u64,
+    ) -> BoxFuture<'_, diorama_anvil::Result<B256>> {
+        let key = diorama_anvil::Key::Storage { address, slot };
+        Box::pin(self.one(key, block, |v| match v {
+            diorama_anvil::Value::Storage(word) => Some(B256::from(word.to_be_bytes::<32>())),
+            _ => None,
+        }))
+    }
+
+    fn code_at(
+        &self,
+        address: Address,
+        block: u64,
+    ) -> BoxFuture<'_, diorama_anvil::Result<alloy_primitives::Bytes>> {
+        Box::pin(
+            self.one(diorama_anvil::Key::Code(address), block, |v| match v {
+                diorama_anvil::Value::Code(code) => Some(code),
+                _ => None,
+            }),
+        )
+    }
+
+    fn read_key(
+        &self,
+        key: diorama_anvil::Key,
+        block: u64,
+    ) -> BoxFuture<'_, diorama_anvil::Result<diorama_anvil::Value>> {
+        Box::pin(self.one(key, block, Some))
+    }
+
+    fn read_keys(
+        &self,
+        keys: &[diorama_anvil::Key],
+        block: u64,
+    ) -> BoxFuture<'_, diorama_anvil::Result<Vec<diorama_anvil::Value>>> {
+        let keys = keys.to_vec();
+        Box::pin(async move { self.forward(&keys, block).await })
+    }
+
+    fn touched(
+        &self,
+        from: u64,
+        to: u64,
+    ) -> BoxFuture<'_, diorama_anvil::Result<crate::closure::TouchedSet>> {
+        self.inner.touched(from, to)
+    }
+
+    fn touched_kind(&self) -> crate::bal::DiffKind {
+        self.inner.touched_kind()
     }
 }
 
@@ -832,6 +1012,189 @@ mod tests {
         let (method, params) = Capabilities::probe(Capability::NativeBal, 26_401_407).unwrap();
         assert_eq!(method, "eth_getBlockAccessList");
         assert_eq!(params, serde_json::json!(["0x192da7f"]));
+    }
+
+    /// A scripted JSON-RPC endpoint on a std thread: the state it answers
+    /// from is `(head, word)`, and each batch body moves it one entry along
+    /// the script (the last entry stays). `eth_blockNumber` is the head,
+    /// every storage read is the word, the account fields are empty and
+    /// there are no logs — the smallest chain a window can be composed from.
+    #[allow(clippy::too_many_lines)] // one scripted server: the script and its wire loop are the fixture
+    fn serve(script: Vec<(u64, u64)>) -> Arc<diorama_anvil::Rpc> {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let url = format!("http://{}", listener.local_addr().expect("local address"));
+        std::thread::spawn(move || {
+            let mut batches = 0usize;
+            for stream in listener.incoming() {
+                let mut stream = stream.expect("accept");
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let body = loop {
+                    let read = stream.read(&mut chunk).expect("read request");
+                    request.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&request);
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length: usize = head
+                        .lines()
+                        .find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().expect("content length"))
+                        })
+                        .expect("a content-length header");
+                    if body.len() >= length {
+                        break body.to_string();
+                    }
+                };
+                let (head, word) = script[batches.min(script.len() - 1)];
+                let answer = |call: &serde_json::Value| {
+                    let result = match call["method"].as_str().expect("a method") {
+                        "eth_blockNumber" => serde_json::json!(U64::from(head)),
+                        "eth_getStorageAt" => serde_json::json!(B256::from(U256::from(word))),
+                        "eth_getBalance" | "eth_getTransactionCount" => serde_json::json!("0x0"),
+                        "eth_getCode" => serde_json::json!("0x"),
+                        "eth_getLogs" => serde_json::json!([]),
+                        other => panic!("the script does not answer {other}"),
+                    };
+                    serde_json::json!({"jsonrpc": "2.0", "id": call["id"], "result": result})
+                };
+                let answered = match serde_json::from_str(&body).expect("a json-rpc body") {
+                    serde_json::Value::Array(calls) => {
+                        batches += 1;
+                        serde_json::Value::Array(calls.iter().map(answer).collect())
+                    }
+                    call => answer(&call),
+                }
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    answered.len(),
+                    answered
+                );
+                stream
+                    .write_all(response.as_bytes())
+                    .expect("write response");
+            }
+        });
+        Arc::new(diorama_anvil::Rpc::new(&url, Duration::from_secs(2)).expect("a client"))
+    }
+
+    /// A cursor state on no file (never saved): the floor's home.
+    fn cursor_state(tag: &str) -> crate::shared::Shared<crate::state::StateFile> {
+        let path = crate::test_dir(&format!("source-{tag}")).join("cursor.json");
+        crate::shared::Shared::new(
+            crate::CURSOR_ARTIFACT,
+            crate::state::StateFile::open(path).expect("an absent cursor file"),
+        )
+    }
+
+    const ORACLE: Address = Address::repeat_byte(0xe4);
+
+    fn oracle_word() -> diorama_anvil::Key {
+        diorama_anvil::Key::Storage {
+            address: ORACLE,
+            slot: U256::from(7),
+        }
+    }
+
+    /// The forward source's whole contract, read by read: a read answered at
+    /// head 200 raises the floor to 200; the next answer comes from head 190
+    /// (a pool member six minutes behind — the measured case) and is refused
+    /// as a block the source does not have yet, whatever lower block the
+    /// caller named and however different the word; the floor stays; and a
+    /// read answered at 205 moves on. The raw read this replaces returned the
+    /// older word.
+    #[tokio::test]
+    async fn a_forward_read_is_never_answered_from_an_older_head() {
+        let state = cursor_state("forward");
+        let source = ForwardSource::new(
+            serve(vec![(200, 0xb), (190, 0xa), (205, 0xc)]),
+            state.clone(),
+            Capabilities::none(),
+        );
+        let word = |n: u64| vec![diorama_anvil::Value::Storage(U256::from(n))];
+
+        assert_eq!(source.read_keys(&[oracle_word()], 195).await.unwrap(), word(0xb));
+        assert_eq!(state.source_state_block().unwrap(), Some(200));
+
+        let older = source.read_keys(&[oracle_word()], 150).await.unwrap_err();
+        assert!(older.is_block_unavailable(), "{older}");
+        assert_eq!(state.source_state_block().unwrap(), Some(200));
+
+        assert_eq!(
+            source.storage_at(ORACLE, U256::from(7), 150).await.unwrap(),
+            B256::from(U256::from(0xc)),
+            "the single-key reads go through the same floor"
+        );
+        assert_eq!(state.source_state_block().unwrap(), Some(205));
+    }
+
+    /// A read is answered at or past the block the caller names even before
+    /// any floor is recorded: a key a window's logs touched at `to` must be
+    /// read after the touch.
+    #[tokio::test]
+    async fn a_forward_read_is_never_answered_before_the_block_it_names() {
+        let state = cursor_state("named");
+        let source = ForwardSource::new(serve(vec![(190, 0xa)]), state.clone(), Capabilities::none());
+        let early = source.read_keys(&[oracle_word()], 195).await.unwrap_err();
+        assert!(early.is_block_unavailable(), "{early}");
+        assert_eq!(state.source_state_block().unwrap(), None);
+    }
+
+    /// The defect, end to end through the composer (2026-11-25: V's RedStone
+    /// adapter word went back one or two rounds fifteen times). Window one is
+    /// answered at source head 200 with the new round and plans it onto V,
+    /// which holds the old one. Window two is answered from a member at head
+    /// 190 that still serves the old round; V now holds the new one, so the
+    /// old code planned the old round back over it. The window is refused
+    /// instead — the follow waits, and V does not move.
+    #[tokio::test]
+    async fn a_window_answered_from_an_older_head_does_not_move_the_target_backwards() {
+        let (old_round, new_round) = (0xa, 0xb);
+        let source = ForwardSource::new(
+            serve(vec![(200, new_round), (190, old_round)]),
+            cursor_state("window"),
+            Capabilities::none(),
+        );
+        // V: the old round under window one, the new one once it has landed.
+        let target = RawSource::target(serve(vec![(10, old_round), (10, new_round)]));
+        let mut slots = crate::closure::FixedSlots::new();
+        slots.declare(ORACLE, [U256::from(7)]);
+        let scope = crate::cow::Scope::new(
+            crate::cow::WatchSet::new([ORACLE].into_iter().collect()),
+            vec![Box::new(slots)],
+        );
+        let shadow = crate::shared::Shared::new("test shadow", crate::shadow::Shadow::default());
+        let composer = crate::bal::Composer {
+            source: &source,
+            target: &target,
+            scope: &scope,
+        };
+
+        let first = composer
+            .plan(&shadow, crate::bal::Window::new(180, 195))
+            .await
+            .unwrap();
+        assert_eq!(
+            first.writes,
+            vec![diorama_anvil::Write::Storage {
+                address: ORACLE,
+                slot: U256::from(7),
+                value: U256::from(new_round),
+            }]
+        );
+
+        let second = composer
+            .plan(&shadow, crate::bal::Window::new(195, 198))
+            .await;
+        match second {
+            Err(crate::Error::Rpc(error)) => assert!(error.is_block_unavailable(), "{error}"),
+            Err(other) => panic!("the window is a wait for the source, not {other}"),
+            Ok(plan) => panic!("V would be moved backwards: {:?}", plan.writes),
+        }
     }
 
     fn method_not_found() -> diorama_anvil::Error {
