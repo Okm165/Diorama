@@ -7,21 +7,34 @@
 #   make price ASSET=WHYPE PCT=-30 STEPS=3  the same move in equal steps, STEP_SECS apart
 #   make price-reset [ASSET=WHYPE]          back to the sources (every asset without ASSET)
 #   make feed-outage ASSET=WHYPE            stop writing the asset's feeds: they age
+#   make pool-hold ASSET=WHYPE SECS=600 [PCT=-5 | PRICE=58]
+#                                           keep the pool away from the venue's price
 #   make price-status [ASSET=WHYPE]         every plane's price, read-only
 #
 # A consumer refuses a scenario whose planes disagree, so one invocation moves
 # all of them to one number, seconds apart, in this order:
 #   1. the venue's markets for the asset   (venue-sim  POST /control/price)
 #   2. its feed on every chain that has one (the engines' POST /admin/feed/override)
-#   3. the pool the asset is sold into      (a swap with a price limit, chain 999)
+#   3. the pool the asset is sold into      (venue-sim  POST /control/arbitrage/step)
 # `config/scenario.toml` names them per asset.
 #
-# Nothing here keeps running. A scenario is state the components hold: the
-# simulator owns the market at the price, each engine holds the feed at the
-# scripted answer and restates it at the scripted heartbeat, and the pool
-# stays where the swap left it. `price-reset` hands the markets back, resumes
-# the feeds (each returns to its source's value) and swaps the pool to the
+# A scenario is state the components hold: the simulator owns the market at
+# the price, each engine holds the feed at the scripted answer and restates it
+# at the scripted heartbeat. The pool has one sender, the simulator's
+# arbitrageur: this script asks it for the pool step, at once, and between
+# scenarios it keeps the pool inside its own fee band around the venue's price
+# (a pool row with `arbitrage = false` is only ever moved by the step, and
+# drifts in between). `price-reset` hands the markets back, resumes the feeds
+# (each returns to its source's value), ends a hold and steps the pool to the
 # venue's live price.
+#
+# The pool follows the VENUE. A scenario that moves the venue is followed by
+# the pool; one that moves only a feed (the outage, a feed-only asset) leaves
+# the pool with the venue; a swap that pushes the pool away from the venue is
+# traded back. To keep the pool away from the venue on purpose, hold it:
+# `pool-hold` stops the arbitrageur on that pool for SECS (and, with PCT or
+# PRICE, swaps the pool to the dislocated price first). The hold ends at its
+# expiry or at `price-reset`.
 #
 # The outage is the feed-only verb: `/admin/feed/pause` stops the feed's
 # writer and nothing restates the round, so it ages past the consumer's bound.
@@ -40,10 +53,6 @@ KUBECTL="${KUBECTL:-kubectl}"
 CONF=config/scenario.toml
 T_NS=diorama-mainnet
 V_NS=diorama-venue
-# The account the pool swaps are sent from (anvil signs for any address; the
-# engine's faucet deals it the input token).
-SWAPPER=0x00000000000000000000000000000000005ce0a1
-
 die() { echo "price: $*" >&2; exit 1; }
 now() { date -u +%Y-%m-%dT%H:%M:%SZ; }
 
@@ -81,23 +90,21 @@ engine_ns() { [ "$1" = 1 ] && echo "$T_NS" || echo "$V_NS"; }
 feed_list() { http "$(engine_ns "$1")" engine localhost:8080/admin/feed; }
 feed_post() { http "$(engine_ns "$1")" engine -d "$3" "localhost:8080/admin/feed/$2" >/dev/null; }
 feed_row() { feed_list "$1" | jq -c --arg n "$2" '.[] | select(.name == $n)'; }
-v_cast() { $KUBECTL -n "$V_NS" exec deploy/anvil-v -c anvil -- cast "$@" --rpc-url http://127.0.0.1:8545; }
 
 py() { python3 -I -c "$@"; }
 
 # ---- an asset's planes --------------------------------------------------------
 
-VENUE=""; FEED_1=""; FEED_999=""; POOL_999=""; TOKEN_999=""
+VENUE=""; FEED_1=""; FEED_999=""; POOL_999=""
 resolve() { # resolve <asset>: fills the plane variables
   local asset="$1"
   [ -n "$asset" ] || die "ASSET is required (config/scenario.toml lists them: $(assets | tr '\n' ' '))"
   if assets | grep -qxF "$asset"; then
     VENUE=$(conf "asset.$asset" venue); FEED_1=$(conf "asset.$asset" feed_1)
     FEED_999=$(conf "asset.$asset" feed_999); POOL_999=$(conf "asset.$asset" pool_999)
-    TOKEN_999=$(conf "asset.$asset" token_999)
   elif [ -n "$(feed_row 999 "$asset")" ]; then
     # A simulator print: its market and its chain-999 feed share the name.
-    VENUE="$asset"; FEED_1=""; FEED_999="$asset"; POOL_999=""; TOKEN_999=""
+    VENUE="$asset"; FEED_1=""; FEED_999="$asset"; POOL_999=""
   else
     die "unknown asset '$asset': not in $CONF and not a chain-999 feed name"
   fi
@@ -135,67 +142,46 @@ reference() {
 }
 
 # ---- the pool -------------------------------------------------------------------
+#
+# The simulator's arbitrageur is the one sender of a pool move (its account,
+# its declared stock, the pool's own quoter and router). A pool is named to it
+# by address, so this checkout's table and the pod's mounted one cannot
+# disagree about which pool a name means.
 
-pool_price() { # pool_price <pool> <asset token> -> USD per asset
-  local pool="$1" base="$2" t0 t1 d0 d1 sqrt
-  t0=$(v_cast call "$pool" 'token0()(address)'); t1=$(v_cast call "$pool" 'token1()(address)')
-  d0=$(v_cast call "$t0" 'decimals()(uint8)'); d1=$(v_cast call "$t1" 'decimals()(uint8)')
-  sqrt=$(v_cast call "$pool" 'slot0()(uint160,int24,uint16,uint16,uint16,uint8,bool)' | head -1 | awk '{print $1}')
-  py '
-import sys
-from decimal import Decimal, getcontext
-getcontext().prec = 60
-sqrt, d0, d1, base_is_0 = Decimal(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4] == "1"
-raw = (sqrt / Decimal(2) ** 96) ** 2            # token1 per token0, raw units
-one_per_zero = raw * Decimal(10) ** (d0 - d1)   # token1 per token0, whole tokens
-print(round(one_per_zero if base_is_0 else 1 / one_per_zero, 8))
-' "$sqrt" "$d0" "$d1" "$([ "${t0,,}" = "${base,,}" ] && echo 1 || echo 0)"
+pool_row() { # pool_row <pool> -> the arbitrageur's status row for it
+  http "$V_NS" venue-sim localhost:8091/control/arbitrage \
+    | jq -c --arg p "$1" '.pools[] | select((.pool | ascii_downcase) == ($p | ascii_downcase))'
 }
 
-# Swap the pool to `price` (USD per asset): exactInputSingle with the target as
-# sqrtPriceLimitX96, so the swap stops exactly there and takes only the input
-# it needed.
-pool_pin() { # pool_pin <pool> <asset token> <price>
-  local pool="$1" base="$2" price="$3" router t0 t1 d0 d1 fee sqrt plan target zero_for_one amount token_in token_out deal after
-  router=$(conf chain.999 swap_router); [ -n "$router" ] || die "$CONF names no [chain.999] swap_router"
-  t0=$(v_cast call "$pool" 'token0()(address)'); t1=$(v_cast call "$pool" 'token1()(address)')
-  d0=$(v_cast call "$t0" 'decimals()(uint8)'); d1=$(v_cast call "$t1" 'decimals()(uint8)')
-  fee=$(v_cast call "$pool" 'fee()(uint24)')
-  sqrt=$(v_cast call "$pool" 'slot0()(uint160,int24,uint16,uint16,uint16,uint8,bool)' | head -1 | awk '{print $1}')
-  plan=$(py '
-import sys
-from decimal import Decimal, getcontext
-from math import isqrt
-getcontext().prec = 80
-price, d0, d1, base_is_0, now = Decimal(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), sys.argv[4] == "1", int(sys.argv[5])
-one_per_zero = price if base_is_0 else 1 / price          # token1 per token0, whole tokens
-raw = one_per_zero * Decimal(10) ** (d1 - d0)             # the same in raw units
-target = isqrt(int(raw * Decimal(2) ** 192))
-zero_for_one = target < now                               # the price of token0 falls: sell token0
-d_in = d0 if zero_for_one else d1
-print(target, int(zero_for_one), hex(10 ** (d_in + 9)), 10 ** (d_in + 9))
-' "$price" "$d0" "$d1" "$([ "${t0,,}" = "${base,,}" ] && echo 1 || echo 0)" "$sqrt")
-  read -r target zero_for_one amount_hex amount <<<"$plan"
-  if [ "$target" = "$sqrt" ]; then echo "already at $price"; return 0; fi
-  if [ "$zero_for_one" = 1 ]; then token_in=$t0; token_out=$t1; else token_in=$t1; token_out=$t0; fi
-  # The input: a billion tokens from the engine's faucet. The pool takes what
-  # the move needs and the rest stays with the swapper.
-  v_cast rpc anvil_setBalance "$SWAPPER" 0x56bc75e2d63100000 >/dev/null
-  deal=$(http "$V_NS" engine -d "$(jq -cn --arg t "$token_in" --arg to "$SWAPPER" --arg a "$amount_hex" '{token: $t, to: $to, amount: $a}')" localhost:8080/admin/deal)
-  [ "$(echo "$deal" | jq -r .ok)" = true ] || die "the faucet could not deal $token_in: $(echo "$deal" | jq -r '.error // "no balance slot found"')"
-  v_cast send --unlocked --from "$SWAPPER" "$token_in" 'approve(address,uint256)' "$router" "$amount" >/dev/null
-  v_cast send --unlocked --from "$SWAPPER" "$router" \
-    'exactInputSingle((address,address,uint24,address,uint256,uint256,uint160))' \
-    "($token_in,$token_out,$fee,$SWAPPER,$amount,0,$target)" >/dev/null
-  after=$(v_cast call "$pool" 'slot0()(uint160,int24,uint16,uint16,uint16,uint8,bool)' | head -1 | awk '{print $1}')
-  [ "$after" = "$target" ] || die "the pool stopped short of $price (sqrtPriceX96 $after, wanted $target): the input ran out"
-  echo "swapped to $price"
+# One line: where the pool is against the venue, and who keeps it.
+pool_line() { # pool_line <pool>
+  local row
+  row=$(pool_row "$1"); [ -n "$row" ] || die "the simulator's arbitrageur does not list pool $1 (its mounted config/scenario.toml differs from this checkout's: make apply INSTANCE=diorama-venue)"
+  echo "$row" | jq -r '
+    "price \(.price // "unread")"
+    + (if .gap == null then "" else "  \((.gap | tonumber) * 100 | . * 1000 | round / 1000) % from the venue (\(.reference_market) \(.reference))" end)
+    + "  " + (if .state == "held" then "HELD by \(.hold.reason), \(.hold.seconds_left) s left"
+        elif .state == "off" then "not kept (arbitrage = false)"
+        elif .state == "silent" then "the venue serves no live \(.reference_market) price: not kept until it does"
+        elif .state == "outside" then "outside its own \(.fee_pips / 10000) % fee band"
+        elif .state == "inside" then "inside its own \(.fee_pips / 10000) % fee band"
+        else .state end)
+    + (if .said == null then "" else "  FAULT \(.said)" end)'
+}
+
+# The pool step: swap the pool to `price`, or (no price) to the venue's price
+# now. The simulator sizes the swap, funds it from the declared stock, sends
+# it with the target as the price limit and reads the pool back.
+pool_step() { # pool_step <pool> [price] -> what the step did, one line
+  local pool="$1" price="${2:-}"
+  sim_control arbitrage/step "$(jq -cn --arg p "$pool" --arg price "$price" '{pool: $p} + (if $price == "" then {} else {price: $price} end)')" \
+    | jq -r 'if .swapped then "swapped \(.price_before) -> \(.price_after) (\(.amount_in) of \(.token_in) in)" else "already at \(.price_after)" end'
 }
 
 # ---- the verbs ------------------------------------------------------------------
 
 status_asset() { # one line per plane
-  local asset="$1" coin row vp
+  local asset="$1" coin row
   resolve "$asset"
   for coin in $VENUE; do
     set -- $(venue_price "$coin")
@@ -212,8 +198,7 @@ status_asset() { # one line per plane
       + (if .last_error != null then "  ERROR \(.last_error)" else "" end)'
   done
   if [ -n "$POOL_999" ]; then
-    vp=$(pool_price "$POOL_999" "$TOKEN_999")
-    printf '  pool   999 %s  price %s\n' "$POOL_999" "$vp"
+    printf '  pool   999 %s  %s\n' "$POOL_999" "$(pool_line "$POOL_999")"
   fi
 }
 
@@ -232,7 +217,7 @@ apply_price() { # apply_price <asset> <price>: every plane to one number
     printf '  %s  feed   %s %s  held at %s\n' "$(now)" "$chain" "$name" "$answer"
   done
   if [ -n "$POOL_999" ]; then
-    printf '  %s  pool   999 %s  %s\n' "$(now)" "$POOL_999" "$(pool_pin "$POOL_999" "$TOKEN_999" "$price")"
+    printf '  %s  pool   999 %s  %s\n' "$(now)" "$POOL_999" "$(pool_step "$POOL_999" "$price")"
   fi
   if [ -n "$FEED_1" ]; then
     echo "  chain 1: no pool is moved (forked mainnet pools, mirrored from the source at every block). The feed and the venue are at $price; a sale on chain 1 still executes at the market price."
@@ -267,7 +252,7 @@ for i in range(1, steps + 1):
 }
 
 release() { # release <asset>: back to the sources
-  local asset="$1" coin chain name row live
+  local asset="$1" coin chain name row
   resolve "$asset"
   for coin in $VENUE; do
     sim_control price "$(jq -cn --arg c "$coin" '{coin: $c}')" >/dev/null
@@ -283,10 +268,13 @@ release() { # release <asset>: back to the sources
     fi
   done
   if [ -n "$POOL_999" ] && [ -n "$VENUE" ]; then
-    # The pool has no source of its own on the fork: its market price is the
-    # venue's, so that is where it is put back.
-    set -- $(venue_price "${VENUE%% *}"); live="$1"
-    printf '  %s  pool   999 %s  %s\n' "$(now)" "$POOL_999" "$(pool_pin "$POOL_999" "$TOKEN_999" "$live")"
+    # A hold ends with the scenario, and the pool has no source of its own on
+    # the fork: its market price is the venue's, so that is where it is put
+    # back (and where the arbitrageur keeps it from here on).
+    if [ "$(sim_control arbitrage/release "$(jq -cn --arg p "$POOL_999" '{pool: $p}')" | jq -r .released)" = true ]; then
+      printf '  %s  pool   999 %s  hold released\n' "$(now)" "$POOL_999"
+    fi
+    printf '  %s  pool   999 %s  %s\n' "$(now)" "$POOL_999" "$(pool_step "$POOL_999")"
   fi
 }
 
@@ -327,6 +315,31 @@ outage() { # outage <asset>: stop writing its feeds
   status_asset "$asset"
 }
 
+hold() { # hold <asset> <secs> <price> <pct>: keep the pool away from the venue
+  local asset="$1" secs="$2" price="$3" pct="$4" ref target
+  resolve "$asset"
+  [ -n "$POOL_999" ] || die "$asset has no chain-999 pool in $CONF"
+  [ -n "$secs" ] || die "give SECS=<seconds>: a hold always expires (make price-reset ASSET=$asset ends it sooner)"
+  [ -z "$price" ] || [ -z "$pct" ] || die "give PRICE or PCT, not both"
+  echo "== $(now)  $asset: the pool is held away from the venue for $secs s (the arbitrageur leaves it alone; make price-reset ASSET=$asset ends it)"
+  sim_control arbitrage/hold "$(jq -cn --arg p "$POOL_999" --argjson s "$secs" \
+    --arg r "make pool-hold ASSET=$asset${pct:+ PCT=$pct}${price:+ PRICE=$price}" '{pool: $p, seconds: $s, reason: $r}')" >/dev/null
+  if [ -n "$price$pct" ]; then
+    ref=$(reference)
+    target=$(py '
+import sys
+from decimal import Decimal, getcontext
+getcontext().prec = 50
+ref, price, pct = Decimal(sys.argv[1]), sys.argv[2], sys.argv[3]
+target = Decimal(price) if price else ref * (1 + Decimal(pct) / 100)
+if target <= 0: sys.exit("the target must be a positive price")
+print(format(target.quantize(Decimal("0.00000001")).normalize(), "f"))
+' "$ref" "$price" "$pct") || die "$target"
+    printf '  %s  pool   999 %s  %s\n' "$(now)" "$POOL_999" "$(pool_step "$POOL_999" "$target")"
+  fi
+  status_asset "$asset"
+}
+
 status() { # status [asset]
   local asset="$1"
   for asset in ${asset:-$(assets)}; do
@@ -339,6 +352,7 @@ case "${1:-}" in
   move)   shift; move "$@" ;;
   reset)  reset "${2:-}" ;;
   outage) outage "${2:-}" ;;
+  hold)   hold "${2:-}" "${3:-}" "${4:-}" "${5:-}" ;;
   status) status "${2:-}" ;;
-  *) die "usage: price.sh move <asset> <price|''> <pct|''> [steps] [step_secs] | reset [asset] | outage <asset> | status [asset]" ;;
+  *) die "usage: price.sh move <asset> <price|''> <pct|''> [steps] [step_secs] | reset [asset] | outage <asset> | hold <asset> <secs> <price|''> <pct|''> | status [asset]" ;;
 esac

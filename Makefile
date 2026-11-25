@@ -408,10 +408,17 @@ logs-check: ## Deep log scan: warnings/errors per component (last 30 min, normal
 
 # A price scenario moves an asset on every plane together - the simulator's
 # market, the asset's feed on each chain, the pool it is sold into - because a
-# consumer refuses a scenario whose planes disagree. Each component holds its
-# part as state (nothing keeps running); `price-reset` releases all of it.
+# consumer refuses a scenario whose planes disagree. The simulator holds the
+# market and each engine its feed as state; `price-reset` releases all of it.
 # `config/scenario.toml` names the planes per asset; scripts/price.sh is the
 # whole implementation and says what it cannot move (chain 1's pools).
+#
+# The chain-999 pools have one sender, the simulator's arbitrageur (declared in
+# the same table): between scenarios it trades a pool back to the venue's price
+# whenever the pool leaves its own fee band, and the scenario verb's pool step
+# is a call to it. So a scenario that moves the venue is followed by the pool,
+# a liquidation's sale is traded back, and a scenario that wants the pool away
+# from the venue holds it (`pool-hold`, always with an expiry).
 price: ## Move an asset's price everywhere: make price ASSET=WHYPE PCT=-10 | PRICE=52 [STEPS=3 STEP_SECS=20]
 	@KUBECTL="$(KUBECTL)" ./scripts/price.sh move "$(ASSET)" "$(PRICE)" "$(PCT)" "$(or $(STEPS),1)" "$(or $(STEP_SECS),20)"
 
@@ -423,6 +430,9 @@ price-status: ## Every plane's price for an asset, read-only: make price-status 
 
 feed-outage: ## Stop writing an asset's feeds so they age (price-reset resumes): make feed-outage ASSET=WHYPE
 	@KUBECTL="$(KUBECTL)" ./scripts/price.sh outage "$(ASSET)"
+
+pool-hold: ## Keep a pool away from the venue's price for SECS (price-reset ends it): make pool-hold ASSET=WHYPE SECS=600 [PCT=-5 | PRICE=58]
+	@KUBECTL="$(KUBECTL)" ./scripts/price.sh hold "$(ASSET)" "$(SECS)" "$(PRICE)" "$(PCT)"
 
 # The selected instance's anvils (one per mirror; the bridge has none), read
 # lazily: the recipes that need them query the cluster when they run, never at
@@ -459,10 +469,11 @@ prune-blobs: ## Reclaim backfilled blob storage (needs the CL stopped; safe for 
 test-engine: ## Run workspace unit tests on the host (cargo)
 	cargo test --workspace
 
-config-check: ## Validate every instance file through the layered loader (a live specialization, or the tracked template for a fresh clone)
+config-check: ## Validate every instance file through the layered loader (a live specialization, or the tracked template for a fresh clone), and the scenario table
 	@for f in config/instances/*/instance.toml; do \
 	  cargo run -q -p diorama-config -- check "$$f" || exit 1; \
 	done
+	@cargo run -q -p diorama-config -- scenario config/scenario.toml
 
 config-lint: ## Structural gates over the tracked tree (wiring keys, templates, image pins)
 	@./scripts/config-lint.sh
@@ -508,5 +519,5 @@ help: ## Show this help
 	secrets snapshot snapshot-force snapshot-diorama-mainnet snapshot-diorama-venue snapshot-diorama-cctp \
 	snapshot-status epoch port-forward endpoints status logs logs-check smoke \
 	mirror-freshness substrate-attest pin-show backfill prune-blobs \
-	price price-reset price-status feed-outage \
+	price price-reset price-status feed-outage pool-hold \
 	test-engine config-check config-lint fitness ci lint design-assertions ast-scope help

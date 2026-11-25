@@ -502,18 +502,71 @@ make logs-check                      # warnings/errors per component, normalized
 make price ASSET=WHYPE PCT=-10        # or PRICE=52; STEPS=3 STEP_SECS=20 walks it in steps
 make price-reset [ASSET=WHYPE]        # back to the sources (everything, without ASSET)
 make feed-outage ASSET=WHYPE          # stop writing the asset's feeds: they age
+make pool-hold ASSET=WHYPE SECS=600 PCT=-5   # keep the pool away from the venue's price (or PRICE=58)
 make price-status [ASSET=WHYPE]       # every plane's price, read-only
 ```
 
 A consumer refuses a scenario whose planes disagree, so `make price` moves an
 asset's venue markets (`venue-sim` `POST /control/price`), its feed on every
 chain that has one, and the chain-999 pool it is sold into to one number,
-seconds apart. `config/scenario.toml` names the planes per asset. Nothing
-keeps running: the simulator owns the market, each engine holds the feed and
-restates the scripted answer every 300 s (`scripted_feed_heartbeat_secs`), the
-pool stays where a price-limited swap left it. Chain 1's pools are not moved
-(they are forked mainnet pools the engine mirrors every block) and the output
-says so on each run.
+seconds apart. `config/scenario.toml` names the planes per asset. The simulator
+owns the market, and each engine holds the feed and restates the scripted
+answer every 300 s (`scripted_feed_heartbeat_secs`). Chain 1's pools are not
+moved (they are forked mainnet pools the engine mirrors every block, so they
+already carry the real market's arbitrage) and the output says so on each run.
+
+**The chain-999 pools have an arbitrageur.** A v3 pool on V is the fork pin's
+state plus the devnet's own swaps — the follow cannot mirror a pool's storage —
+while the venue's price follows the live venue. With nobody trading the
+difference a pool walks out of its own fee band and the consumer, rightly,
+stops quoting the asset (measured 2026-11-25: WHYPE/USDC 1.27 % from the
+venue's oracle within an hour of a manual reset). The venue simulator runs the
+trader a real chain has, declared per pool in `config/scenario.toml`
+(`arbitrage = true`, the venue market it is held to, the account and the stock
+it trades with), and it is the **one sender** of a pool move — the scenario
+verb's pool step is a call to it:
+
+- **when it trades:** only while the pool is outside its own fee band around
+  the venue's price, `|pool / venue − 1| > fee tier / 1e6` — the test
+  `make substrate-attest` applies. The fee tier is read from the pool; there is
+  no other threshold. Inside the band it is silent;
+- **where it stops:** at the venue's price, not at the band's edge. A real
+  arbitrageur stops at the edge because the last unit there earns nothing, and
+  the rest of a real pool's flow carries the price inward. Here it is the
+  pool's only standing flow, it runs every `interval_ms` while the venue ticks
+  in between, and the upper edge (`venue / (1 − fee)`) is already outside the
+  symmetric band the consumer tests. Stopping at the venue's price leaves the
+  whole fee tier as margin on both sides;
+- **the reference:** WHYPE/USDC 0.30 % is held to the venue's `HYPE` oracle;
+  USDT0/USDC 0.01 % to the venue's USDT0/USDC pair (`@166`) — not to parity:
+  the consumer compares that pool with two live USDT/USD and USDC/USD marks
+  (0.99879 and 0.99988 on 2026-11-25), not with 1.0;
+- **scenarios:** what moves the *venue* is followed (`make price`, the
+  simulator's `/control/crash|rally|price`, `make price-reset`); what moves
+  only a *feed* leaves the pool with the venue (`make feed-outage`, a feed-only
+  asset); a swap that pushes the *pool* away — a liquidation's sale — is traded
+  back, which is what lets a liquidation drill sell at a price the oracle
+  agrees with. A scenario that wants the pool away from the venue holds it:
+  `make pool-hold` stops the arbitrageur on that pool until the expiry (and
+  swaps the pool to the dislocated price first); the hold ends at its expiry,
+  at `make price-reset`, or with the simulator process. A stalled venue plane
+  is no reference: nothing is traded against it;
+- **inventory:** the account's stock per token is a row of the table. A move
+  that needs more of a token than the account holds has the engine's faucet
+  set the balance to the row (one log line); a move that needs more than the
+  row is refused with the amount it needed, and nothing is sent;
+- **what it says:** one line per swap (`arbitrageur: pool swapped to the
+  venue's price` — pool, price before, reference, price after, amount in),
+  nothing when idle, an error for a fault.
+
+The simulator's control API (8091) serves it:
+
+| route | body | effect |
+|---|---|---|
+| `GET /control/arbitrage` | | every declared pool against its reference, its state (`inside`, `outside`, `held`, `off`, `silent`), the holds, the inventory |
+| `POST /control/arbitrage/step` | `{"pool": "WHYPE", "price": "52"}` | swap the pool to `price`; without `price`, to the venue's price now (the scenario verb's pool step) |
+| `POST /control/arbitrage/hold` | `{"pool": "WHYPE", "seconds": 600, "reason": "…"}` | the arbitrageur leaves the pool alone until the expiry |
+| `POST /control/arbitrage/release` | `{"pool": "WHYPE"}` | end the hold now |
 
 Both engines serve one feed contract on port 8080 (`diorama_devnet::named_feeds`),
 so a caller only changes the URL between chains:

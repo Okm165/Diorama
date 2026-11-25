@@ -181,10 +181,22 @@ echo "== consumer sale pools =="
 # Chain 999 mirrors no pool: the venue follow reads a watched account's
 # balance, nonce and code and the slots its closures declare, never a pool's
 # storage. A pool there is the fork pin's state plus the devnet's own swaps,
-# and the scenario verb is its only writer (config/scenario.toml names the
-# pool; `make price-reset` swaps it to the venue's price, once). Its distance
-# from the venue's oracle is measured against the pool's own fee: an
-# arbitraged pool does not stay outside that band.
+# so it needs a writer of its own: the venue simulator's arbitrageur, declared
+# per pool in config/scenario.toml (`arbitrage = true`) and reported by the
+# simulator itself (GET /control/arbitrage - the table the pod mounted, not
+# this checkout's). The check is measured here, not taken from that report:
+# the pool's slot0 against the venue's price for the pool's reference market,
+# within the pool's own fee - an arbitraged pool does not stay outside that
+# band. What the report adds is who is responsible:
+#   * a kept pool inside its band passes;
+#   * a kept pool outside it is read again after two of the arbitrageur's
+#     intervals (a pass may be mid-swap), and fails the pass if it is still
+#     outside - a declared writer that is not writing;
+#   * a pool a scenario holds away from the venue is named with the hold's
+#     owner and the seconds left (a warning: deliberate, and expiring);
+#   * a pool the table does not keep (`arbitrage = false`), or that no row
+#     names, or a simulator that serves no arbitrageur, is the old warning:
+#     nothing moves it between scenarios.
 feeds=$("$K" -n "$NS_CONSUMER" exec deploy/indexer -- printenv SWAP_RATE_FEEDS 2>/dev/null || true)
 pool_rows=$(printf '%s' "$feeds" | python3 -I -c '
 import json, sys
@@ -205,15 +217,72 @@ else
     | json '" ".join(d.get("covered") or [])' | tr 'A-F' 'a-f')
   watched=$("$K" -n "$NS_MAINNET" exec deploy/engine -- cat /etc/mirror/specialization.toml 2>/dev/null \
     | awk '/^\[\[watchlist\]\]/ { f = 1; next } /^\[/ { f = 0 } f && /^address/ { gsub(/"/, "", $3); print tolower($3) }' | tr '\n' ' ')
-  scenario_pool() { # scenario_pool <pool> -> "<asset> <first venue market> <asset token>" of the row that names it
+  arbitrage=$("$K" -n "$NS_VENUE" exec deploy/venue-sim -- curl -sf -m 15 localhost:8091/control/arbitrage 2>/dev/null </dev/null || true)
+  arbitrage_row() { # arbitrage_row <pool> -> "<asset> <market> <arbitrage> <state> <interval_ms>", or nothing
+    printf '%s' "$arbitrage" | python3 -I -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    raise SystemExit
+for row in doc.get("pools", []):
+    if row["pool"].lower() == sys.argv[1].lower():
+        print(row["asset"], row["reference_market"], str(row["arbitrage"]).lower(), row["state"], doc["interval_ms"])
+' "$1" 2>/dev/null
+  }
+  arbitrage_field() { # arbitrage_field <pool> <python expression over `row`> -> its value, or nothing
+    printf '%s' "$arbitrage" | python3 -I -c '
+import json, sys
+try:
+    doc = json.load(sys.stdin)
+except Exception:
+    raise SystemExit
+for row in doc.get("pools", []):
+    if row["pool"].lower() == sys.argv[1].lower():
+        value = eval(sys.argv[2])
+        if value is not None:
+            print(value)
+' "$1" "$2" 2>/dev/null
+  }
+  table_market() { # table_market <pool> -> the venue market this checkout's config/scenario.toml holds it to
     python3 -I -c '
 import sys, tomllib
 with open(sys.argv[1], "rb") as f:
     table = tomllib.load(f)
-for asset, row in table.get("asset", {}).items():
+for row in table.get("asset", {}).values():
     if row.get("pool_999", "").lower() == sys.argv[2].lower():
-        print(asset, (row.get("venue") or "-").split()[0], row["token_999"])
-' "$(dirname "${BASH_SOURCE[0]}")/../config/scenario.toml" "$1"
+        print((row.get("venue") or "").split()[0])
+' "$(dirname "${BASH_SOURCE[0]}")/../config/scenario.toml" "$1" 2>/dev/null
+  }
+  venue_price() { # venue_price <market> -> the oracle price of a perp, the mid of a spot pair
+    case "$1" in
+      @*|*/*)
+        "$K" -n "$NS_VENUE" exec deploy/engine -- curl -s -m 5 -H 'content-type: application/json' \
+          -d '{"type":"allMids"}' http://venue-sim:8090/info 2>/dev/null </dev/null | json "d.get('$1')" ;;
+      *)
+        "$K" -n "$NS_VENUE" exec deploy/engine -- curl -s -m 5 -H 'content-type: application/json' \
+          -d '{"type":"metaAndAssetCtxs"}' http://venue-sim:8090/info 2>/dev/null </dev/null \
+          | json "next((ctx['oraclePx'] for market, ctx in zip(d[0]['universe'], d[1]) if market['name'] == '$1'), None)" ;;
+    esac
+  }
+  # pool_verdict <pool> <asset token> <market> <fee> -> "<in|out> <price> <gap %> <band %> <venue price>"
+  pool_verdict() {
+    local pool=$1 base=$2 market=$3 fee=$4 sqrt token0 token1 dec0 dec1 venue
+    sqrt=$(v_cast call "$pool" 'slot0()(uint160,int24,uint16,uint16,uint16,uint8,bool)' | head -1 | awk '{print $1}')
+    token0=$(v_cast call "$pool" 'token0()(address)'); token1=$(v_cast call "$pool" 'token1()(address)')
+    dec0=$(v_cast call "$token0" 'decimals()(uint8)'); dec1=$(v_cast call "$token1" 'decimals()(uint8)')
+    venue=$(venue_price "$market")
+    python3 -I -c '
+import sys
+from decimal import Decimal, getcontext
+getcontext().prec = 60
+sqrt, dec0, dec1, base_is_0, venue, fee = sys.argv[1:7]
+one_per_zero = (Decimal(sqrt) / Decimal(2) ** 96) ** 2 * Decimal(10) ** (int(dec0) - int(dec1))
+price = one_per_zero if base_is_0 == "1" else 1 / one_per_zero
+gap = price / Decimal(venue) - 1
+band = Decimal(fee) / Decimal(1_000_000)
+print("out" if abs(gap) > band else "in", round(price, 6), round(gap * 100, 3), round(band * 100, 2), venue)
+' "$sqrt" "$dec0" "$dec1" "$([ "${token0,,}" = "${base,,}" ] && echo 1 || echo 0)" "$venue" "$fee" 2>/dev/null
   }
   while read -r chain token_in token_out fee; do
     cast_on=t_cast; [ "$chain" = 1 ] || cast_on=v_cast
@@ -236,36 +305,53 @@ for asset, row in table.get("asset", {}).items():
       esac
       continue
     fi
-    set -- $(scenario_pool "$pool")
-    if [ -z "${1:-}" ]; then
-      warning "$label: pool $pool has no writer — no row of config/scenario.toml names it, so it is the fork pin's state plus the devnet's own swaps"
+    set -- $(arbitrage_row "$pool")
+    asset=${1:-}; market=${2:-}; kept=${3:-}; state=${4:-}; interval_ms=${5:-}
+    if [ -z "$arbitrage" ]; then
+      # No report to name the pool's market: this checkout's table does, so
+      # the distance is still measured.
+      market=$(table_market "$pool")
+      set -- $([ -z "$market" ] || pool_verdict "$pool" "$token_in" "$market" "$fee")
+      at=""; [ -z "${2:-}" ] || at=" at $2, ${3} % from the venue's $market price $5,"
+      warning "$label: pool $pool$at has no standing writer — the venue simulator serves no arbitrageur (GET /control/arbitrage: an image older than it, or config/scenario.toml not mounted), so it is the fork pin's state plus the devnet's own swaps"
       continue
     fi
-    asset=$1; coin=$2; base=$3
-    sqrt=$(v_cast call "$pool" 'slot0()(uint160,int24,uint16,uint16,uint16,uint8,bool)' | head -1 | awk '{print $1}')
-    token0=$(v_cast call "$pool" 'token0()(address)'); token1=$(v_cast call "$pool" 'token1()(address)')
-    dec0=$(v_cast call "$token0" 'decimals()(uint8)'); dec1=$(v_cast call "$token1" 'decimals()(uint8)')
-    oracle=$("$K" -n "$NS_VENUE" exec deploy/engine -- curl -s -m 5 -H 'content-type: application/json' \
-      -d '{"type":"metaAndAssetCtxs"}' http://venue-sim:8090/info 2>/dev/null </dev/null \
-      | json "next((ctx['oraclePx'] for market, ctx in zip(d[0]['universe'], d[1]) if market['name'] == '$coin'), None)")
-    verdict=$(python3 -I -c '
-import sys
-from decimal import Decimal, getcontext
-getcontext().prec = 60
-sqrt, dec0, dec1, base_is_0, oracle, fee = sys.argv[1:7]
-one_per_zero = (Decimal(sqrt) / Decimal(2) ** 96) ** 2 * Decimal(10) ** (int(dec0) - int(dec1))
-price = one_per_zero if base_is_0 == "1" else 1 / one_per_zero
-gap = price / Decimal(oracle) - 1
-band = Decimal(fee) / Decimal(1_000_000)
-print("out" if abs(gap) > band else "in", round(price, 6), round(gap * 100, 3), round(band * 100, 2))
-' "$sqrt" "$dec0" "$dec1" "$([ "${token0,,}" = "${base,,}" ] && echo 1 || echo 0)" "$oracle" "$fee" 2>/dev/null)
-    set -- $verdict
-    if [ "${1:-}" = in ]; then
-      ok "$label: pool $pool at $2, ${3} % from the venue's $coin oracle $oracle (inside its ${4} % fee)"
-    elif [ "${1:-}" = out ]; then
-      warning "$label: pool $pool at $2 is ${3} % from the venue's $coin oracle $oracle, outside its own ${4} % fee — nothing moves it between scenarios: make price-reset ASSET=$asset swaps it to the venue's price"
+    if [ -z "$asset" ]; then
+      warning "$label: pool $pool has no writer — no row of the simulator's config/scenario.toml names it, so it is the fork pin's state plus the devnet's own swaps"
+      continue
+    fi
+    set -- $(pool_verdict "$pool" "$token_in" "$market" "$fee")
+    if [ "${1:-}" != in ] && [ "${1:-}" != out ]; then
+      bad "$label: pool $pool could not be priced against the venue's $market price (slot0 or the venue's price unread)"
+      continue
+    fi
+    at="pool $pool at $2, ${3} % from the venue's $market price $5"
+    if [ "$state" = held ]; then
+      warning "$label: $at — HELD away from the venue by a scenario ($(arbitrage_field "$pool" 'row["hold"]["reason"]'), $(arbitrage_field "$pool" 'row["hold"]["seconds_left"]') s left): the arbitrageur leaves it alone until the hold ends (make price-reset ASSET=$asset ends it now)"
+      continue
+    fi
+    if [ "$kept" != true ]; then
+      if [ "$1" = in ]; then
+        ok "$label: $at (inside its ${4} % fee); not kept: arbitrage = false in config/scenario.toml"
+      else
+        warning "$label: $at, outside its own ${4} % fee — nothing moves it between scenarios (arbitrage = false in config/scenario.toml): make price-reset ASSET=$asset swaps it to the venue's price"
+      fi
+      continue
+    fi
+    if [ "$1" = out ]; then
+      # A pass may be mid-swap: a kept pool is outside its band for at most a
+      # pass that had already started plus the one that trades it.
+      sleep $(( (interval_ms * 2 + 999) / 1000 ))
+      set -- $(pool_verdict "$pool" "$token_in" "$market" "$fee")
+      at="pool $pool at ${2:-unread}, ${3:-?} % from the venue's $market price ${5:-unread}"
+    fi
+    said=$(arbitrage_field "$pool" 'row.get("said")')
+    if [ "${1:-}" = in ] && [ -z "$said" ]; then
+      ok "$label: $at (inside its ${4} % fee); kept there by the arbitrageur"
+    elif [ "${1:-}" = in ]; then
+      bad "$label: $at (inside its ${4} % fee), but the arbitrageur that keeps it reports: $said"
     else
-      bad "$label: pool $pool could not be priced against the venue's $coin oracle (slot0 '${sqrt:-unread}', oracle '${oracle:-unread}')"
+      bad "$label: $at, outside its own ${4:-?} % fee for longer than two of the arbitrageur's ${interval_ms} ms passes — its declared writer is not trading it back${said:+: $said}"
     fi
   done <<EOF_ROWS
 $pool_rows
