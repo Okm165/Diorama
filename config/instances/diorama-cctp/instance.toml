@@ -25,6 +25,12 @@ project = "specialization"
 # secret material: the specialization is gitignored, a Secret would be a
 # second home).
 attester_seed = "diorama-cctp-devnet-attester"
+# The bridge attests and never mints on its own, as Circle's service does: the
+# consumer's relay (DALOC's cctp-relay) is the one minter. With "auto" the bridge
+# minted plain burns with the relay's own key, so the consumer's relay path was
+# never exercised (it dropped every burn, 2026-11-25) and the two would race on
+# one wallet's nonces. `POST /control/relay` still drives a relay by hand.
+relayer = "manual"
 # Circle's live fast-burn allowance is a rolling figure (measured 2026-10-31:
 # 56,854,459.08 USDC). This deployment pins the measured value; there is no
 # safe generic fallback.
