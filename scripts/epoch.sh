@@ -349,6 +349,18 @@ markets=$($KUBECTL -n "$V_NS" exec deploy/venue-sim -- curl -s -m 10 -H 'content
 expect "venue-sim answers" "/readyz $ready, /info meta lists ${markets:-0} markets" \
   test "$ready" = 200 -a "${markets:-0}" -gt 0
 
+# The clocks. T's blocks carry the source's block timestamps (the follow
+# margin behind its head, so tens of seconds behind the wall clock); V's carry
+# the wall clock itself.
+clock_lag() { echo $(( $(date -u +%s) - $("$1" block latest --field timestamp) )); }
+within() { [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; }
+got=$(clock_lag t_cast); expect "chain-1 clock" "latest block is ${got}s behind the wall clock (bound 120)" within "$got" 0 120
+got=$(clock_lag v_cast); expect "chain-999 clock" "latest block is ${got}s behind the wall clock (bound 5)" within "$got" -1 5
+
+# The mainnet feed bridge: every feed written, none failing, none paused.
+feeds=$(t_engine localhost:8080/admin/feed | jq -r '[.[] | select(.owner != "bridge" or .last_error != null or .confirmed_answer == null) | .name] | "\(length) of the configured feeds not in step: \(join(", "))"' 2>/dev/null || echo "no /admin/feed")
+expect "chain-1 feed bridge" "$feeds" test "${feeds%% *}" = 0
+
 # The soak: both heads advance for SOAK_SECS and no pod is replaced or
 # restarted meanwhile.
 PODS_BEFORE=$(pods); T0=$(t_cast block-number); V0=$(v_cast block-number); LAG0=$(metric diorama_lag_blocks)

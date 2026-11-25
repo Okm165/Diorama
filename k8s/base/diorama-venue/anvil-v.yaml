@@ -222,6 +222,25 @@ spec:
               fi
               # The boot marker: this volume now has a history to protect.
               date -u +%Y-%m-%dT%H:%M:%SZ > /state/.anvil-booted 2>/dev/null || true
+              # V's clock is the wall clock, as HyperEVM's is. anvil does not
+              # start there: a fork's clock starts at the pin block's timestamp
+              # and a loaded state's at its last block's, then runs at wall
+              # rate — so V stays behind by the pin's age at boot plus every
+              # downtime since (measured 2026-11-25: 663 s behind 19 minutes
+              # after the epoch began, the time the images took to build). The
+              # follow mirrors the source's oracle words with the source's own
+              # timestamps, which on a late clock lie in V's future. One call
+              # per container start puts the next block at the wall clock; the
+              # interval miner keeps it there. It runs beside anvil (which
+              # becomes PID 1 below) and ends once the node has answered.
+              (
+                until cast block-number --rpc-url http://127.0.0.1:8545 >/dev/null 2>&1; do sleep 1; done
+                if cast rpc evm_setNextBlockTimestamp "$(date +%s)" --rpc-url http://127.0.0.1:8545 >/dev/null 2>&1; then
+                  echo "anvil-v: the next block is stamped at the wall clock" >&2
+                else
+                  echo "anvil-v: could not move the clock to the wall clock (the chain's last block is not behind it)" >&2
+                fi
+              ) &
               exec anvil \
                 --host 0.0.0.0 --port 8545 \
                 --fork-url "$EVM_FORK_URL" \
