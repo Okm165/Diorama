@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib.util
 import pathlib
 import tempfile
+import time
 import tomllib
 import unittest
 
@@ -56,6 +57,31 @@ class AmountsTest(unittest.TestCase):
         raw = dict(config["chains"][0], evm_chain_id=1)
         with self.assertRaises(ValueError):
             faucet.Chain(raw, 1.0)
+
+
+class TopUpAllTest(unittest.TestCase):
+    class SlowChain:
+        def __init__(self, chain_id: int, seconds: float, started: list) -> None:
+            self.chain_id, self.seconds, self.started = chain_id, seconds, started
+
+        def top_up(self, who: str) -> list[dict]:
+            self.started.append((self.chain_id, time.monotonic()))
+            time.sleep(self.seconds)
+            return [{"chain_id": self.chain_id, "symbol": symbol, "to": who} for symbol in ("GAS", "USDC")]
+
+    def test_the_chains_are_topped_up_at_once_and_reported_in_their_order(self) -> None:
+        started: list = []
+        # The slower chain is listed first: its results still come first.
+        chains = [self.SlowChain(1, 0.6, started), self.SlowChain(999, 0.2, started)]
+        begin = time.monotonic()
+        results = faucet.top_up_all(chains, "0xabc")
+        elapsed = time.monotonic() - begin
+        self.assertEqual([(r["chain_id"], r["symbol"]) for r in results], [(1, "GAS"), (1, "USDC"), (999, "GAS"), (999, "USDC")])
+        # Both chains had started before the faster one could have finished.
+        self.assertLess(max(t for _, t in started) - begin, 0.2)
+        # The drip takes the slower chain's time, not the sum (0.8 s).
+        self.assertGreaterEqual(elapsed, 0.6)
+        self.assertLess(elapsed, 0.8)
 
 
 class LimiterTest(unittest.TestCase):

@@ -38,6 +38,7 @@ epoch failed against it (2026-11-26 10:54Z).
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime
 import json
 import logging
@@ -400,9 +401,7 @@ class Handler(BaseHTTPRequestHandler):
             )
             return
         with srv.drip_lock:
-            results = []
-            for chain in srv.chains:
-                results.extend(chain.top_up(address))
+            results = top_up_all(srv.chains, address)
         payload = drip_outcome(address, results)
         if not payload["ok"]:
             # An incomplete drip is not charged: the address may retry at once.
@@ -419,6 +418,21 @@ class Handler(BaseHTTPRequestHandler):
         else:
             LOG.warning("drip INCOMPLETE client=%s address=%s dealt=%s failed=%s", client, address, dealt, payload["failed"])
         self._send(200 if payload["ok"] else 502, payload)
+
+
+def top_up_all(chains: list[Any], address: str) -> list[dict[str, Any]]:
+    """Top the address up on every chain at once; the results keep the chains' order.
+
+    The mirrors are two chains with two engines, and nothing one top-up does
+    touches the other, so a drip waits for the slower chain, not for both in
+    turn (measured 2026-11-26: chain 1's five deals took 9.3 s and chain 999's
+    two another 2 s, one after the other, inside one request). `top_up` turns
+    every fault into that asset's own result, so no chain's failure hides the
+    other's outcome.
+    """
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(chains)) as pool:
+        per_chain = list(pool.map(lambda chain: chain.top_up(address), chains))
+    return [result for chain_results in per_chain for result in chain_results]
 
 
 def drip_outcome(address: str, results: list[dict[str, Any]]) -> dict[str, Any]:
