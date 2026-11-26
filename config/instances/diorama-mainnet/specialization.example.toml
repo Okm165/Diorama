@@ -27,7 +27,8 @@ http = ["http://10.4.4.100:30645"]
 # (k8s/base/diorama-mainnet/anvil-t.yaml). Every other client uses `anvil-t`.
 [endpoints.anvil]
 http = ["http://anvil-t-engine:8545"]
-chain_id = 1
+# No chain_id: the endpoint takes `evm_chain_id` from the instance's chain
+# section (the knob is its single home); the pool asserts it per endpoint.
 
 # The fully local topology (`k8s/components/local-reth`: this instance's own
 # reth + lighthouse) points `[endpoints.evm]` at `http://reth:8545` and adds

@@ -46,6 +46,9 @@ from typing import Any
 
 LOG = logging.getLogger("diorama-mirror-faucet")
 ADDRESS_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+# The mirror chain-id rule (Diorama `crates/config/src/chain_id.rs`): a mirror of
+# chain N answers `eth_chainId` with 900_000_000 + N.
+MIRROR_CHAIN_ID_OFFSET = 900_000_000
 ZERO = "0x" + "0" * 40
 MAX_BODY = 4096
 
@@ -72,7 +75,16 @@ def _post(url: str, body: dict[str, Any], timeout: float) -> Any:
 
 class Chain:
     def __init__(self, raw: dict[str, Any], timeout: float) -> None:
+        # `chain_id` is the chain's protocol name (1, 999), the id the consumer
+        # keys every fact on; `evm_chain_id` is what the mirror's node answers on
+        # the wire (900_000_000 + chain_id, the mirror rule). Both are required.
         self.chain_id = int(raw["chain_id"])
+        self.evm_chain_id = int(raw["evm_chain_id"])
+        if self.evm_chain_id != MIRROR_CHAIN_ID_OFFSET + self.chain_id:
+            raise ValueError(
+                f"chain {self.chain_id}: evm_chain_id {self.evm_chain_id} breaks the mirror rule "
+                f"({MIRROR_CHAIN_ID_OFFSET} + {self.chain_id})"
+            )
         self.name = str(raw.get("name", f"chain {self.chain_id}"))
         self.rpc = str(raw["rpc"])
         self.engine = str(raw["engine"]).rstrip("/")
@@ -107,8 +119,8 @@ class Chain:
 
     def check_identity(self) -> None:
         got = int(self.rpc_call("eth_chainId", []), 16)
-        if got != self.chain_id:
-            raise RuntimeError(f"{self.rpc} answers chain id {got}, configured {self.chain_id}")
+        if got != self.evm_chain_id:
+            raise RuntimeError(f"{self.rpc} answers chain id {got}, configured {self.evm_chain_id} (chain {self.chain_id})")
 
     def is_contract(self, who: str) -> bool:
         """True for an address with code. An EIP-7702 delegated EOA (`0xef0100…`) is still an EOA."""
@@ -164,6 +176,7 @@ class Chain:
     def describe(self) -> dict[str, Any]:
         return {
             "chain_id": self.chain_id,
+            "evm_chain_id": self.evm_chain_id,
             "name": self.name,
             "native": {k: self.native[k] for k in ("symbol", "decimals", "amount")},
             "tokens": [{k: t[k] for k in ("symbol", "address", "decimals", "amount")} for t in self.tokens],

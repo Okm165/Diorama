@@ -22,12 +22,16 @@
 //! and it lives here for exactly that reason).
 
 pub mod boot;
+mod chain_id;
 mod endpoints;
 mod env;
 mod instance;
 mod scenario;
 mod sections;
 
+pub use chain_id::{
+    mirror_chain_id, mirrored_chain_id, CHAIN_ID_ETHEREUM, CHAIN_ID_HYPER_EVM, MIRROR_CHAIN_ID_OFFSET,
+};
 pub use endpoints::{Capability, EndpointEntry, EndpointGroup, Endpoints, WsEndpoints};
 pub use env::{require_resolved, require_resolved_logged};
 
@@ -331,6 +335,7 @@ profile = "mainnet"
 
 [chains.l1]
 kind = "ethereum"
+evm_chain_id = 900000001
 source_url = "http://reth:8545"
 follow = "latest"
 fork_offset = 128
@@ -428,6 +433,7 @@ profile = "venue"
 
 [chains.venue]
 kind = "hyperliquid"
+evm_chain_id = 900000999
 source_url = "http://hl-rpc:8545"
 api_url = "https://api.hyperliquid.xyz"
 ws_url = "wss://api.hyperliquid.xyz/ws"
@@ -492,6 +498,7 @@ port = 8080
             inst.export_env("client").unwrap(),
             vec![
                 "CHAIN_1_CHAIN_ID=1",
+                "CHAIN_1_EVM_CHAIN_ID=900000001",
                 "CHAIN_1_RPC_URL=http://anvil-t.t.svc.cluster.local:8545",
                 "CHAIN_1_WS_URL=ws://anvil-t.t.svc.cluster.local:8545",
                 "DIORAMA_ADMIN_URL=http://engine.t.svc.cluster.local:8080",
@@ -507,6 +514,7 @@ port = 8080
             venue.export_env("client").unwrap(),
             vec![
                 "CHAIN_999_CHAIN_ID=999",
+                "CHAIN_999_EVM_CHAIN_ID=900000999",
                 "CHAIN_999_RPC_URL=http://anvil-v.v.svc.cluster.local:8545",
                 "CHAIN_999_WS_URL=ws://anvil-v.v.svc.cluster.local:8545",
                 "HL_INFO_API_URL=http://venue-sim.v.svc.cluster.local:8090",
@@ -514,6 +522,47 @@ port = 8080
                 "VENUE_ADMIN_URL=http://engine.v.svc.cluster.local:8080",
             ]
         );
+    }
+
+    /// The wire id is the knob's, under the rule: a real id, or any id but
+    /// 900_000_000 + the mirrored chain, is refused by name.
+    #[test]
+    fn a_chain_section_refuses_a_wire_id_off_the_mirror_rule() {
+        for wrong in ["1", "900000999", "1337"] {
+            let src = minimal_instance().replace("evm_chain_id = 900000001", &format!("evm_chain_id = {wrong}"));
+            let (inst, _) = load_str(&src, &wiring()).unwrap();
+            let err = inst.check().unwrap_err().to_string();
+            assert!(err.contains("chains.l1.evm_chain_id") && err.contains("900000001"), "{wrong}: {err}");
+        }
+        let src = minimal_venue_instance().replace("evm_chain_id = 900000999", "evm_chain_id = 999");
+        let (inst, _) = load_str(&src, &[]).unwrap();
+        let err = inst.check().unwrap_err().to_string();
+        assert!(err.contains("chains.venue.evm_chain_id 999"), "{err}");
+    }
+
+    /// The knob is required: an instance without it does not load (the anvil
+    /// pod refuses the same absence before forking).
+    #[test]
+    fn a_chain_section_without_its_wire_id_does_not_load() {
+        let src = minimal_instance().replace("evm_chain_id = 900000001\n", "");
+        let err = load_str(&src, &wiring()).unwrap_err();
+        assert!(format!("{err:?}").contains("evm_chain_id"), "{err:?}");
+    }
+
+    /// The devnet chain's endpoint group takes its chain id from the knob; a
+    /// group that states another id is refused, never silently overridden.
+    #[test]
+    fn the_devnet_endpoint_group_takes_its_chain_id_from_the_knob() {
+        let src = minimal_venue_instance()
+            .replace("target_url = \"http://anvil-v:8545\"", "target_url = \"@anvil\"")
+            + "\n[endpoints.anvil]\nhttp = [\"http://anvil-v:8545\"]\n";
+        let (inst, _) = load_str(&src, &[]).unwrap();
+        assert_eq!(inst.endpoints["anvil"].chain_id, Some(900_000_999));
+        let specs = inst.endpoint_specs(&["http://anvil-v:8545".to_string()]);
+        assert_eq!(specs[0].chain_id, Some(900_000_999));
+
+        let err = load_str(&format!("{src}chain_id = 999\n"), &[]).unwrap_err().to_string();
+        assert!(err.contains("endpoints.anvil.chain_id 999"), "{err}");
     }
 
     #[test]
@@ -861,7 +910,10 @@ port = 8096
         assert_eq!(l1(&inst).fork_pin, None);
         assert_eq!(
             inst.export_env("anvil").unwrap(),
-            vec!["FORK_OFFSET=128".to_string()]
+            vec![
+                "FORK_OFFSET=128".to_string(),
+                "EVM_CHAIN_ID=900000001".to_string()
+            ]
         );
         // 10 probes: the Aave USDT price probe was removed after the
         // stable-feed pulse pinned USDT to 1.0 and the probe had no tolerance
@@ -909,7 +961,7 @@ port = 8096
     fn profile_coherence_is_enforced() {
         // A venue instance carrying mainnet sections:
         let src = format!(
-            "{}\n[chains.l1]\nkind = \"ethereum\"\nsource_url = \"http://reth:8545\"\nfollow = \"latest\"\nfollow_margin_blocks = 2\nfork_offset = 128\n",
+            "{}\n[chains.l1]\nkind = \"ethereum\"\nevm_chain_id = 900000001\nsource_url = \"http://reth:8545\"\nfollow = \"latest\"\nfollow_margin_blocks = 2\nfork_offset = 128\n",
             minimal_venue_instance()
         );
         let (inst, _) = load_str(&src, &[]).unwrap();
@@ -921,7 +973,7 @@ port = 8096
 
         // A mainnet instance carrying venue sections:
         let src = format!(
-            "{}\n[chains.venue]\nkind = \"hyperliquid\"\nsource_url = \"http://hl-rpc:8545\"\napi_url = \"https://api.hyperliquid.xyz\"\nws_url = \"wss://api.hyperliquid.xyz/ws\"\n",
+            "{}\n[chains.venue]\nkind = \"hyperliquid\"\nevm_chain_id = 900000999\nsource_url = \"http://hl-rpc:8545\"\napi_url = \"https://api.hyperliquid.xyz\"\nws_url = \"wss://api.hyperliquid.xyz/ws\"\n",
             minimal_instance()
         );
         let (inst, _) = load_str(&src, &wiring()).unwrap();
@@ -1209,7 +1261,7 @@ port = 8096
 
         // And the bridge profile must not carry a mirror's sections.
         let src = format!(
-            "{}\n[chains.l1]\nkind = \"ethereum\"\nsource_url = \"http://reth:8545\"\nfollow = \"latest\"\nfollow_margin_blocks = 2\nfork_offset = 128\n",
+            "{}\n[chains.l1]\nkind = \"ethereum\"\nevm_chain_id = 900000001\nsource_url = \"http://reth:8545\"\nfollow = \"latest\"\nfollow_margin_blocks = 2\nfork_offset = 128\n",
             minimal_cctp_instance()
         );
         let (inst, _) = load_str(&src, &[]).unwrap();
@@ -1269,7 +1321,7 @@ scan_chunk_blocks = 2000
 [[services.cctp_bridge.chains]]
 id = "ethereum"
 family = "ethereum"
-chain_id = 1
+chain_id = 900000001
 domain = 0
 rpc_urls = "@t"
 usdc = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
@@ -1279,7 +1331,7 @@ message_transmitter = "0x81D40F21F12A8F0E3252Bccb954D722d4c464B64"
 [[services.cctp_bridge.chains]]
 id = "hyperevm"
 family = "hyperliquid"
-chain_id = 999
+chain_id = 900000999
 domain = 19
 rpc_urls = "@v"
 usdc = "0xb88339CB7199b77E23DB6E890353E22632Ba630f"
@@ -1289,7 +1341,7 @@ message_transmitter = "0x81D40F21F12A8F0E3252Bccb954D722d4c464B64"
 [[services.cctp_bridge.chains]]
 id = "arbitrum"
 family = "ethereum"
-chain_id = 42161
+chain_id = 900042161
 domain = 3
 rpc_urls = "@arb"
 usdc = "0xaf88d065e77c8cC2239327C5EDb3A432268e5831"

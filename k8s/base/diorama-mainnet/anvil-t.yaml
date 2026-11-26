@@ -140,6 +140,12 @@ spec:
               # this is a read of the mounted file, not a second definition.
               FORK_OFFSET=$(sed -n 's/^fork_offset[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' /etc/mirror/instance.toml | tr -d '_')
               [ -n "$FORK_OFFSET" ] || { echo "ERROR: fork_offset missing from /etc/mirror/instance.toml"; exit 1; }
+              # The wire id (`[chains.l1] evm_chain_id`, the mirror rule's
+              # 900000001): a read of the mounted file, like fork_offset. No
+              # default: an anvil that answered chain 1 would make every
+              # transaction and signature on it valid on Ethereum.
+              EVM_CHAIN_ID=$(sed -n 's/^evm_chain_id[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' /etc/mirror/instance.toml | head -n1 | tr -d '_')
+              [ -n "$EVM_CHAIN_ID" ] || { echo "ERROR: evm_chain_id missing from /etc/mirror/instance.toml [chains.l1]"; exit 1; }
               FORK_PIN=$(sed -n 's/^fork_pin[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' \
                 /etc/mirror/specialization.toml /etc/mirror/instance.toml 2>/dev/null | head -n1 | tr -d '_')
               if [ -n "$FORK_PIN" ]; then
@@ -162,7 +168,7 @@ spec:
               # every cold account read failed, and the deploy could not finish.
               # The archive is the epoch's only dependable base; the pin is
               # chosen so it stays inside the pool's serving depth.
-              echo "anvil-t: fork-url=$EVM_URL pin=$PIN"
+              echo "anvil-t: fork-url=$EVM_URL pin=$PIN chain-id=$EVM_CHAIN_ID"
               # The forwarder first: anvil reads the fork block from it at start
               # and exits if it is not there yet (both come up together on an
               # apply), which would be a restart for no reason.
@@ -246,7 +252,7 @@ spec:
                 --host 0.0.0.0 --port 8545 \
                 --fork-url "$EVM_URL" \
                 --fork-block-number "$PIN" \
-                --chain-id 1 \
+                --chain-id "$EVM_CHAIN_ID" \
                 --hardfork bpo2 \
                 --gas-limit 300000000 \
                 --enable-tx-gas-limit \

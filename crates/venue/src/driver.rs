@@ -1,6 +1,6 @@
 //! The fork driver: V's lifecycle from boot to epoch to steady state.
 //!
-//! V is a fork-mode anvil (chain id 999). The driver's jobs:
+//! V is a fork-mode anvil of chain 999 answering its own wire id (the mirror rule's 900000999). The driver's jobs:
 //!
 //! - **boot asserts**: V answers, is the venue chain, and automine is off;
 //! - **reset detection**: the mirror bundle's detector — V's chain-instance
@@ -32,8 +32,10 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// HyperEVM's chain id on mainnet (998 on testnet). A code fact.
-const VENUE_CHAIN_ID: u64 = 999;
+/// HyperEVM's chain id on mainnet (998 on testnet): the chain V forks and the
+/// source pool must serve. A code fact. V itself answers
+/// `[chains.venue] evm_chain_id` (`Ctx::evm_chain_id`).
+const VENUE_CHAIN_ID: u64 = diorama_config::CHAIN_ID_HYPER_EVM;
 
 /// V's name in every fault it raises (one spelling; the mainnet's is
 /// `anvil-t`).
@@ -46,7 +48,10 @@ pub(crate) async fn boot(ctx: &Ctx) -> Result<()> {
     diorama_devnet::engine::boot_prefix(
         ctx,
         ANVIL,
-        VENUE_CHAIN_ID,
+        diorama_devnet::engine::ChainIds {
+            target: ctx.evm_chain_id,
+            source: VENUE_CHAIN_ID,
+        },
         Duration::from_secs(ctx.engine.boot_timeout_secs),
         "hl public api",
     )
@@ -156,7 +161,7 @@ async fn recover_from_reset(ctx: &Ctx) {
     if let Err(e) = diorama_devnet::engine::assert_chain(
         ctx,
         ANVIL,
-        VENUE_CHAIN_ID,
+        ctx.evm_chain_id,
         Duration::from_secs(ctx.engine.boot_timeout_secs),
     )
     .await

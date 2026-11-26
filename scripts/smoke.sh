@@ -111,15 +111,19 @@ if [[ "$SIDE" = "mainnet" ]]; then
     bad "engine /metrics unreachable"
   fi
 else
-  echo "-- anvil V (the fork-mode devnet chain, chain-id 999)"
+  # V answers its wire id (instance.toml `evm_chain_id`, the mirror rule's
+  # 900000999), never the chain it forks.
+  want_chain=$(sed -n 's/^evm_chain_id[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' \
+    "$(dirname "${BASH_SOURCE[0]}")/../config/instances/diorama-venue/instance.toml" | head -n1 | tr -d '_')
+  echo "-- anvil V (the fork-mode devnet chain, chain-id ${want_chain:-?})"
   v_head=""; v_pin=""
   if head_hex=$(rpc http://anvil-v:8545 eth_blockNumber | jq -r .result) && [ -n "$head_hex" ] && [ "$head_hex" != "null" ]; then
     v_head=$((head_hex))
     chain=$(rpc http://anvil-v:8545 eth_chainId | jq -r .result)
-    if [ "$chain" = "0x3e7" ]; then
-      ok "anvil-v: chain 999, head $v_head"
+    if [ -n "$want_chain" ] && [ "$(printf '%d' "$chain" 2>/dev/null)" = "$want_chain" ]; then
+      ok "anvil-v: chain $want_chain, head $v_head"
     else
-      bad "anvil-v chain id $chain (want 0x3e7)"
+      bad "anvil-v chain id $chain (want ${want_chain:-<evm_chain_id missing from instance.toml>})"
     fi
     v_pin=$(rpc http://anvil-v:8545 anvil_nodeInfo | jq -r '.result.forkConfig.forkBlockNumber // empty')
     if [ -n "$v_pin" ] && [ "$v_pin" != "null" ]; then

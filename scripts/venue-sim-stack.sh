@@ -43,10 +43,10 @@ profile = "venue"
 
 [endpoints.anvil]
 http = ["http://127.0.0.1:8545"]
-chain_id = 999
 
 [chains.venue]
 kind = "hyperliquid"
+evm_chain_id = 900000999
 source_urls = ["http://$UPSTREAM_REST"]
 api_urls = ["http://$UPSTREAM_REST"]
 ws_urls = ["ws://$UPSTREAM_WS"]

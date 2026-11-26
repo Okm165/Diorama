@@ -92,6 +92,14 @@ toml_value() { # toml_value <file> <section> <key>
   ' "$1"
 }
 spec_pin() { sed -n 's/^fork_pin[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' "$1" | head -n1 | tr -d '_'; }
+# The wire id an instance's anvil answers (`evm_chain_id` in its instance.toml,
+# the mirror rule's 900_000_000 + the forked chain): the same line the anvil
+# pod reads for `--chain-id`.
+evm_chain_id() { sed -n 's/^evm_chain_id[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' "config/instances/$1/instance.toml" | head -n1 | tr -d '_'; }
+T_EVM_CHAIN_ID=$(evm_chain_id "$T_NS")
+V_EVM_CHAIN_ID=$(evm_chain_id "$V_NS")
+[ -n "$T_EVM_CHAIN_ID" ] || die "config/instances/$T_NS/instance.toml names no evm_chain_id"
+[ -n "$V_EVM_CHAIN_ID" ] || die "config/instances/$V_NS/instance.toml names no evm_chain_id"
 
 rpc() { # rpc <url> <method> <params-json> -> .result (raw), or empty
   curl -s -m 20 -H 'content-type: application/json' \
@@ -311,8 +319,10 @@ at_most() { [ "$1" -le "$2" ]; }
 
 step "assertions (applied at $APPLIED_AT)"
 
-got=$(t_cast chain-id); expect "anvil-t chain id" "$got" is "$got" 1
-got=$(v_cast chain-id); expect "anvil-v chain id" "$got" is "$got" 999
+# The anvils answer their wire ids (instance.toml `evm_chain_id`), never the
+# chains they fork: the sources were asserted as 1 and 999 above.
+got=$(t_cast chain-id); expect "anvil-t chain id" "$got" is "$got" "$T_EVM_CHAIN_ID"
+got=$(v_cast chain-id); expect "anvil-v chain id" "$got" is "$got" "$V_EVM_CHAIN_ID"
 
 # The pin, in its four homes: the host file, the file the pod mounts, the
 # volume's pin file, and the block the anvil says it forked at.

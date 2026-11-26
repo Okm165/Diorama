@@ -17,7 +17,8 @@
 [endpoints.anvil]
 # The devnet chain the engine drives (V).
 http = ["http://anvil-v:8545"]
-chain_id = 999
+# No chain_id: the endpoint takes `evm_chain_id` from the instance's chain
+# section (the knob is its single home); the pool asserts it per endpoint.
 
 # The HyperEVM read pool — one nested declaration per endpoint, each carrying
 # the capabilities it is *measured* to serve (`scripts/probe-endpoint.sh` is

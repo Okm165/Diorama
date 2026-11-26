@@ -22,9 +22,9 @@ which is the one public path to the deal cheatcodes, rate-limited per address.
 One guard per chain (``make public-rpc`` installs both as user units)::
 
     python3 public-rpc-guard.py --listen 127.0.0.1:31556 \
-        --upstream http://127.0.0.1:31546 --allow-chain-id 1
+        --upstream http://127.0.0.1:31546 --allow-chain-id 900000001
     python3 public-rpc-guard.py --listen 127.0.0.1:31555 \
-        --upstream http://127.0.0.1:31545 --allow-chain-id 999
+        --upstream http://127.0.0.1:31545 --allow-chain-id 900000999
 """
 
 from __future__ import annotations

@@ -16,9 +16,7 @@ const VENUE_ENGINE_REQUIRED: &str = "profile \"venue\" requires [services.engine
 const MAINNET_CHAIN_REQUIRED: &str = "profile \"mainnet\" requires [chains.l1]";
 const MAINNET_ENGINE_REQUIRED: &str = "profile \"mainnet\" requires [services.engine]";
 
-/// The two mirror chain ids: protocol facts, not deployment configuration.
-const CHAIN_ID_ETHEREUM: u64 = 1;
-const CHAIN_ID_HYPER_EVM: u64 = 999;
+use crate::chain_id::{mirror_chain_id, mirrored_chain_id, CHAIN_ID_ETHEREUM, CHAIN_ID_HYPER_EVM};
 
 /// One mirror deployment: identity, chains, watchlist, service sections.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -90,12 +88,19 @@ pub struct Chains {
     pub venue: Option<ChainVenue>,
 }
 
-/// `[chains.l1]`: the Ethereum source. `kind` only - the chain id, CCTP
-/// domain and canonical addresses are code facts.
+/// `[chains.l1]`: the Ethereum source. The real chain id (1), CCTP domain
+/// and canonical addresses are code facts; the id T answers on the wire is
+/// `evm_chain_id`.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ChainL1 {
     pub kind: ChainKind,
+    /// The id T answers to `eth_chainId` (anvil `--chain-id`): the mirror rule's
+    /// `900_000_000 + 1`, checked in code. T forks chain 1's state but must
+    /// never share its wire identity, so nothing signed on T replays on
+    /// Ethereum. The anvil pod reads it from this file and refuses to start
+    /// without it; the engine's boot assert pins it.
+    pub evm_chain_id: u64,
     /// The Ethereum source's read endpoints, in preference order. A single
     /// string (`source_url = "${RETH_URL}"`) and a list are both accepted;
     /// the primary (first) is the one anvil forks from and `/admin/epoch`
@@ -115,15 +120,19 @@ pub struct ChainL1 {
     pub fork_pin: Option<u64>,
 }
 
-/// `[chains.venue]`: the venue's fork source and public API. `kind` only -
-/// chain id 999, CCTP domain 19 and the canonical HyperEVM addresses are code
-/// facts. V pins at the source's `latest` (or an explicit block chosen at
+/// `[chains.venue]`: the venue's fork source and public API. The real chain
+/// id (999), CCTP domain 19 and the canonical HyperEVM addresses are code
+/// facts; the id V answers on the wire is `evm_chain_id`. V pins at the source's `latest` (or an explicit block chosen at
 /// deploy time by the anvil init container), so there is no follow/offset
 /// policy here: the source is archive-deep (measured: ≥5M blocks).
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ChainVenue {
     pub kind: ChainKind,
+    /// The id V answers to `eth_chainId` (anvil `--chain-id`): the mirror rule's
+    /// `900_000_000 + 999`, checked in code. The anvil pod reads it from this
+    /// file and refuses to start without it; the engine's boot assert pins it.
+    pub evm_chain_id: u64,
     /// The HyperEVM read endpoints, in preference order. The engine's source
     /// client fans out over all of them (random start, next-on-failure); the
     /// primary (first) is the one anvil V forks from and `/admin/epoch`
@@ -288,14 +297,67 @@ impl Instance {
     /// so every consumer sees concrete URL lists and the group table stays
     /// the single home of the deployment's endpoints.
     pub fn resolve_endpoints(&mut self) -> Result<(), ConfigError> {
-        let groups = self.endpoints.clone();
         let mut issues = Vec::new();
+        self.bind_target_chain_id(&mut issues);
+        let groups = self.endpoints.clone();
         self.resolve_chain_endpoints(&groups, &mut issues);
         self.resolve_service_endpoints(&groups, &mut issues);
         if issues.is_empty() {
             Ok(())
         } else {
             Err(ConfigError::Invalid { issues })
+        }
+    }
+
+    /// The id the profile's devnet chain answers on the wire: `[chains.l1]`'s
+    /// or `[chains.venue]`'s `evm_chain_id`. `None` on the cctp profile, which
+    /// carries no chain of its own.
+    pub fn evm_chain_id(&self) -> Option<u64> {
+        match self.instance.profile {
+            Profile::Mainnet => self.chains.l1.as_ref().map(|l1| l1.evm_chain_id),
+            Profile::Venue => self.chains.venue.as_ref().map(|venue| venue.evm_chain_id),
+            Profile::Cctp => None,
+        }
+    }
+
+    /// The devnet chain's endpoint group takes its chain id from the knob, so
+    /// the id is stated once: every `@name` the engine's target and the
+    /// simulator's anvil URL name gets `chain_id = evm_chain_id`, and the
+    /// pool's per-endpoint chain assert pins the remapped id. A group that
+    /// declares a different id is a config error, never a silent override.
+    fn bind_target_chain_id(&mut self, issues: &mut Vec<String>) {
+        let Some(evm_chain_id) = self.evm_chain_id() else {
+            return;
+        };
+        let references = [
+            self.services
+                .engine
+                .as_ref()
+                .and_then(|engine| engine.anvil.target_url.clone()),
+            self.services
+                .venue_sim
+                .as_ref()
+                .and_then(|sim| sim.anvil_url.clone()),
+        ];
+        let mut bound = HashSet::new();
+        for reference in references.into_iter().flatten() {
+            let Some(name) = reference.strip_prefix('@') else {
+                continue;
+            };
+            if !bound.insert(name.to_string()) {
+                continue;
+            }
+            let Some(group) = self.endpoints.get_mut(name) else {
+                continue; // the expansion names the unknown group
+            };
+            match group.chain_id {
+                None => group.chain_id = Some(evm_chain_id),
+                Some(declared) if declared == evm_chain_id => {}
+                Some(declared) => issues.push(format!(
+                    "endpoints.{name}.chain_id {declared} disagrees with the devnet chain's \
+                     evm_chain_id {evm_chain_id}; drop it (the knob is its single home)"
+                )),
+            }
         }
     }
 
@@ -524,6 +586,7 @@ impl Instance {
             if l1.fork_pin == Some(0) {
                 issues.push("chains.l1.fork_pin must be a positive block number".into());
             }
+            check_evm_chain_id("chains.l1", l1.evm_chain_id, CHAIN_ID_ETHEREUM, issues);
             check_http_urls("chains.l1.source_urls", &l1.source_urls, issues);
         }
         if let Some(venue) = &self.chains.venue {
@@ -533,6 +596,7 @@ impl Instance {
             if venue.fork_pin == Some(0) {
                 issues.push("chains.venue.fork_pin must be a positive block number".into());
             }
+            check_evm_chain_id("chains.venue", venue.evm_chain_id, CHAIN_ID_HYPER_EVM, issues);
             check_http_urls("chains.venue.source_urls", &venue.source_urls, issues);
             check_http_urls("chains.venue.api_urls", &venue.api_urls, issues);
             check_ws_urls("chains.venue.ws_urls", &venue.ws_urls, issues);
@@ -730,7 +794,10 @@ impl Instance {
                     self.chains.l1.as_ref(),
                     "export-env anvil requires [chains.l1]",
                 )?;
-                let mut vars = vec![format!("FORK_OFFSET={}", l1.fork_offset)];
+                let mut vars = vec![
+                    format!("FORK_OFFSET={}", l1.fork_offset),
+                    format!("EVM_CHAIN_ID={}", l1.evm_chain_id),
+                ];
                 if let Some(pin) = l1.fork_pin {
                     vars.push(format!("FORK_PIN={pin}"));
                 }
@@ -808,8 +875,15 @@ impl Instance {
             &format!("http://engine:{}", engine.http.port),
             &self.instance.namespace,
         );
+        let l1 = self.chains.l1.as_ref().ok_or_else(|| {
+            mismatch("export-env client (mainnet profile) requires [chains.l1]")
+        })?;
         Ok(vec![
             format!("CHAIN_1_CHAIN_ID={CHAIN_ID_ETHEREUM}"),
+            // The wire id under its own key: the consumer keys every fact on the
+            // real id (`CHAIN_1_*`) and reads the remapped one only where the
+            // wire needs it.
+            format!("CHAIN_1_EVM_CHAIN_ID={}", l1.evm_chain_id),
             format!("CHAIN_1_RPC_URL={t}"),
             format!("CHAIN_1_WS_URL={}", ws_of(&t)),
             format!("DIORAMA_ADMIN_URL={admin}"),
@@ -844,8 +918,12 @@ impl Instance {
             &format!("http://engine:{}", engine.http.port),
             &self.instance.namespace,
         );
+        let venue = self.chains.venue.as_ref().ok_or_else(|| {
+            mismatch("export-env client (venue profile) requires [chains.venue]")
+        })?;
         Ok(vec![
             format!("CHAIN_999_CHAIN_ID={CHAIN_ID_HYPER_EVM}"),
+            format!("CHAIN_999_EVM_CHAIN_ID={}", venue.evm_chain_id),
             format!("CHAIN_999_RPC_URL={v}"),
             format!("CHAIN_999_WS_URL={}", ws_of(&v)),
             format!("HL_INFO_API_URL={info}"),
@@ -1020,6 +1098,7 @@ fn check_cctp_chain_list(
         if !chain_ids.insert(chain.chain_id) {
             issues.push(format!("{key}.chain_id {} is duplicated", chain.chain_id));
         }
+        check_cctp_mirror_id(&key, chain.chain_id, issues);
         if chain.rpc_urls.is_empty() {
             issues.push(format!("{key}.rpc_urls must not be empty"));
         }
@@ -1178,6 +1257,31 @@ fn check_cctp_timing(cctp: &CctpSection, issues: &mut Vec<String>) {
 
 /// A section's path must be set: one rule, four sites (the message names the
 /// section's field).
+/// The bridge speaks to mirrors: each chain's id is what its node answers on
+/// the wire, the mirror rule's id, never the real chain's.
+fn check_cctp_mirror_id(key: &str, chain_id: u64, issues: &mut Vec<String>) {
+    if mirrored_chain_id(chain_id).is_none() {
+        issues.push(format!(
+            "{key}.chain_id {chain_id} is not a mirror id: a mirror of chain N answers {} + N \
+             (Ethereum {}, HyperEVM {})",
+            crate::chain_id::MIRROR_CHAIN_ID_OFFSET,
+            mirror_chain_id(CHAIN_ID_ETHEREUM),
+            mirror_chain_id(CHAIN_ID_HYPER_EVM),
+        ));
+    }
+}
+
+/// One chain section's wire id against the mirror rule.
+fn check_evm_chain_id(key: &str, evm_chain_id: u64, real: u64, issues: &mut Vec<String>) {
+    let want = mirror_chain_id(real);
+    if evm_chain_id != want {
+        issues.push(format!(
+            "{key}.evm_chain_id {evm_chain_id} breaks the mirror rule: a mirror of chain {real} \
+             answers {want} (900_000_000 + {real}), never the real id"
+        ));
+    }
+}
+
 fn require_path(path: &std::path::Path, field: &str, issues: &mut Vec<String>) {
     if path.as_os_str().is_empty() {
         issues.push(format!("{field} must not be empty"));

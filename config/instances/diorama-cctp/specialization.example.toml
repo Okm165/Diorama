@@ -17,11 +17,11 @@
 [endpoints.t_rpc]
 # T lives in the mirror's namespace; the bridge reaches it cross-namespace.
 http = ["http://anvil-t.diorama-mainnet.svc.cluster.local:8545"]
-chain_id = 1
+chain_id = 900000001
 
 [endpoints.anvil]
 http = ["http://anvil-v.diorama-venue.svc.cluster.local:8545"]
-chain_id = 999
+chain_id = 900000999
 
 [services.cctp_bridge]
 # The state root on the bridge pod's own PVC, and the funded relay wallet's
@@ -32,7 +32,7 @@ relay_key = "0x5959595959595959595959595959595959595959595959595959595959595959"
 [[services.cctp_bridge.chains]]
 id = "ethereum"
 family = "ethereum"
-chain_id = 1
+chain_id = 900000001
 domain = 0
 rpc_urls = "@t_rpc"
 usdc = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
@@ -52,7 +52,7 @@ token_minter = "0xfd78EE919681417d192449715b2594ab58f5D002"
 [[services.cctp_bridge.chains]]
 id = "hyperevm"
 family = "hyperliquid"
-chain_id = 999
+chain_id = 900000999
 domain = 19
 rpc_urls = "@anvil"
 usdc = "0xb88339CB7199b77E23DB6E890353E22632Ba630f"

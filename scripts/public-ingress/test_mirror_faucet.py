@@ -30,9 +30,17 @@ class AmountsTest(unittest.TestCase):
         config = tomllib.loads((ROOT / "config" / "faucet.toml").read_text())
         chains = [faucet.Chain(raw, 1.0) for raw in config["chains"]]
         self.assertEqual([chain.chain_id for chain in chains], [1, 999])
+        self.assertEqual([chain.evm_chain_id for chain in chains], [900_000_001, 900_000_999])
         for chain in chains:
             self.assertTrue(any(token["symbol"] == "USDC" for token in chain.tokens), chain.chain_id)
             self.assertGreater(chain.native["target"], 0)
+
+
+    def test_a_wire_id_off_the_mirror_rule_is_refused(self) -> None:
+        config = tomllib.loads((ROOT / "config" / "faucet.toml").read_text())
+        raw = dict(config["chains"][0], evm_chain_id=1)
+        with self.assertRaises(ValueError):
+            faucet.Chain(raw, 1.0)
 
 
 class LimiterTest(unittest.TestCase):

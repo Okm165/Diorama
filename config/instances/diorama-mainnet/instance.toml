@@ -15,6 +15,12 @@ project = "specialization"
 
 [chains.l1]
 kind = "ethereum"
+# The id this mirror answers on the wire (`eth_chainId`, EIP-155, EIP-712
+# domains): the mirror rule's 900_000_000 + 1, checked by the loader. The
+# real id (1) stays the protocol's name for the chain everywhere else; only the
+# wire changes, so nothing signed here is valid on the chain it mirrors. The
+# anvil pod reads this line (`--chain-id`) and refuses to start without it.
+evm_chain_id = 900000001
 # The read pool: the first entry is the anvil fork source and the
 # `/admin/epoch` re-pin target; the engine fans out over the whole group.
 source_urls = "@evm"

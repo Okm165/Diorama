@@ -1,4 +1,5 @@
-# anvil-v - the Venue Mirror's devnet chain (V, chain-id 999).
+# anvil-v - the Venue Mirror's devnet chain (V: forks chain 999 and answers
+# the mirror id 900000999, read from the mounted instance.toml).
 #
 # A fork-mode anvil over the public HyperEVM RPC. There is no follow machinery
 # and no fork offset (unlike T): the source is archive-deep (measured: >=5M
@@ -113,6 +114,12 @@ spec:
               # attempts over fork_url and its fallbacks; fork-source.yaml says
               # why anvil must not talk to a source directly).
               EVM_FORK_URL=http://fork-source:8544
+              # The wire id (`[chains.venue] evm_chain_id`, the mirror rule's
+              # 900000999): a read of the mounted instance file. No default: an
+              # anvil that answered chain 999 would make every transaction and
+              # signature on it valid on HyperEVM.
+              EVM_CHAIN_ID=$(sed -n 's/^evm_chain_id[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' /etc/mirror/instance.toml | head -n1 | tr -d '_')
+              [ -n "$EVM_CHAIN_ID" ] || { echo "ERROR: evm_chain_id missing from /etc/mirror/instance.toml [chains.venue]"; exit 1; }
               # An explicit pin keeps the epoch across a source change. Without
               # it, re-resolve on *every container start* (k8s restarts only the
               # container on OOM): a fresh base is an epoch, and the driver
@@ -131,7 +138,7 @@ spec:
                   echo "fork source unreachable; keeping persisted pin $PIN" >&2
                 fi
               fi
-              echo "anvil-v: fork-url=$EVM_FORK_URL pin=$PIN"
+              echo "anvil-v: fork-url=$EVM_FORK_URL pin=$PIN chain-id=$EVM_CHAIN_ID"
               # The forwarder first: anvil reads the fork block from it at start
               # and exits if it is not there yet (both come up together on an
               # apply), which would be a restart for no reason.
@@ -274,7 +281,7 @@ spec:
                 --host 0.0.0.0 --port 8545 \
                 --fork-url "$EVM_FORK_URL" \
                 --fork-block-number "$PIN" \
-                --chain-id 999 \
+                --chain-id "$EVM_CHAIN_ID" \
                 --hardfork cancun \
                 --gas-limit 300000000 \
                 --code-size-limit 99999 \

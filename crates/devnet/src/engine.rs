@@ -388,18 +388,28 @@ pub fn config_declared_capabilities(
     out
 }
 
+/// The boot's two chain identities, which are different numbers: the devnet
+/// chain answers its wire id (`target`, the instance's `evm_chain_id`, the
+/// mirror rule's `900_000_000 + N`), while the source it follows is the real
+/// chain N (`source`, a code fact).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainIds {
+    pub target: u64,
+    pub source: u64,
+}
+
 pub async fn boot_prefix<E: Engine>(
     ctx: &E,
     anvil: &'static str,
-    chain_id: u64,
+    ids: ChainIds,
     wait: std::time::Duration,
     source_what: &str,
 ) -> crate::Result<(), E::Error> {
-    assert_chain(ctx, anvil, chain_id, wait).await?;
+    assert_chain(ctx, anvil, ids.target, wait).await?;
     // The target assert above is not enough: a wrong-chain *source* endpoint
     // would answer every read with the wrong state. Assert the whole pool
     // before the first window is composed.
-    ctx.source_rpc().verify_chain(chain_id).await?;
+    ctx.source_rpc().verify_chain(ids.source).await?;
     let declared = ctx.mirror().follow_source().capabilities();
     // The config↔profile cross-check, in the operationally meaningful
     // direction: every capability the composer *needs* must be claimed by at

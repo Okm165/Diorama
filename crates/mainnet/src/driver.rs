@@ -1,6 +1,7 @@
 //! The applier driver: T's lifecycle from boot to the steady state.
 //!
-//! T is a fork-mode anvil (chain id 1). The driver's jobs: the boot asserts
+//! T is a fork-mode anvil forking chain 1 and answering its own wire id
+//! (`[chains.l1] evm_chain_id`, the mirror rule's 900000001). The driver's jobs: the boot asserts
 //! (wait, the chain identity, the epoch anchor, the capability audit), the
 //! devnet applier loop (one T block per applied parent block), the shadow
 //! scanner, the source-sync supervisor, and the on-demand probe run. The
@@ -18,8 +19,9 @@ use diorama_devnet::state::{self, ChainCursor};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Ethereum mainnet: what both anvils must fork (a code fact).
-const MAINNET_CHAIN_ID: u64 = 1;
+/// Ethereum mainnet: the chain T forks and the source pool must serve (a code
+/// fact). T itself answers `[chains.l1] evm_chain_id`.
+const MAINNET_CHAIN_ID: u64 = diorama_config::CHAIN_ID_ETHEREUM;
 
 /// T's name in every fault it raises (one spelling; the venue's is `anvil-v`).
 const ANVIL: &str = "anvil-t";
@@ -34,7 +36,10 @@ pub(crate) async fn boot(ctx: &Ctx) -> Result<()> {
     diorama_devnet::engine::boot_prefix(
         ctx,
         ANVIL,
-        MAINNET_CHAIN_ID,
+        diorama_devnet::engine::ChainIds {
+            target: ctx.l1.evm_chain_id,
+            source: MAINNET_CHAIN_ID,
+        },
         Duration::from_secs(ctx.engine.boot_timeout_secs),
         "chain-1 evm",
     )

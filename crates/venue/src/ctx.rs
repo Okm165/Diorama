@@ -30,7 +30,11 @@ pub struct Ctx {
     /// `[services.engine]` section the mainnet engine carries, read for this
     /// profile's fields.
     pub(crate) engine: EngineSection,
-    /// The target chain's client (the local devnet, chain id 999).
+    /// The id V answers on the wire (`[chains.venue] evm_chain_id`, the mirror
+    /// rule's 900000999): the boot and post-reset chain asserts pin it. The
+    /// source V forks is still chain 999.
+    pub(crate) evm_chain_id: u64,
+    /// The target chain's client (the local devnet, forking chain 999).
     pub(crate) target_rpc: Arc<Rpc>,
     /// The fork source V derives from (the unshadow re-sync truth at the pin).
     pub(crate) source_rpc: Arc<Rpc>,
@@ -95,7 +99,8 @@ impl Ctx {
                     .collect()
             })
             .unwrap_or_default();
-        let (_chain, engine) = cfg.take_venue()?;
+        let (chain, engine) = cfg.take_venue()?;
+        let evm_chain_id = chain.evm_chain_id;
         let feeds = crate::feeds::NamedFeeds::new(&engine, prints);
         let plane = Plane::from_engine(&engine)?;
         let drift = Drift::from_engine(&engine)?;
@@ -117,6 +122,7 @@ impl Ctx {
         );
         Ok(Self {
             engine,
+            evm_chain_id,
             target_rpc,
             source_rpc,
             pin: wiring.pin,

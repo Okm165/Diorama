@@ -3,7 +3,7 @@ Description=Public method-allowlist RPC for the chain 1 mirror (127.0.0.1:31556 
 After=network-online.target anvil-t-portforward.service
 
 [Service]
-ExecStart=/usr/bin/python3 -I %h/workshop/daloc/Diorama/scripts/public-rpc-guard.py --listen 127.0.0.1:31556 --upstream http://127.0.0.1:31546 --allow-chain-id 1
+ExecStart=/usr/bin/python3 -I %h/workshop/daloc/Diorama/scripts/public-rpc-guard.py --listen 127.0.0.1:31556 --upstream http://127.0.0.1:31546 --allow-chain-id 900000001
 Restart=always
 RestartSec=3
 

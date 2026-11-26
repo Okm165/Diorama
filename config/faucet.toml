@@ -17,6 +17,7 @@ global_per_hour = 120             # drips across all callers per hour
 
 [[chains]]
 chain_id = 1
+evm_chain_id = 900000001   # what anvil-t answers (the mirror rule: 900_000_000 + 1)
 name = "Ethereum mirror"
 rpc = "http://127.0.0.1:31546"    # raw anvil-t (loopback forward), never the public guard
 engine = "http://127.0.0.1:31581" # diorama-mainnet engine admin (loopback forward)
@@ -31,6 +32,7 @@ tokens = [
 
 [[chains]]
 chain_id = 999
+evm_chain_id = 900000999   # what anvil-v answers (900_000_000 + 999)
 name = "HyperEVM mirror"
 rpc = "http://127.0.0.1:31545"    # raw anvil-v (loopback forward)
 engine = "http://127.0.0.1:31582" # diorama-venue engine admin (loopback forward)

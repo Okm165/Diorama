@@ -37,11 +37,15 @@ impl std::fmt::Display for Domain {
 pub const DOMAIN_ETHEREUM: Domain = Domain(0);
 /// HyperEVM's CCTP domain (`MT.localDomain()` = 19 on V, measured).
 pub const DOMAIN_HYPER_EVM: Domain = Domain(19);
-/// T forks Ethereum mainnet: chain id 1 (the measured numeric pin; the
-/// official `ChainId` wraps it at the struct boundary).
-pub(crate) const CHAIN_ID_ETHEREUM: u64 = 1;
-/// V forks HyperEVM: chain id 999.
-pub(crate) const CHAIN_ID_HYPER_EVM: u64 = 999;
+/// T forks Ethereum mainnet (chain 1) and answers the mirror id 900000001 on
+/// the wire (the mirror rule, `diorama_config::mirror_chain_id`): the id the
+/// legacy pair's boot assert pins. The official `ChainId` wraps it at the
+/// struct boundary.
+pub(crate) const CHAIN_ID_ETHEREUM: u64 =
+    diorama_config::mirror_chain_id(diorama_config::CHAIN_ID_ETHEREUM);
+/// V forks HyperEVM (chain 999) and answers the mirror id 900000999.
+pub(crate) const CHAIN_ID_HYPER_EVM: u64 =
+    diorama_config::mirror_chain_id(diorama_config::CHAIN_ID_HYPER_EVM);
 
 /// `TOKEN_MESSENGER_MIN_FINALITY_THRESHOLD` (FinalityThresholds.sol): the
 /// messenger accepts the unfinalized path only at ≥ 500. The bridge's own lane
@@ -382,8 +386,8 @@ mod tests {
     fn domains_and_addresses_are_the_measured_ones() {
         assert_eq!(DOMAIN_ETHEREUM, Domain(0));
         assert_eq!(DOMAIN_HYPER_EVM, Domain(19));
-        assert_eq!(CHAIN_ID_ETHEREUM, 1);
-        assert_eq!(CHAIN_ID_HYPER_EVM, 999);
+        assert_eq!(CHAIN_ID_ETHEREUM, 900_000_001);
+        assert_eq!(CHAIN_ID_HYPER_EVM, 900_000_999);
         assert_eq!(FINALITY_THRESHOLD_MIN, 500);
         assert_eq!(FINALITY_THRESHOLD_CONFIRMED, 1000);
         assert_eq!(FINALITY_THRESHOLD_FINALIZED, 2000);

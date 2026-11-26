@@ -15,6 +15,12 @@ project = "specialization"
 
 [chains.venue]
 kind = "hyperliquid"
+# The id this mirror answers on the wire (`eth_chainId`, EIP-155, EIP-712
+# domains): the mirror rule's 900_000_000 + 999, checked by the loader. The
+# real id (999) stays the protocol's name for the chain everywhere else; only the
+# wire changes, so nothing signed here is valid on the chain it mirrors. The
+# anvil pod reads this line (`--chain-id`) and refuses to start without it.
+evm_chain_id = 900000999
 # The EVM read pool (random healthy start, fail over, cool a failed endpoint
 # down). The market plane's REST and WS pools ride the same policy.
 source_urls = "@evm"
