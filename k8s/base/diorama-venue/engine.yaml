@@ -66,13 +66,39 @@ spec:
             # the Service. `/healthz` is the diagnostic state report (200 ok,
             # 503 halted/gap-paused); probing it here took the engine out of
             # rotation for the whole catch-up and starved its admin consumers.
+            #
+            # Readiness asks "does it answer promptly now". `/livez` returns a
+            # constant and waits on nothing. Measured 2026-11-26 under build
+            # load (load average 28-58 on 64 cores, io pressure `full` up to
+            # 15 %): a process that keeps its disk writes off the runtime's
+            # workers answered every one of 16,800 requests within 27 ms (the
+            # fork sources and the fixed save path), so the kubelet's smallest
+            # timeout, 1 s, is 37 times the worst case. Three misses in a row
+            # (30 s) take the pod out of its Service.
             httpGet: { path: /livez, port: 8080 }
             initialDelaySeconds: 5
             periodSeconds: 10
+            timeoutSeconds: 1
+            failureThreshold: 3
           livenessProbe:
+            # Liveness asks "is it dead", and a restart is an outage (this
+            # engine composes chain 999's blocks): the timeout is the whole
+            # period, so a probe fails only when the process gave no answer at
+            # all before the next probe was due, and three such periods in a row
+            # (90 s) restart it. A slow answer is an answer. The default 1 s
+            # timeout made three slow answers, 30 s apart, a death sentence: on
+            # 2026-11-26 13:56:21Z it restarted the mainnet engine while it was
+            # applying blocks (48 liveness misses in 3.5 h; every answer slower
+            # than 1 s was a runtime worker waiting on an fsync, for up to 12.3
+            # s when measured; fixed at the source in
+            # `diorama_config::boot::off_worker`). This engine missed 49
+            # liveness probes in the same hours and was never more than two
+            # misses from the same restart.
             httpGet: { path: /livez, port: 8080 }
             initialDelaySeconds: 30
             periodSeconds: 30
+            timeoutSeconds: 30
+            failureThreshold: 3
           resources:
             # No CPU limit (the follow's passes are latency-sensitive).
             # Measured 2026-10-31 (60 s sample): ~1-2m CPU, 8-10 MiB RSS. The
