@@ -26,9 +26,31 @@ client per hour, 120 per hour globally; contract addresses are refused (a drip
 must not move a vault's or a pool's accounting). Every drip is journaled in
 `~/.local/state/diorama-mirror-faucet/drips.jsonl`.
 
-It calls the raw anvil forwards (31546/31545) and the two engines' admin APIs
-through its own loopback forwards (`diorama-engine-{mainnet,venue}-portforward`,
-31581/31582). The consumer's gateway advertises its URL as
+It reaches both anvils and both engines through the Kubernetes API server's
+Service proxy (`diorama-mirror-kube-proxy.service`, `127.0.0.1:31583`), filtered
+to exactly the anvil JSON-RPC root, the engine's `POST /admin/deal` and
+`GET /livez`; every other API path answers 403. The API server resolves the
+Service's endpoints per request, so a harness epoch that replaces the pods does
+not strand it. It used `kubectl port-forward`s before: a port-forward is pinned
+to the pod it resolved at start, keeps listening after that pod is replaced, and
+fails the next connection before it exits. After the 2026-11-26 epoch, the first
+drip lost every ERC-20 that way, while `/health`, which probed only the nodes,
+reported healthy.
+
+The cooldown applies within one chain history. Each ledger entry records the
+history it was dripped in, as `<chain>:<fork pin>:<hash of pin+1>` for every
+mirror. A harness epoch re-mines the heights above the pin with new hashes, even
+at the same pin, so a tester whose balances the epoch wiped can drip again at
+once. A same-pin restart keeps the hashes and the balances, so the cooldown
+holds across it.
+
+A drip either completes or is not charged. If any asset fails, the address's
+cooldown is released, and the 502 body carries `failed` (one line per asset) and
+a `message` telling the tester to retry. The log line is a WARNING
+(`drip INCOMPLETE`). `GET /faucet/health` probes both upstreams per chain, `rpc`
+and `engine`, and answers 503 if either is down.
+
+The consumer's gateway advertises the faucet URL as
 `deployment.mirror_faucet_url` on `GET /v1/config`, on a mirror deployment only.
 
 ## Install
@@ -37,7 +59,7 @@ through its own loopback forwards (`diorama-engine-{mainnet,venue}-portforward`,
 cp scripts/public-ingress/*.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now diorama-public-rpc-mainnet diorama-public-rpc-venue \
-  diorama-engine-mainnet-portforward diorama-engine-venue-portforward diorama-mirror-faucet
+  diorama-mirror-kube-proxy diorama-mirror-faucet
 ```
 
 The Funnel target is changed in place, keeping the node identity:

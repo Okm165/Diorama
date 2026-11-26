@@ -21,8 +21,18 @@ HTTP (loopback; the venue Funnel serves it under ``/faucet``)::
 Wallets only: an address with code on any mirror chain is refused, so a drip
 cannot move a vault's or a pool's accounting.
 
-Mirror only: the raw anvil RPCs and the engine admin ports it calls exist only
-on the harness.
+A drip is complete or it is not charged: when any asset fails, the address's
+cooldown is released (a retry only tops up what is still below target, so it
+cannot over-deal), the response is 502 with a ``failed`` list and a
+``message`` a person can act on, and the failure is logged at WARNING.
+
+Mirror only: the raw anvil RPCs and the engine admin routes it calls exist only
+on the harness. It reaches both through the Kubernetes API server's Service
+proxy (``diorama-mirror-kube-proxy.service``, path-filtered to exactly these
+routes), which resolves the Service's endpoints per request. A ``kubectl
+port-forward`` is pinned to the one pod it resolved at start and keeps
+listening after a harness epoch replaces that pod, so the first drip after an
+epoch failed against it (2026-11-26 10:54Z).
 """
 
 from __future__ import annotations
@@ -122,6 +132,13 @@ class Chain:
         if got != self.evm_chain_id:
             raise RuntimeError(f"{self.rpc} answers chain id {got}, configured {self.evm_chain_id} (chain {self.chain_id})")
 
+    def check_engine(self) -> None:
+        """The deal path is up: the engine answers `/livez` through the same base URL `/admin/deal` uses."""
+        with urllib.request.urlopen(f"{self.engine}/livez", timeout=self.timeout) as response:
+            body = response.read(64).decode(errors="replace").strip()
+        if response.status != 200:
+            raise RuntimeError(f"engine /livez answered {response.status}: {body}")
+
     def is_contract(self, who: str) -> bool:
         """True for an address with code. An EIP-7702 delegated EOA (`0xef0100…`) is still an EOA."""
         code = (self.rpc_call("eth_getCode", [who, "latest"]) or "0x").lower()
@@ -173,6 +190,21 @@ class Chain:
             results.append(result)
         return results
 
+    def history_id(self) -> str:
+        """Which history this node serves: ``<chain>:<fork pin>:<hash of pin+1>``.
+
+        A harness epoch starts a new history, even at the same pin: it clears the
+        state file and re-forks, and the heights above the pin are re-mined with
+        different hashes (Diorama `k8s/base/diorama-mainnet/anvil-t.yaml`, measured
+        2026-11-23). A same-pin restart restores the state file, so the hashes and
+        every dealt balance stay. Before the first block above the pin there is no
+        hash yet; the id then names the pin alone.
+        """
+        info = self.rpc_call("anvil_nodeInfo", [])
+        pin = int(info["forkConfig"]["forkBlockNumber"])
+        block = self.rpc_call("eth_getBlockByNumber", [hex(pin + 1), False])
+        return f"{self.chain_id}:{pin}:{block['hash'] if block else 'none'}"
+
     def describe(self) -> dict[str, Any]:
         return {
             "chain_id": self.chain_id,
@@ -184,7 +216,14 @@ class Chain:
 
 
 class Limiter:
-    """Per-address cooldown (persisted), per-client and global hourly windows."""
+    """Per-address cooldown (persisted, per chain history), per-client and global hourly windows.
+
+    The cooldown exists so a drip does not refill what a tester spent. A harness
+    epoch wipes every balance, so a drip from an earlier history does not hold
+    the address: each ledger entry records the history it was dripped in, and only
+    an entry of the current history is enforced. An entry without one (the ledger
+    format before 2026-11-26) cannot be placed in a history and is not enforced.
+    """
 
     def __init__(self, ledger_path: Path, cooldown: int, per_client: int, global_cap: int) -> None:
         self.ledger_path = ledger_path
@@ -195,7 +234,7 @@ class Limiter:
         self.clients: dict[str, deque[float]] = {}
         self.global_window: deque[float] = deque()
         try:
-            self.ledger: dict[str, float] = json.loads(ledger_path.read_text())
+            self.ledger: dict[str, Any] = json.loads(ledger_path.read_text())
         except (FileNotFoundError, json.JSONDecodeError):
             self.ledger = {}
 
@@ -204,11 +243,12 @@ class Limiter:
         tmp.write_text(json.dumps(self.ledger))
         os.replace(tmp, self.ledger_path)
 
-    def admit(self, address: str, client: str) -> tuple[bool, str, int]:
+    def admit(self, address: str, client: str, history: str) -> tuple[bool, str, int]:
         """`(admitted, reason, retry_after_seconds)`; reserves the slot when admitted."""
         now = time.time()
         with self.lock:
-            last = self.ledger.get(address)
+            entry = self.ledger.get(address)
+            last = entry.get("at") if isinstance(entry, dict) and entry.get("history") == history else None
             if last is not None and now - last < self.cooldown:
                 wait = int(self.cooldown - (now - last)) + 1
                 return False, "address_cooldown", wait
@@ -222,7 +262,7 @@ class Limiter:
                 return False, "client_rate", int(3600 - (now - client_window[0])) + 1
             self.global_window.append(now)
             client_window.append(now)
-            self.ledger[address] = now
+            self.ledger[address] = {"at": now, "history": history}
             self._save()
             return True, "", 0
 
@@ -296,13 +336,17 @@ class Handler(BaseHTTPRequestHandler):
                 },
             )
         elif route == "/health":
+            # Both upstreams a drip needs: the node (gas, balances) and the
+            # engine (ERC-20 deals). A node-only probe reported healthy through
+            # the 2026-11-26 outage in which every ERC-20 deal was refused.
             status = []
             for chain in srv.chains:
-                try:
-                    chain.check_identity()
-                    status.append({"chain_id": chain.chain_id, "ok": True})
-                except Exception as error:  # noqa: BLE001
-                    status.append({"chain_id": chain.chain_id, "ok": False, "error": str(error)[:200]})
+                for upstream, check in (("rpc", chain.check_identity), ("engine", chain.check_engine)):
+                    try:
+                        check()
+                        status.append({"chain_id": chain.chain_id, "upstream": upstream, "ok": True})
+                    except Exception as error:  # noqa: BLE001
+                        status.append({"chain_id": chain.chain_id, "upstream": upstream, "ok": False, "error": str(error)[:200]})
             ok = all(item["ok"] for item in status)
             self._send(200 if ok else 503, {"ok": ok, "chains": status})
         else:
@@ -341,7 +385,12 @@ class Handler(BaseHTTPRequestHandler):
         if contract_on:
             self._send(400, {"ok": False, "error": "address_is_contract", "chain_ids": contract_on})
             return
-        admitted, reason, retry_after = srv.limiter.admit(address, client)
+        try:
+            history = ",".join(chain.history_id() for chain in srv.chains)
+        except Exception as error:  # noqa: BLE001
+            self._send(503, {"ok": False, "error": f"mirror unavailable: {str(error)[:200]}"})
+            return
+        admitted, reason, retry_after = srv.limiter.admit(address, client, history)
         if not admitted:
             LOG.info("refused client=%s address=%s reason=%s retry_after=%s", client, address, reason, retry_after)
             self._send(
@@ -354,15 +403,37 @@ class Handler(BaseHTTPRequestHandler):
             results = []
             for chain in srv.chains:
                 results.extend(chain.top_up(address))
-        ok = all(item["ok"] for item in results)
-        if not any(item["ok"] for item in results):
+        payload = drip_outcome(address, results)
+        if not payload["ok"]:
+            # An incomplete drip is not charged: the address may retry at once.
+            # A retry tops up only what is still below target, so it cannot
+            # over-deal; holding the cooldown would leave the tester without
+            # the failed assets for six hours (0xb99a…, 2026-11-26 10:54Z).
             srv.limiter.release(address)
-        record = {"at": now_iso(), "client": client, "address": address, "ok": ok, "results": results}
+        record = {"at": now_iso(), "client": client, "address": address, "ok": payload["ok"], "results": results}
         with srv.journal_lock, open(srv.journal, "a", encoding="utf-8") as journal:
             journal.write(json.dumps(record) + "\n")
-        LOG.info("drip client=%s address=%s ok=%s dealt=%s", client, address, ok,
-                 sum(1 for item in results if item.get("action") == "dealt"))
-        self._send(200 if ok else 502, {"ok": ok, "address": address, "results": results})
+        dealt = sum(1 for item in results if item.get("action") == "dealt")
+        if payload["ok"]:
+            LOG.info("drip client=%s address=%s ok=True dealt=%s", client, address, dealt)
+        else:
+            LOG.warning("drip INCOMPLETE client=%s address=%s dealt=%s failed=%s", client, address, dealt, payload["failed"])
+        self._send(200 if payload["ok"] else 502, payload)
+
+
+def drip_outcome(address: str, results: list[dict[str, Any]]) -> dict[str, Any]:
+    """The drip's response body: per-asset results plus, when any asset failed,
+    the failed assets by name and what the tester should do."""
+    failed = [f"chain {item['chain_id']} {item['symbol']}: {item.get('error', 'failed')}" for item in results if not item["ok"]]
+    payload: dict[str, Any] = {"ok": not failed, "address": address, "results": results}
+    if failed:
+        payload["failed"] = failed
+        payload["message"] = (
+            f"{len(failed)} of {len(results)} assets were not funded. Your address was not charged a cooldown: "
+            "retry the same request (assets already at target are left alone). "
+            "If it keeps failing, report it with this response; GET <faucet>/health shows which upstream is down."
+        )
+    return payload
 
 
 def main() -> int:
