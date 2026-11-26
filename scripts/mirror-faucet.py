@@ -391,6 +391,25 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as error:  # noqa: BLE001
             self._send(503, {"ok": False, "error": f"mirror unavailable: {str(error)[:200]}"})
             return
+        # Every chain's engine, before anything is dealt and before the
+        # address is charged: with one engine down, a drip dealt the other
+        # chain and answered `ok: false` for this one (2026-11-26 16:13Z: six
+        # drips in the minute the venue engine's pod was being replaced, each
+        # with chain 1 dealt and chain 999 refused by the Service proxy).
+        down = engines_down(srv.chains)
+        if down:
+            LOG.warning("drip not started client=%s address=%s engines down=%s", client, address, down)
+            self._send(
+                503,
+                {
+                    "ok": False,
+                    "error": "mirror_restarting",
+                    "message": "Nothing was dealt and the address was not charged. A mirror engine is not answering "
+                    "(it is usually restarting); retry shortly.",
+                    "chains": down,
+                },
+            )
+            return
         admitted, reason, retry_after = srv.limiter.admit(address, client, history)
         if not admitted:
             LOG.info("refused client=%s address=%s reason=%s retry_after=%s", client, address, reason, retry_after)
@@ -418,6 +437,27 @@ class Handler(BaseHTTPRequestHandler):
         else:
             LOG.warning("drip INCOMPLETE client=%s address=%s dealt=%s failed=%s", client, address, dealt, payload["failed"])
         self._send(200 if payload["ok"] else 502, payload)
+
+
+def engines_down(chains: list[Any]) -> list[dict[str, Any]]:
+    """The chains whose engine does not answer, each with why; empty when every deal path is up.
+
+    Asked of all chains at once, through the same base URL `/admin/deal` uses,
+    so the answer is whether a deal sent now would be routed: a Service with
+    no ready pod answers 503 here exactly as it would to the deal. A drip
+    starts only when the list is empty. An engine that goes away after this
+    check still fails its own assets, and that drip is released as before.
+    """
+
+    def check(chain: Any) -> dict[str, Any] | None:
+        try:
+            chain.check_engine()
+        except Exception as error:  # noqa: BLE001 - any fault means the deal path is not up
+            return {"chain_id": chain.chain_id, "error": str(error)[:200]}
+        return None
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(chains)) as pool:
+        return [fault for fault in pool.map(check, chains) if fault is not None]
 
 
 def top_up_all(chains: list[Any], address: str) -> list[dict[str, Any]]:

@@ -95,6 +95,12 @@ at the same pin, so a tester whose balances the epoch wiped can drip again at
 once. A same-pin restart keeps the hashes and the balances, so the cooldown
 holds across it.
 
+A drip starts only when every chain's engine answers. With one down (a pod
+being replaced), the answer is 503 `mirror_restarting`: nothing is dealt on any
+chain and the address is not charged, so the retry is a whole drip. Before
+this check a drip dealt the chain that was up and answered `ok: false` for the
+other.
+
 A drip either completes or is not charged. If any asset fails, the address's
 cooldown is released, and the 502 body carries `failed` (one line per asset) and
 a `message` telling the tester to retry. The log line is a WARNING

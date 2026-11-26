@@ -84,6 +84,81 @@ class TopUpAllTest(unittest.TestCase):
         self.assertLess(elapsed, 0.8)
 
 
+class EngineDownTest(unittest.TestCase):
+    """A drip with an engine down: nothing is dealt on any chain, nothing is charged, the answer is 503."""
+
+    class Chain:
+        def __init__(self, chain_id: int, engine_up: bool, dealt: list) -> None:
+            self.chain_id, self.engine_up, self.dealt = chain_id, engine_up, dealt
+
+        def is_contract(self, who: str) -> bool:
+            return False
+
+        def history_id(self) -> str:
+            return f"{self.chain_id}:1:0xabc"
+
+        def check_engine(self) -> None:
+            if not self.engine_up:
+                raise RuntimeError("HTTP Error 503: Service Unavailable")
+
+        def top_up(self, who: str) -> list[dict]:
+            self.dealt.append(self.chain_id)
+            return [{"chain_id": self.chain_id, "symbol": "USDC", "token": "0x1", "target": 1, "action": "dealt", "ok": True}]
+
+    def serve(self, venue_engine_up: bool):
+        import http.client
+        import json
+        import threading
+
+        state = pathlib.Path(tempfile.mkdtemp())
+        dealt: list = []
+        server = faucet.FaucetServer(("127.0.0.1", 0), faucet.Handler)
+        server.chains = [self.Chain(1, True, dealt), self.Chain(999, venue_engine_up, dealt)]
+        server.limiter = faucet.Limiter(state / "ledger.json", 21600, 6, 120)
+        server.drip_lock = threading.Lock()
+        server.journal_lock = threading.Lock()
+        server.journal = state / "drips.jsonl"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        def drip(address: str):
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+            self.addCleanup(connection.close)
+            connection.request("POST", "/drip", json.dumps({"address": address}), {"content-type": "application/json"})
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+
+        return server, dealt, drip
+
+    def test_nothing_is_dealt_or_charged_while_an_engine_is_down_and_the_retry_completes(self) -> None:
+        address = "0x" + "a1" * 20
+        server, dealt, drip = self.serve(venue_engine_up=False)
+        status, body = drip(address)
+        self.assertEqual(status, 503)
+        self.assertEqual(body["error"], "mirror_restarting")
+        self.assertEqual([chain["chain_id"] for chain in body["chains"]], [999])
+        self.assertIn("Nothing was dealt", body["message"])
+        # Chain 1's engine was up, and it was not dealt either.
+        self.assertEqual(dealt, [])
+        self.assertFalse(server.journal.exists())
+        # Not charged: the same address drips as soon as the engine is back.
+        server.chains[1].engine_up = True
+        status, body = drip(address)
+        self.assertEqual(status, 200, body)
+        self.assertTrue(body["ok"])
+        self.assertEqual(sorted(dealt), [1, 999])
+        # And now it is charged.
+        status, body = drip(address)
+        self.assertEqual(status, 429)
+
+    def test_engines_down_names_each_chain_that_does_not_answer(self) -> None:
+        chains = [self.Chain(1, False, []), self.Chain(999, True, [])]
+        self.assertEqual(faucet.engines_down(chains), [{"chain_id": 1, "error": "HTTP Error 503: Service Unavailable"}])
+        chains[0].engine_up = True
+        self.assertEqual(faucet.engines_down(chains), [])
+
+
 class LimiterTest(unittest.TestCase):
     def limiter(self, **kw: int):
         tmp = tempfile.mkdtemp()
