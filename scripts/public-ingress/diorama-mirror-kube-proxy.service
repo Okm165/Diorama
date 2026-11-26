@@ -1,5 +1,5 @@
 [Unit]
-Description=Path-filtered Kubernetes API Service proxy for the mirror faucet (127.0.0.1:31583 -> anvil JSON-RPC root, engine /admin/deal and /livez)
+Description=Path-filtered Kubernetes API Service proxy for the mirror faucet (127.0.0.1:31583 -> anvil JSON-RPC root, engine /admin/deal, /admin/deals and /livez)
 # Why not `kubectl port-forward`: a port-forward resolves a Service to one pod at
 # start and stays bound to it; after a harness epoch replaces the pod it keeps
 # listening, refuses the next connection and only then exits. The API server's
@@ -10,7 +10,7 @@ Description=Path-filtered Kubernetes API Service proxy for the mirror faucet (12
 After=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/kubectl proxy --address 127.0.0.1 --port 31583 --accept-hosts "^127\\.0\\.0\\.1$$" --accept-paths "^/api/v1/namespaces/diorama-(mainnet|venue)/services/(engine:8080/proxy/(admin/deal|livez)|anvil-[tv]:8545/proxy/?)$$"
+ExecStart=/usr/local/bin/kubectl proxy --address 127.0.0.1 --port 31583 --accept-hosts "^127\\.0\\.0\\.1$$" --accept-paths "^/api/v1/namespaces/diorama-(mainnet|venue)/services/(engine:8080/proxy/(admin/deals?|livez)|anvil-[tv]:8545/proxy/?)$$"
 Restart=always
 RestartSec=2
 Environment=KUBECONFIG=%h/.kube/config

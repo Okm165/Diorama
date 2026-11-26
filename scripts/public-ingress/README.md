@@ -8,7 +8,7 @@ must not reach.
 | chain 1 RPC (`mainnet-1`) | `127.0.0.1:31556` → `public-rpc-guard.py` → raw anvil-t `127.0.0.1:31546` | eth_* reads, `eth_sendRawTransaction`, net_*, web3_* | anvil_*, evm_*, hardhat_*, debug_*, `eth_accounts`, `eth_sendTransaction`, eth_sign* |
 | chain 999 RPC (`hyperliquid-1`) | `127.0.0.1:31555` → `public-rpc-guard.py` → raw anvil-v `127.0.0.1:31545` | same | same |
 | venue (`venue`) | `127.0.0.1:31090` → venue-sim info port 8090 | `/info`, `/exchange`, `/ws`, `/health` | the control port 8091 (`/control/*`, metrics) |
-| faucet (`venue` `/faucet`) | `127.0.0.1:31560` → `mirror-faucet.py` | `GET /faucet`, `POST /faucet/drip`, `GET /faucet/health` | engine admin beyond `/admin/deal`; any amount other than `config/faucet.toml` |
+| faucet (`venue` `/faucet`) | `127.0.0.1:31560` → `mirror-faucet.py` | `GET /faucet`, `POST /faucet/drip`, `GET /faucet/health` | engine admin beyond `/admin/deal` and `/admin/deals`; any amount other than `config/faucet.toml` |
 
 The raw anvil ports stay loopback-only and are what internal services and the
 operator use. A public surface must never target a raw anvil port: anvil keeps
@@ -39,8 +39,8 @@ must not move a vault's or a pool's accounting). Every drip is journaled in
 
 It reaches both anvils and both engines through the Kubernetes API server's
 Service proxy (`diorama-mirror-kube-proxy.service`, `127.0.0.1:31583`), filtered
-to exactly the anvil JSON-RPC root, the engine's `POST /admin/deal` and
-`GET /livez`; every other API path answers 403. The API server resolves the
+to exactly the anvil JSON-RPC root, the engine's `POST /admin/deal`,
+`POST /admin/deals` and `GET /livez`; every other API path answers 403. The API server resolves the
 Service's endpoints per request, so a harness epoch that replaces the pods does
 not strand it. It used `kubectl port-forward`s before: a port-forward is pinned
 to the pod it resolved at start, keeps listening after that pod is replaced, and
