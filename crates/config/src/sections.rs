@@ -229,10 +229,12 @@ pub struct VenueSimSection {
     /// the generic mirror; a project specialization supplies its set.
     #[serde(default)]
     pub markets: Vec<String>,
-    /// The mirrored **spot** pairs (`PURR/USDC`, `@1`, ...). Hyperliquid's spot
-    /// plane is symmetric with perps in the serving contract but has no funding
-    /// and settles into spot balances; these pairs get books and mids, and
-    /// their orders use asset ids `10000 + pair.index`. Empty = perp-only.
+    /// The mirrored **spot** pairs (`PURR/USDC`, `@1`, ...): the pairs whose
+    /// books are kept warm and whose marks gate readiness, as `markets` is for
+    /// perps. It is not the list of what can be traded or what `spotMeta`
+    /// serves: every pair the venue lists is both (its book is read on demand,
+    /// its orders use asset id `10000 + pair.index`). Empty = no spot book is
+    /// kept warm.
     #[serde(default)]
     pub spot_markets: Vec<String>,
     /// REST cache cadence (WS pushes are the primary freshness source; the

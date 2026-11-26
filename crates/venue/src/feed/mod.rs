@@ -1722,28 +1722,19 @@ impl MarketFeed {
         self.read().margin_meta.clone()
     }
 
-    /// The spot token registry (`None` until the first poll lands).
+    /// The spot registry, as the venue publishes it and as `spotMeta` serves it
+    /// (`None` until the first poll lands): every token and **every pair**.
+    ///
+    /// The universe was once narrowed to the deployment's `spot_markets`. That
+    /// predates the order lane: an order addresses any pair of this registry
+    /// (`10000 + pair.index`, [`Self::coin_of_asset`]) and `allMids`, `l2Book`
+    /// and `spotMetaAndAssetCtxs` answer for every one, so a client that read
+    /// the narrowed list could trade `@719` but not find it (measured
+    /// 2026-11-26: 8 pairs served, 357 traded). `spot_markets` is what it is
+    /// for the perps' `markets`: the pairs whose books are kept warm and whose
+    /// marks gate readiness, not the list of what exists.
     pub(crate) fn spot_meta(&self) -> Option<crate::wire::SpotMeta> {
         self.read().spot_meta.clone()
-    }
-
-    /// The served `spotMeta`: the registry's **tokens** verbatim (balances and
-    /// transfers name every token the venue holds) and the universe narrowed to
-    /// the mirrored pairs when the deployment configures a spot set. An empty
-    /// set serves the registry unchanged (the generic mirror).
-    pub(crate) fn served_spot_meta(&self) -> Option<crate::wire::SpotMeta> {
-        let meta = self.spot_meta()?;
-        if self.spot_markets.is_empty() {
-            return Some(meta);
-        }
-        Some(crate::wire::SpotMeta {
-            tokens: meta.tokens,
-            universe: meta
-                .universe
-                .into_iter()
-                .filter(|pair| self.spot_markets.contains(&pair.name))
-                .collect(),
-        })
     }
 
     /// Whether the market plane lists `coin` at all — a perp of any dex or a
@@ -2514,11 +2505,11 @@ mod tests {
         assert_eq!(feed.mark("@1"), None, "no mids value has landed for @1");
     }
 
-    /// The served registry narrows the **universe** to the mirrored pairs and
-    /// keeps every token: balances and transfers name tokens of pairs the
-    /// deployment does not trade.
+    /// `spotMeta` lists every pair an order can address, whether or not the
+    /// deployment keeps its book warm: the pair the order lane resolves from
+    /// an asset id is one a client can find by name.
     #[test]
-    fn served_spot_meta_lists_only_mirrored_pairs_and_keeps_tokens() {
+    fn spot_meta_lists_every_pair_the_order_lane_resolves() {
         let feed = MarketFeed::memory(vec!["BTC".into()]).with_spot_markets(vec!["PURR/USDC".into()]);
         feed.put_spot_meta(crate::wire::SpotMeta {
             tokens: vec![spot_token("PURR", 1), spot_token("USDC", 0), spot_token("HYPE", 2)],
@@ -2527,10 +2518,19 @@ mod tests {
                 crate::wire::SpotPair { tokens: [2, 0], name: "@1".into(), index: 1, is_canonical: false },
             ],
         });
-        let served = feed.served_spot_meta().expect("registry");
-        assert_eq!(served.universe.len(), 1);
-        assert_eq!(served.universe[0].name, "PURR/USDC");
-        assert_eq!(served.tokens.len(), 3, "tokens are the registry's, not the universe's");
+        let served = feed.spot_meta().expect("registry");
+        assert_eq!(
+            served.universe.iter().map(|pair| pair.name.as_str()).collect::<Vec<_>>(),
+            ["PURR/USDC", "@1"],
+            "the pair that is not in spot_markets is listed too"
+        );
+        assert_eq!(served.tokens.len(), 3);
+        for pair in &served.universe {
+            assert_eq!(feed.coin_of_asset(10_000 + pair.index).as_deref(), Some(pair.name.as_str()));
+        }
+        // The mirrored set still means what it meant: the books kept warm.
+        assert!(feed.book_coins().any(|coin| coin == "PURR/USDC"));
+        assert!(!feed.book_coins().any(|coin| coin == "@1"));
     }
 
     /// Resolution needs the upstream list *and* the dex's own meta; it never

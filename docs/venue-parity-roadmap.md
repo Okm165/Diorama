@@ -987,6 +987,11 @@ of cancelled rows until it is fixed.
   `unknown pair` at the order lane. This is a deliberate load/scope choice (the
   full ladder set is 354 books at a 5–8 s cadence), recorded so it is not
   mistaken for a venue defect. Adding a pair is a config row + feed entry.
+  *Superseded 2026-11-26:* the order lane has since come to resolve every
+  pair of the registry (its book is read on demand), so the narrowed
+  `spotMeta` hid pairs a client could trade (`@719`). `spotMeta` now serves
+  every pair, as `meta` serves every perp. The load choice stands where it
+  belongs: `spot_markets` is still the set of books kept warm.
 - **New listings fail closed for 21 h.** The seven `para:*` markets
   (`CAMBRICON, H100, HYPE2, INNOLIGHT, NAVER, PAPER, TENCENT`) were added ~4 h
   ago; GARCH needs 21 completed hourly marks, so the risk engine refuses to

@@ -146,7 +146,7 @@ pub async fn info(State(state): State<Arc<ApiState>>, body: Bytes) -> Result<Res
         InfoRequest::MarginTable { id } => margin_table(id, &state),
         InfoRequest::ExchangeStatus => Ok(exchange_status()),
         InfoRequest::SpotMeta => {
-            Ok(Json(state.feed.served_spot_meta().ok_or(Error::Warming)?).into_response())
+            Ok(Json(state.feed.spot_meta().ok_or(Error::Warming)?).into_response())
         }
         InfoRequest::AllMids { dex } => Ok(all_mids(&dex, &state)),
         InfoRequest::AllPerpMetas => all_perp_metas(&state),
