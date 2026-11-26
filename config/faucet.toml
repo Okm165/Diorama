@@ -1,0 +1,41 @@
+# The mirror's self-serve faucet (scripts/mirror-faucet.py): what one drip
+# deals to one address. Amounts are fixed per lifecycle: enough gas and test
+# assets for a borrower to open, manage and close one position of each product
+# on both mirrors, not a treasury. A drip tops a balance up to its target and
+# never lowers it, so a second drip after the cooldown refills what was spent.
+#
+# Tokens are the consumer's registered collateral and settlement assets (its
+# `GET /v1/config` `pairs` with `supported = true`). ERC-20s are dealt through
+# each mirror engine's `POST /admin/deal` (devnet-owned slots survive a
+# same-pin restart); native gas is `anvil_setBalance`.
+
+# One drip per address per cooldown; per-client and global caps bound address
+# spraying from one caller.
+cooldown_seconds = 21600          # 6 h per address
+per_client_per_hour = 6           # drips per forwarded client address per hour
+global_per_hour = 120             # drips across all callers per hour
+
+[[chains]]
+chain_id = 1
+name = "Ethereum mirror"
+rpc = "http://127.0.0.1:31546"    # raw anvil-t (loopback forward), never the public guard
+engine = "http://127.0.0.1:31581" # diorama-mainnet engine admin (loopback forward)
+native = { symbol = "ETH", decimals = 18, amount = "1" }
+tokens = [
+  { symbol = "USDC", address = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", decimals = 6, amount = "10000" },
+  { symbol = "USDT", address = "0xdac17f958d2ee523a2206206994597c13d831ec7", decimals = 6, amount = "10000" },
+  { symbol = "WETH", address = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", decimals = 18, amount = "5" },
+  { symbol = "wstETH", address = "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0", decimals = 18, amount = "5" },
+  { symbol = "WBTC", address = "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599", decimals = 8, amount = "0.2" },
+]
+
+[[chains]]
+chain_id = 999
+name = "HyperEVM mirror"
+rpc = "http://127.0.0.1:31545"    # raw anvil-v (loopback forward)
+engine = "http://127.0.0.1:31582" # diorama-venue engine admin (loopback forward)
+native = { symbol = "HYPE", decimals = 18, amount = "10" }
+tokens = [
+  { symbol = "USDC", address = "0xb88339cb7199b77e23db6e890353e22632ba630f", decimals = 6, amount = "10000" },
+  { symbol = "WHYPE", address = "0x5555555555555555555555555555555555555555", decimals = 18, amount = "200" },
+]

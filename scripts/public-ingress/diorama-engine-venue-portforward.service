@@ -1,0 +1,12 @@
+[Unit]
+Description=Port-forward the diorama-venue engine admin API to 127.0.0.1:31582 (for the mirror faucet)
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/kubectl -n diorama-venue port-forward svc/engine 31582:8080 --address 127.0.0.1
+Restart=always
+RestartSec=2
+Environment=KUBECONFIG=%h/.kube/config
+
+[Install]
+WantedBy=default.target
