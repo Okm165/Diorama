@@ -206,8 +206,11 @@ state_dir = "/state"
 # by live 24 h notional volume (venue spotMetaAndAssetCtxs, 2026-11-26): HYPE
 # @107, UBTC @142, UETH @151, UZEC @272, USOL @156, UPUMP @188, USDT0 @166, and
 # the 2026-11-26 additions XAUT0 @182 ($1.7M/day) and USDE @150 ($0.2M/day).
-spot_markets = ["PURR/USDC", "@142", "@107", "@151", "@272", "@156", "@166", "@188", "@182", "@150"]
-markets = ["BTC", "ETH", "HYPE", "SOL", "XRP", "DOGE", "BNB", "ADA", "SUI", "LINK", "AAVE", "UNI", "NEAR", "ZEC", "ENA", "xyz:SP500", "xyz:XYZ100", "xyz:GOLD", "xyz:SILVER", "xyz:COPPER", "xyz:BRENTOIL", "xyz:CL", "xyz:NATGAS", "xyz:NVDA", "xyz:AAPL", "xyz:TSLA", "xyz:GOOGL", "xyz:META", "xyz:MSFT", "xyz:AMZN", "xyz:AMD", "xyz:MU", "xyz:COIN", "xyz:EUR", "xyz:SOXL", "xyz:PLTR", "xyz:ORCL", "xyz:NFLX", "xyz:COST", "xyz:LLY", "xyz:TSM", "xyz:INTC", "xyz:ARM", "xyz:ASML", "xyz:HOOD", "xyz:MSTR", "xyz:BABA", "xyz:GME", "xyz:PLATINUM", "xyz:PALLADIUM", "xyz:URNM", "xyz:XLE", "xyz:TLT", "xyz:JPY", "xyz:KR200", "xyz:ANT"]
+# TREAD @719 ($0.25M/day) and its builder-dex perp para:TREAD are the
+# consumer's OD-26-3 listing: a position or balance in a coin that is not in
+# these lists has no tracked context to be priced from.
+spot_markets = ["PURR/USDC", "@142", "@107", "@151", "@272", "@156", "@166", "@188", "@182", "@150", "@719"]
+markets = ["BTC", "ETH", "HYPE", "SOL", "XRP", "DOGE", "BNB", "ADA", "SUI", "LINK", "AAVE", "UNI", "NEAR", "ZEC", "ENA", "xyz:SP500", "xyz:XYZ100", "xyz:GOLD", "xyz:SILVER", "xyz:COPPER", "xyz:BRENTOIL", "xyz:CL", "xyz:NATGAS", "xyz:NVDA", "xyz:AAPL", "xyz:TSLA", "xyz:GOOGL", "xyz:META", "xyz:MSFT", "xyz:AMZN", "xyz:AMD", "xyz:MU", "xyz:COIN", "xyz:EUR", "xyz:SOXL", "xyz:PLTR", "xyz:ORCL", "xyz:NFLX", "xyz:COST", "xyz:LLY", "xyz:TSM", "xyz:INTC", "xyz:ARM", "xyz:ASML", "xyz:HOOD", "xyz:MSTR", "xyz:BABA", "xyz:GME", "xyz:PLATINUM", "xyz:PALLADIUM", "xyz:URNM", "xyz:XLE", "xyz:TLT", "xyz:JPY", "xyz:KR200", "xyz:ANT", "para:TREAD"]
 
 # Keep the mirror's on-chain spot prints in step with the sim's own oracle.
 # A long-running sim walks its oracle; a print seeded once at deploy drifts out

@@ -192,3 +192,23 @@ feed_999 = "USDT/USD"
 pool_999 = "0x55443b2A8Ee28dc35172d9e7D8982b4282415356"
 token_999 = "0xB8CE59FC3717ada4C02eaDF9682A9e934F625ebb"
 arbitrage = true
+
+# TREAD (owner decision OD-26-3). Its markets on the venue are the spot pair
+# @719 (TREAD/USDC; token index 512) and the builder-dex perp para:TREAD. The
+# spot pair is the reference: it is the deeper of the two and it is where a
+# TREAD balance is sold (measured live 2026-11-26: @719 $246.5k a day with
+# $18.7k of bids in the 20 served levels; para:TREAD $84.9k a day, $7.9k).
+#
+# No pool row, because there is no pool: the token exists on chain 999
+# (0xd5ee1c81fe161e985dce6b90713c965f9979cf80, 18 decimals), and this
+# router's factory has no TREAD/USDC or TREAD/WHYPE pool at any fee tier
+# (100, 500, 3000, 10000; read on the mirror 2026-11-26). An arbitrageur keeps
+# a pool that exists, so there is no stock row either. A pool row and its
+# stock are added with the pool, if the consumer's sale route gets one.
+#
+# No feed_999 yet either: the adapter this mirror follows carries no TREAD
+# word, so the chain-999 price is a mirror print the consumer deploys; its
+# name goes here, and its address in the venue instance's print_sync list,
+# when the consumer names it.
+[asset.TREAD]
+venue = "@719 para:TREAD"
