@@ -176,10 +176,12 @@ unbind-claims: ## Release the claims (delete the binder pod) before starting the
 # Every image is pinned by full version tag (see k8s/base/**/*.yaml). Pre-pulling
 # them into the k3s containerd store keeps pod start-up independent of registry
 # DNS at deploy time (a pull at pod start once turned a deploy into ImagePullBackOff).
-# They are pulled by containerd itself, by `name:tag@digest`: that records the
-# exact reference the pods and check-pins name. (`podman save` of a digest
-# reference followed by `ctr images import` exits 0 but records no such name -
-# measured 2026-11-26, all four pins "MISSING" right after a clean import.)
+# They are pulled by containerd itself, by `name:tag@digest`, the exact reference
+# the pods and check-pins name; an image already present is not pulled again.
+# Images nothing is running are removed by kubelet's image GC whenever the image
+# filesystem is above its high threshold (85%): measured 2026-11-26 at 86% disk,
+# the pins and the freshly built engine were imported and then GC'd within five
+# minutes, before apply. Keep the disk under the threshold before an epoch.
 # Single source of truth: the manifests. LOCAL_IMAGES are the images this repo
 # builds (one binary per image, `--build-arg BIN`); PINNED_IMAGES are the
 # third-party references, pinned by tag *and* digest. Bumping a version means
