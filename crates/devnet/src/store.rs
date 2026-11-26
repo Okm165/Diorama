@@ -12,6 +12,12 @@
 //! path named — a corrupt state file must never silently become an empty one.
 //! A save never leaves a torn file: write a temp sibling, fsync it, rename it
 //! over the target, and fsync the parent directory.
+//!
+//! The two fsyncs wait on the disk for as long as the disk takes, so the write
+//! runs off the runtime's workers ([`diorama_config::boot::off_worker`]), and a
+//! caller must not hold a lock a request handler takes while it saves: encode
+//! under the lock ([`encode`]), write after it is released
+//! ([`crate::shared::Shared::save_with`]).
 use crate::error::{Error, Result};
 use serde::{de::DeserializeOwned, Serialize};
 use std::path::Path;
@@ -56,9 +62,13 @@ pub fn load<T: DeserializeOwned>(path: &Path, what: &'static str) -> Result<Opti
 /// Save a JSON state file atomically: [`save_bytes`] over the pretty-printed
 /// value. `what` names the state in the errors.
 pub fn save<T: Serialize>(path: &Path, value: &T, what: &'static str) -> Result<()> {
-    let bytes =
-        serde_json::to_vec_pretty(value).map_err(|source| Error::Encode { what, source })?;
-    save_bytes(path, &bytes, what)
+    save_bytes(path, &encode(value, what)?, what)
+}
+
+/// The bytes [`save`] writes: the half of a save that needs the value, and so
+/// the only half that belongs under the value's lock.
+pub fn encode<T: Serialize>(value: &T, what: &'static str) -> Result<Vec<u8>> {
+    serde_json::to_vec_pretty(value).map_err(|source| Error::Encode { what, source })
 }
 
 /// The stores' first write step: the directory must exist before the temp
@@ -78,7 +88,14 @@ pub(crate) fn ensure_dir(dir: &Path) -> Result<(), (std::path::PathBuf, std::io:
 ///
 /// `what` names the state in the errors (the path names the file or, for a
 /// directory fault, the parent).
+///
+/// The caller waits until the bytes are durable; the runtime does not (see
+/// [`diorama_config::boot::off_worker`]).
 pub fn save_bytes(path: &Path, bytes: &[u8], what: &'static str) -> Result<()> {
+    diorama_config::boot::off_worker(|| write_durably(path, bytes, what))
+}
+
+fn write_durably(path: &Path, bytes: &[u8], what: &'static str) -> Result<()> {
     if let Some(parent) = path.parent() {
         ensure_dir(parent).map_err(|(path, source)| Error::Io { what, path, source })?;
     }

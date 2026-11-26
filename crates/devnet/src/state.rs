@@ -82,9 +82,20 @@ impl StateFile {
         let data = store::load(&path, crate::CURSOR_ARTIFACT)?.unwrap_or_default();
         Ok(Self { path, data })
     }
+}
 
+impl crate::shared::Shared<StateFile> {
+    /// Save the cursor file. The bytes are encoded under the lock and written
+    /// after it is released ([`crate::shared::Shared::save_with`]): `/status`
+    /// reads the cursor under the same lock and must not wait for the disk.
     pub fn save(&self) -> Result<()> {
-        store::save(&self.path, &self.data, crate::CURSOR_ARTIFACT)
+        self.save_with(
+            |file| {
+                let bytes = store::encode(&file.data, crate::CURSOR_ARTIFACT)?;
+                Ok((file.path.clone(), bytes))
+            },
+            |(path, bytes)| store::save_bytes(&path, &bytes, crate::CURSOR_ARTIFACT),
+        )
     }
 }
 
@@ -219,7 +230,7 @@ pub fn advance_cursor(
         .unwrap_or(first_fallback);
     let cursor = cursor_from(block, first_block);
     state.set_cursor(cursor.clone())?;
-    state.lock()?.save()?;
+    state.save()?;
     Ok(cursor)
 }
 

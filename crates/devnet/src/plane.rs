@@ -181,8 +181,7 @@ impl Plane {
     }
 
     pub fn save_state(&self) -> Result<()> {
-        self.state.lock()?.save()?;
-        Ok(())
+        self.state.save()
     }
 
     pub fn save_shadow(&self) -> Result<()> {

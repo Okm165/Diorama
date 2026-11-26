@@ -449,21 +449,28 @@ impl Shadow {
         }
         Ok(s)
     }
-
-    pub fn save(&self, path: &Path) -> Result<()> {
-        store::save(path, self, ARTIFACT)
-    }
 }
 
 /// Persist the registry and update its gauge: the one save path (the shadow
 /// loop, hand-backs and deals all go through it, so the gauge never lags a
 /// save).
+///
+/// The registry is encoded under its lock and written after the lock is
+/// released ([`Shared::save_with`]): `/status` and every write filter read
+/// the registry under the same lock and must not wait for the disk.
 pub(crate) fn save_registry(shadow: &Shared<Shadow>, path: &Path, metrics: &Metrics) -> Result<()> {
-    let s = shadow.lock()?;
-    s.save(path)?;
-    metrics.set(&metrics.shadowed_slots, s.slot_count() as u64);
-    metrics.set(&metrics.shadowed_accounts, s.accounts.len() as u64);
-    Ok(())
+    shadow.save_with(
+        |s| {
+            let bytes = store::encode(s, ARTIFACT)?;
+            Ok((bytes, s.slot_count() as u64, s.accounts.len() as u64))
+        },
+        |(bytes, slots, accounts)| {
+            store::save_bytes(path, &bytes, ARTIFACT)?;
+            metrics.set(&metrics.shadowed_slots, slots);
+            metrics.set(&metrics.shadowed_accounts, accounts);
+            Ok(())
+        },
+    )
 }
 
 /// What a same-pin restore moved, for the caller's log and metrics.

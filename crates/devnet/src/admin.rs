@@ -482,7 +482,7 @@ impl AdminSurface<'_> {
         // Persist it: the offset is part of the devnet's state contract (its
         // blocks carry it), so a restart must keep it.
         self.plane.state.set_time_offset_seconds(seconds)?;
-        self.plane.state.lock()?.save()?;
+        self.plane.state.save()?;
         // Informational: the offset is already set and persisted; a head gauge
         // that cannot be read degrades the report, it must not fail the write.
         let head = self.target.block_number().await.unwrap_or(0);

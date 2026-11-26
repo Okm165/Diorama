@@ -1094,12 +1094,16 @@ impl MarketFeed {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let _serial = self
-            .persist_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        store::save(&journal_path(path), &snapshot, "scenario journal")?;
-        Ok(())
+        // Off the runtime's workers as a whole: the turn is held by another
+        // persist for as long as its disk write takes.
+        diorama_config::boot::off_worker(|| {
+            let _serial = self
+                .persist_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            store::save(&journal_path(path), &snapshot, "scenario journal")?;
+            Ok(())
+        })
     }
 
     pub fn own_funding(&self, coin: &str, rate: Decimal, expires_ms: Option<u64>) -> Result<()> {
@@ -1884,14 +1888,18 @@ impl MarketFeed {
         };
         // The snapshot and the write under one lock: concurrent persists must
         // not let an older snapshot's rename land last (a restart would then
-        // reload the staler overrides).
-        let _serial = self
-            .persist_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let overrides = self.read_overrides().clone();
-        store::save(path, &overrides, "feed overrides")?;
-        Ok(())
+        // reload the staler overrides). Off the runtime's workers as a whole:
+        // the lock is held by another persist for as long as its disk write
+        // takes, and a worker that waits for it stops the info port with it.
+        diorama_config::boot::off_worker(|| {
+            let _serial = self
+                .persist_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let overrides = self.read_overrides().clone();
+            store::save(path, &overrides, "feed overrides")?;
+            Ok(())
+        })
     }
 
     fn read(&self) -> std::sync::RwLockReadGuard<'_, Cache> {
