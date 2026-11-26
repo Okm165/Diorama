@@ -669,14 +669,16 @@ fn a_unified_account_liquidates_against_its_spot_collateral() {
     let before_spot = rig.sim.account(a).unwrap().unwrap().spot[&0].total;
     let (fill, _) = liquidates_at_the_served_price(&rig, a, "ETH", true);
     assert!(fill.liquidation.is_some());
-    // The loss settles into the one balance: the spot total falls by exactly
-    // what the close realized, and the collateral covered it, so no perp class
-    // is left negative.
+    // The loss settles into the one balance: the spot total falls by what the
+    // close realized, to the whole wei of USDC (eight digits, rounded down),
+    // and the collateral covered it, so no perp class is left negative.
     let after = rig.sim.account(a).unwrap().unwrap();
     assert!(fill.closed_pnl < Decimal::ZERO);
+    let exact = before_spot + fill.closed_pnl - fill.fee;
+    assert_ne!(exact, exact.round_dp(8), "the close realized a fraction of a wei");
     assert_eq!(
         after.spot[&0].total,
-        before_spot + fill.closed_pnl - fill.fee
+        exact.round_dp_with_strategy(8, rust_decimal::RoundingStrategy::ToNegativeInfinity)
     );
     assert_eq!(after.perp_balance(""), Decimal::ZERO);
 }
@@ -700,7 +702,8 @@ fn the_pass_brings_a_flat_unified_account_to_its_one_balance() {
     assert!(rig.tick().is_empty());
 
     let after = rig.sim.account(a).unwrap().unwrap();
-    assert_eq!(after.spot[&0].total, dec("0.051125898"));
+    // 0.051125898 in exact terms; USDC holds eight digits.
+    assert_eq!(after.spot[&0].total, dec("0.05112589"));
     assert_eq!(after.perp_balance(""), Decimal::ZERO);
     assert_eq!(
         rig.served(a, "").margin_summary.account_value,

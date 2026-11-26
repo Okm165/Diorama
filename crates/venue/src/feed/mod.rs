@@ -42,6 +42,9 @@ use std::sync::RwLock;
 /// it (`USDC:0x6d1e...`).
 const USDC_TOKEN_ID: &str = "0x6d1e7cde53ba9467b783cb7c530ce054";
 
+/// USDC's `weiDecimals` (the live `spotMeta`: `{"name":"USDC","szDecimals":8,"weiDecimals":8,"index":0}`).
+const USDC_WEI_DECIMALS: u32 = 8;
+
 /// The scenario's owned market values (persisted).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub(crate) struct Overrides {
@@ -1371,6 +1374,16 @@ impl MarketFeed {
             .and_then(|s| s.tokens.iter().find(|t| t.index == index))
             .map(|t| t.name.clone());
         named.or_else(|| (index == 0).then(|| "USDC".to_string()))
+    }
+
+    /// A token's `weiDecimals`: the digits its amounts carry. USDC is the
+    /// venue's token 0 at eight digits whether or not a spot registry is
+    /// loaded, as in [`Self::token_name`]; any other token is described by the
+    /// registry or not at all.
+    pub(crate) fn wei_decimals_of(&self, index: u32) -> Option<u32> {
+        self.spot_token(index)
+            .map(|token| u32::from(token.wei_decimals))
+            .or_else(|| (index == 0).then_some(USDC_WEI_DECIMALS))
     }
 
     /// The token a fill on `coin` pays its fee in: the dex's collateral token

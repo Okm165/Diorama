@@ -1377,7 +1377,7 @@ fn order_lane_unified_books_close_the_pool_identity() {
     }
     let tolerance = dec("0.000000000001");
     let c = unified_closure(&account(&sim, ME), &feed);
-    assert!(c.residual.abs() <= tolerance, "open book residual {}", c.residual);
+    assert_eq!(c.residual, Decimal::ZERO, "the open book's identity over the served terms");
     assert!((c.whole - c.money).abs() <= tolerance, "{} vs {}", c.whole, c.money);
     assert!(c.hold > Decimal::ZERO && c.hold <= c.total, "hold {}", c.hold);
     assert!(c.split_gap <= tolerance, "split gap {}", c.split_gap);
@@ -1393,7 +1393,7 @@ fn order_lane_unified_books_close_the_pool_identity() {
     let flat = account(&sim, ME);
     assert!(flat.position_dexs().is_empty(), "the round trip is flat");
     let c = unified_closure(&flat, &feed);
-    assert!(c.residual.abs() <= tolerance, "flat residual {}", c.residual);
+    assert_eq!(c.residual, Decimal::ZERO, "the flat book's identity over the served terms");
     assert!((c.whole - c.money).abs() <= tolerance);
     assert_eq!(c.hold, Decimal::ZERO);
 }

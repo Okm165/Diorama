@@ -38,7 +38,14 @@ pub(crate) mod decimal_nano {
     /// real info answer and websocket channel, compressed ones included: a
     /// price is `"64891.0"`, a zero `"0.0"`, and never a bare `"64891"`).
     pub(crate) fn text(value: &Decimal) -> String {
-        whole_with_point(value.round_dp(9).normalize().to_string())
+        whole_with_point(served(*value).normalize().to_string())
+    }
+
+    /// The number the wire carries for `value`: nine fractional digits. A
+    /// figure the venue derives from served terms is summed from these, so it
+    /// closes over what a reader is given.
+    pub(crate) fn served(value: Decimal) -> Decimal {
+        value.round_dp(9)
     }
 
     /// A whole number's `.0`: the venue prints every decimal with a point.

@@ -19,11 +19,11 @@ use crate::error::{Error, Result};
 use crate::feed::dex::dex_of_coin;
 use crate::feed::{MarketFeed, Prices};
 use crate::wire::{
-    AssetCtx, AssetPosition, ClearinghouseState, CumFunding, Leverage, LeverageType, MarginSummary,
-    Position as WirePosition, PositionKind, SpotBalance, UserAbstraction,
+    decimal_nano, AssetCtx, AssetPosition, ClearinghouseState, CumFunding, Leverage, LeverageType,
+    MarginSummary, Position as WirePosition, PositionKind, SpotBalance, UserAbstraction,
 };
 use alloy_primitives::Address;
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, RoundingStrategy};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -298,7 +298,53 @@ impl Account {
             *ledger = sub(*ledger, moved, "unified balance: perp ledger into spot")?;
             any = true;
         }
-        Ok(any)
+        Ok(self.collateral_balance_to_wei(feed) || any)
+    }
+
+    /// A unified account's collateral balance is an amount of the token: a
+    /// whole number of its wei (`weiDecimals`, 8 for USDC). The ledgers' own
+    /// arithmetic is exact decimals — a fee is `notional × rate`, a funding
+    /// payment `size × oracle × rate` — and once those settle into the spot
+    /// balance the total carried digits no token amount has. The balance keeps
+    /// the whole wei, rounded down as the spot-balance precompile already reads
+    /// it; the fraction of a wei is not an amount the venue's ledger holds.
+    ///
+    /// Measured 2026-11-26, a flat unified account after an enforcement recall:
+    /// the stored total was `0.0000004174697557321225879681`, served as `total
+    /// 0.000000417` (the wire's nine digits) beside
+    /// `tokenToAvailableAfterMaintenance 0.0000004174697557321225879681`, and as
+    /// 41 wei by the precompile — three figures for one balance, and a consumer
+    /// that holds the venue to `available + maintenance == balance` refused the
+    /// read. The live venue (2026-11-26, three unified accounts with open
+    /// positions): `total 1004.29863968`, maintenance `17.287138`, available
+    /// `987.01150168` — the balance and the available figure both at the
+    /// token's eight digits, the identity exact.
+    ///
+    /// A resting order's reserve is never cut into, and a token the registry
+    /// does not describe is left as it is. Returns whether a balance changed.
+    fn collateral_balance_to_wei(&mut self, feed: &MarketFeed) -> bool {
+        let mut tokens: Vec<u32> = feed
+            .dex_collateral_tokens()
+            .into_iter()
+            .map(|(_, token)| token)
+            .collect();
+        tokens.push(COLLATERAL_TOKEN);
+        let mut any = false;
+        for token in tokens {
+            let (Some(decimals), Some(entry)) =
+                (feed.wei_decimals_of(token), self.spot.get_mut(&token))
+            else {
+                continue;
+            };
+            let whole = entry
+                .total
+                .round_dp_with_strategy(decimals, RoundingStrategy::ToNegativeInfinity);
+            if whole != entry.total && whole >= entry.hold {
+                entry.total = whole;
+                any = true;
+            }
+        }
+        any
     }
 
     /// What the spot balance of `token` holds beyond its resting orders'
@@ -1269,9 +1315,28 @@ pub(crate) const COLLATERAL_TOKEN: u32 = 0;
 /// Every collateral token the account holds in spot is reported (the default
 /// dex's USDC and any builder dex's own token), net of the maintenance of
 /// every dex that margins against that token.
+///
+/// **Each term enters as the wire carries it** ([`decimal_nano::served`]). The
+/// venue's figure closes over its own served numbers to the digit, and a
+/// consumer checks it against exactly those: a figure summed from the exact
+/// terms differs from the sum of the served ones by the digits the wire drops,
+/// which on an account whose balance is dust — or zero, under a perp deficit —
+/// is the whole tolerance.
 pub(crate) fn available_after_maintenance(
     account: &Account,
     feed: &MarketFeed,
+) -> Result<Vec<(u32, Decimal)>> {
+    pool_after_maintenance(account, feed, decimal_nano::served)
+}
+
+/// The pool behind [`available_after_maintenance`], each term passed through
+/// `term`: the wire's rounding for the served figure, the identity for the
+/// bound the venue itself moves money against ([`spot_bridge_bound`]), which
+/// must not gain what a rounding adds.
+fn pool_after_maintenance(
+    account: &Account,
+    feed: &MarketFeed,
+    term: fn(Decimal) -> Decimal,
 ) -> Result<Vec<(u32, Decimal)>> {
     if account.mode != UserAbstraction::UnifiedAccount {
         return Ok(Vec::new());
@@ -1323,11 +1388,15 @@ pub(crate) fn available_after_maintenance(
             .iter()
             .filter(|row| row.position.leverage.kind == LeverageType::Isolated)
             .try_fold(Decimal::ZERO, |acc, row| {
-                add(acc, row.position.margin_used, ISOLATED_MARGIN)
+                add(acc, term(row.position.margin_used), ISOLATED_MARGIN)
             })?;
-        let requirement = add(v.cross_maintenance_margin_used, isolated, "maintenance")?;
+        let requirement = add(
+            term(v.cross_maintenance_margin_used),
+            isolated,
+            "maintenance",
+        )?;
         let free = sub(
-            v.margin_summary.account_value,
+            term(v.margin_summary.account_value),
             requirement,
             "perp value after maintenance",
         )?;
@@ -1349,11 +1418,15 @@ pub(crate) fn available_after_maintenance(
         // `available + maintenance == (total − hold) + Σ limitPx·sz + Σ accountValue`
         // to 0.0, i.e. `available == total` on an account with only a resting
         // bid. Subtracting the served hold here made the figure `venue − R`.
-        let spot_side = sub(
-            entry.total,
-            unified_hold(account, feed, *token)?,
-            "spot after the perp hold",
+        //
+        // The served row's hold is `reserve + perp part` as one number, so the
+        // perp part enters as that number less the reserve.
+        let perp_hold = sub(
+            term(served_hold(account, feed, entry, *token)?),
+            entry.hold,
+            "the perp part of the served hold",
         )?;
+        let spot_side = sub(term(entry.total), perp_hold, "spot after the perp hold")?;
         let perp = perp_free.get(token).copied().unwrap_or(Decimal::ZERO);
         out.push((*token, add(spot_side, perp, "unified pool")?));
     }
@@ -1605,7 +1678,7 @@ pub(crate) fn spot_bridge_bound(
         .spot
         .get(&token)
         .map_or(Decimal::ZERO, |entry| entry.hold);
-    available_after_maintenance(account, feed)?
+    pool_after_maintenance(account, feed, |exact| exact)?
         .into_iter()
         .find(|(t, _)| *t == token)
         .map(|(_, available)| sub(available, reserved, "bridge bound after the order reserve"))
@@ -2660,17 +2733,19 @@ pub(crate) mod tests {
     #[test]
     fn a_unified_accounts_realized_loss_settles_into_its_spot_balance() {
         let feed = feed_with_meta(&[("HYPE", "61.66", "61.66")], meta_with_table("HYPE", 10));
-        for (spot, ledger, settled) in [
-            ("0.161370578", "-0.11024468", "0.051125898"),
-            ("0.20446198", "-0.1957002", "0.00876178"),
+        // The first book's stored total carried a ninth digit, which USDC does
+        // not have: the settled balance is the pool's whole wei.
+        for (spot, ledger, pool, settled) in [
+            ("0.161370578", "-0.11024468", "0.051125898", "0.05112589"),
+            ("0.20446198", "-0.1957002", "0.00876178", "0.00876178"),
         ] {
-            let settled: Decimal = settled.parse().unwrap();
+            let (pool, settled): (Decimal, Decimal) = (pool.parse().unwrap(), settled.parse().unwrap());
             let mut account = unified_account(spot, ledger);
             // The shape before: the pool already bounds what may leave, but the
             // spot row a reader sees does not say so.
             assert_eq!(
                 available_after_maintenance(&account, &feed).unwrap(),
-                vec![(COLLATERAL_TOKEN, settled)]
+                vec![(COLLATERAL_TOKEN, pool)]
             );
             assert_ne!(account.spot[&COLLATERAL_TOKEN].total, settled);
 
@@ -2690,6 +2765,101 @@ pub(crate) mod tests {
             account.settle_unified(&feed).unwrap();
             assert_eq!(account.spot[&COLLATERAL_TOKEN].total, settled);
         }
+    }
+
+    /// What `spotClearinghouseState` carries for the account's USDC: the row's
+    /// `total` and the `tokenToAvailableAfterMaintenance` entry, as wire text.
+    fn served_usdc(account: &Account, feed: &MarketFeed) -> (String, String) {
+        let body = serde_json::to_value(crate::wire::SpotClearinghouseState {
+            balances: served_spot_balances(account, feed).unwrap(),
+            token_to_available_after_maintenance: available_after_maintenance(account, feed).unwrap(),
+        })
+        .unwrap();
+        let text = |v: &serde_json::Value| v.as_str().expect("a decimal string").to_string();
+        (
+            text(&body["balances"][0]["total"]),
+            text(&body["tokenToAvailableAfterMaintenance"][0][1]),
+        )
+    }
+
+    /// **A unified account's USDC is a whole number of wei, and the available
+    /// figure is the same number.**
+    ///
+    /// The measured account (2026-11-26, flat after an enforcement recall): the
+    /// stored total was `0.0000004174697557321225879681`. The row served
+    /// `total 0.000000417`, the available entry served all 28 digits, the
+    /// spot-balance precompile read 41 wei, and the consumer's identity missed
+    /// by `0.0000000004697557321226`. The live venue serves both figures at
+    /// the token's eight digits (`total 1004.29863968`, available
+    /// `987.01150168`).
+    ///
+    /// **What would break it**: settling the ledger's exact arithmetic into
+    /// spot without the wei floor, or serving the available figure from terms
+    /// the wire does not carry.
+    #[test]
+    fn a_unified_balance_is_whole_wei_and_the_available_figure_agrees() {
+        let feed = feed_with_meta(&[("HYPE", "61.66", "61.66")], meta_with_table("HYPE", 10));
+        let measured = "0.0000004174697557321225879681";
+
+        // The state as it was stored: even before the pass reaches it, the two
+        // figures a reader is given are one number.
+        let mut stored = unified_account(measured, "0");
+        let (total, available) = served_usdc(&stored, &feed);
+        assert_eq!((total.as_str(), available.as_str()), ("0.000000417", "0.000000417"));
+
+        // The pass brings the balance to its wei: 41, what the precompile read.
+        assert!(stored.settle_unified(&feed).unwrap());
+        assert_eq!(stored.spot[&COLLATERAL_TOKEN].total, "0.00000041".parse().unwrap());
+        assert_eq!(served_usdc(&stored, &feed), ("0.00000041".to_string(), "0.00000041".to_string()));
+        assert_eq!(unified_closure(&stored, &feed).residual, Decimal::ZERO);
+        assert!(!stored.settle_unified(&feed).unwrap(), "a whole balance is left alone");
+
+        // How the fraction arrives: the ledger's exact arithmetic settling in.
+        // A profit is credited rounded down; a loss is debited, and the balance
+        // after it rounded down — the account never gains a fraction of a wei.
+        let mut profit = unified_account("22.6", measured);
+        profit.settle_unified(&feed).unwrap();
+        assert_eq!(profit.spot[&COLLATERAL_TOKEN].total, "22.60000041".parse().unwrap());
+        assert_eq!(profit.perp_balance(""), Decimal::ZERO);
+        let mut loss = unified_account("22.6", &format!("-{measured}"));
+        loss.settle_unified(&feed).unwrap();
+        assert_eq!(loss.spot[&COLLATERAL_TOKEN].total, "22.59999958".parse().unwrap());
+        assert_eq!(loss.perp_balance(""), Decimal::ZERO);
+        for account in [&profit, &loss] {
+            let (total, available) = served_usdc(account, &feed);
+            assert_eq!(total, available, "a flat account's available figure is its balance");
+            assert_eq!(unified_closure(account, &feed).residual, Decimal::ZERO);
+        }
+
+        // A resting order's reserve is not cut into.
+        let mut reserved = unified_account("4.000000019", "0");
+        reserved.spot.get_mut(&COLLATERAL_TOKEN).unwrap().hold = "4.000000015".parse().unwrap();
+        assert!(!reserved.settle_unified(&feed).unwrap());
+        assert_eq!(reserved.spot[&COLLATERAL_TOKEN].total, "4.000000019".parse().unwrap());
+    }
+
+    /// **The identity closes on an account whose balance gives it no
+    /// tolerance**: spot at zero under a perp deficit the balance could not
+    /// pay. The consumer's tolerance is a fraction of the balance, so here it
+    /// is nothing, and the available figure must be the served deficit itself —
+    /// summed from the exact ledger it differed from the served `accountValue`
+    /// by the digits the wire drops.
+    #[test]
+    fn the_available_figure_of_an_under_water_account_is_the_served_deficit() {
+        let feed = feed_with_meta(&[("HYPE", "61.66", "61.66")], meta_with_table("HYPE", 10));
+        let mut account = unified_account("0.05", "-0.2000000004697557321226");
+        account.settle_unified(&feed).unwrap();
+        assert_eq!(account.spot[&COLLATERAL_TOKEN].total, Decimal::ZERO);
+        let deficit: Decimal = "-0.1500000004697557321226".parse().unwrap();
+        assert_eq!(account.perp_balance(""), deficit, "the unpaid part stays, whole");
+
+        let served_value = decimal_nano::served(view(&account, &feed, "").unwrap().margin_summary.account_value);
+        assert_eq!(served_value, "-0.15".parse().unwrap());
+        assert_eq!(
+            available_after_maintenance(&account, &feed).unwrap(),
+            vec![(COLLATERAL_TOKEN, served_value)]
+        );
+        assert_eq!(unified_closure(&account, &feed).residual, Decimal::ZERO);
     }
 
     /// The settlement runs in both directions and never invents a balance: a
@@ -2985,7 +3155,10 @@ pub(crate) mod tests {
     /// reads them (`daloc-client::margin_venue::reconcile_unified`).
     pub(crate) struct Closure {
         /// `available + Σ (crossMaintenanceMarginUsed + Σ isolated marginUsed)
-        /// − ((spot total − spot hold) + Σ marginSummary.accountValue)`.
+        /// − ((spot total − spot hold) + spot order reserve + Σ
+        /// marginSummary.accountValue)`, **each term the number the wire
+        /// carries** ([`decimal_nano::served`]): what the consumer computes,
+        /// and exactly zero.
         pub(crate) residual: Decimal,
         /// The consumer's whole: `(spot total − spot hold) + Σ accountValue`.
         pub(crate) whole: Decimal,
@@ -3008,7 +3181,9 @@ pub(crate) mod tests {
             .find(|(t, _)| *t == COLLATERAL_TOKEN)
             .expect("a unified account serves the USDC available")
             .1;
-        let (mut values, mut requirement, mut split_gap) = (Decimal::ZERO, Decimal::ZERO, Decimal::ZERO);
+        let (mut values, mut split_gap) = (Decimal::ZERO, Decimal::ZERO);
+        let (mut served_values, mut served_requirement) = (Decimal::ZERO, Decimal::ZERO);
+        let wire = decimal_nano::served;
         let mut money = entry.total;
         for dex in account.dexs_with_activity() {
             let s = clearinghouse(account, feed, &dex, 1).unwrap();
@@ -3020,7 +3195,13 @@ pub(crate) mod tests {
                 .map(|r| r.position.margin_used)
                 .sum();
             values += s.margin_summary.account_value;
-            requirement += s.cross_maintenance_margin_used + isolated;
+            served_values += wire(s.margin_summary.account_value);
+            served_requirement += wire(s.cross_maintenance_margin_used)
+                + s.asset_positions
+                    .iter()
+                    .filter(|r| r.position.leverage.kind == LeverageType::Isolated)
+                    .map(|r| wire(r.position.margin_used))
+                    .sum::<Decimal>();
             split_gap = split_gap.max(
                 (s.margin_summary.account_value - s.cross_margin_summary.account_value - isolated).abs(),
             );
@@ -3029,8 +3210,10 @@ pub(crate) mod tests {
         }
         money += account.positions.values().map(|p| p.isolated_margin).sum::<Decimal>();
         let whole = entry.total - hold + values;
+        // The money check is in exact terms; the identity is the wire's.
+        let served_pool = wire(entry.total) - wire(hold) + entry.hold + served_values;
         Closure {
-            residual: available + requirement - whole,
+            residual: available + served_requirement - served_pool,
             whole,
             money,
             hold,
@@ -3095,7 +3278,7 @@ pub(crate) mod tests {
 
     fn assert_closes(name: &str, c: &Closure) {
         let tolerance = Decimal::new(1, 12);
-        assert!(c.residual.abs() <= tolerance, "{name}: identity residual {}", c.residual);
+        assert_eq!(c.residual, Decimal::ZERO, "{name}: the identity over the served terms is exact");
         assert!((c.whole - c.money).abs() <= tolerance, "{name}: whole {} vs money {}", c.whole, c.money);
         assert!(c.hold >= Decimal::ZERO && c.hold <= c.total, "{name}: hold {} outside [0, {}]", c.hold, c.total);
         assert!(c.split_gap <= tolerance, "{name}: summary split gap {}", c.split_gap);
@@ -3136,10 +3319,16 @@ pub(crate) mod tests {
             "-0.054590819".parse().unwrap(),
             "the cross leg is the ledger's own debt (funding/fees), not minus the isolated margin"
         );
+        // Spot + the ledger, the isolated equity leaving once: 28.673797888 in
+        // exact terms. The served figure is summed from the served terms, so it
+        // is that to the wire's last digit; the bound the venue moves money
+        // against is the exact one.
+        let pool: Decimal = "28.673797888".parse().unwrap();
+        assert_eq!(c.available, "28.673797889".parse().unwrap());
         assert_eq!(
-            c.available.round_dp(12),
-            "28.673797888".parse().unwrap(),
-            "spot + the ledger: the isolated equity leaves once"
+            spot_bridge_bound(&account, &feed, COLLATERAL_TOKEN).unwrap().map(|b| b.round_dp(12)),
+            Some(pool),
+            "a rounding never adds to what may leave"
         );
     }
 
