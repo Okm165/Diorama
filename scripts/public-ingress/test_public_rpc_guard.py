@@ -5,9 +5,13 @@ Run: python3 -I -m unittest discover -s scripts/public-ingress -p 'test_*.py'
 
 from __future__ import annotations
 
+import http.client
 import importlib.util
+import json
 import pathlib
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "public-rpc-guard.py"
 SPEC = importlib.util.spec_from_file_location("public_rpc_guard", SCRIPT)
@@ -81,6 +85,161 @@ class GetLogsTest(unittest.TestCase):
     def test_unknown_head_refuses_tags(self) -> None:
         with self.assertRaises(guard.GuardError):
             guard.validate_request(req("eth_getLogs", [{"fromBlock": "0x1", "toBlock": "latest"}]), head=None)
+
+
+CHAIN_ID = 900_000_001
+
+
+class FakeMirror(BaseHTTPRequestHandler):
+    """The three reads the guard makes for its own status, plus an echo of the
+    method for everything else. It records every method it was asked for."""
+
+    def log_message(self, fmt: str, *args: object) -> None:  # noqa: A003 - stdlib signature
+        pass
+
+    def do_POST(self) -> None:  # noqa: N802 - stdlib signature
+        request = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        method = request["method"]
+        self.server.seen.append(method)  # type: ignore[attr-defined]
+        result: object = {
+            "eth_chainId": hex(CHAIN_ID),
+            "eth_blockNumber": "0x64",
+            # A head far in the future never reads as stalled.
+            "eth_getBlockByNumber": {"timestamp": hex(2**40)},
+        }.get(method, f"served:{method}")
+        body = json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class BrowserAccessTest(unittest.TestCase):
+    """What a web page on another origin gets from the guard, over real HTTP."""
+
+    ORIGIN = "http://localhost:3000"
+
+    def setUp(self) -> None:
+        self.mirror = ThreadingHTTPServer(("127.0.0.1", 0), FakeMirror)
+        self.mirror.seen = []  # type: ignore[attr-defined]
+        self.guard = guard.build_server(
+            ("127.0.0.1", 0),
+            f"http://127.0.0.1:{self.mirror.server_address[1]}",
+            upstream_timeout=5.0,
+            max_body=1_048_576,
+            chain_id=CHAIN_ID,
+            read_only=False,
+        )
+        for server in (self.mirror, self.guard):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+
+    def call(self, method: str, path: str = "/", body: object = None, headers: dict[str, str] | None = None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.guard.server_address[1], timeout=10)
+        self.addCleanup(connection.close)
+        sent = {"origin": self.ORIGIN, **(headers or {})}
+        payload = None
+        if body is not None:
+            payload = json.dumps(body).encode()
+            sent["content-type"] = "application/json"
+        connection.request(method, path, body=payload, headers=sent)
+        response = connection.getresponse()
+        return response, response.read()
+
+    def test_preflight_is_answered_by_the_guard_and_never_forwarded(self) -> None:
+        response, body = self.call(
+            "OPTIONS",
+            headers={"access-control-request-method": "POST", "access-control-request-headers": "content-type"},
+        )
+        self.assertEqual(response.status, 204)
+        self.assertEqual(body, b"")
+        self.assertEqual(response.headers["access-control-allow-origin"], "*")
+        self.assertEqual(response.headers["access-control-allow-methods"], "GET, POST, OPTIONS")
+        self.assertEqual(response.headers["access-control-allow-headers"], "content-type")
+        self.assertEqual(response.headers["access-control-max-age"], "86400")
+        self.assertIsNone(response.headers["access-control-allow-credentials"])
+        self.assertEqual(self.mirror.seen, [])  # type: ignore[attr-defined]
+
+    def test_preflight_echoes_the_headers_the_page_names(self) -> None:
+        response, _ = self.call(
+            "OPTIONS",
+            headers={
+                "access-control-request-method": "POST",
+                "access-control-request-headers": "content-type, x-trace-id,baggage",
+            },
+        )
+        self.assertEqual(response.status, 204)
+        self.assertEqual(response.headers["access-control-allow-headers"], "content-type, x-trace-id,baggage")
+
+    def test_preflight_that_names_no_headers_allows_the_json_content_type(self) -> None:
+        response, _ = self.call("OPTIONS", headers={"access-control-request-method": "POST"})
+        self.assertEqual(response.status, 204)
+        self.assertEqual(response.headers["access-control-allow-headers"], "content-type")
+
+    def test_preflight_with_a_value_that_is_not_a_header_list_is_refused_not_reflected(self) -> None:
+        for value in ("content-type; x=<script>", "a b", "content-type,", '"quoted"'):
+            response, _ = self.call(
+                "OPTIONS",
+                headers={"access-control-request-method": "POST", "access-control-request-headers": value},
+            )
+            self.assertEqual(response.status, 400, value)
+            self.assertIsNone(response.headers["access-control-allow-headers"], value)
+            self.assertEqual(response.headers["access-control-allow-origin"], "*", value)
+
+    def test_plain_options_names_the_methods(self) -> None:
+        response, _ = self.call("OPTIONS")
+        self.assertEqual(response.status, 204)
+        self.assertEqual(response.headers["allow"], "GET, POST, OPTIONS")
+        self.assertEqual(response.headers["access-control-allow-origin"], "*")
+
+    def test_a_served_call_is_readable_by_the_page(self) -> None:
+        response, body = self.call("POST", body=req("eth_getBalance", ["0x" + "00" * 20, "latest"]))
+        self.assertEqual(response.status, 200)
+        self.assertEqual(response.headers.get_all("access-control-allow-origin"), ["*"])
+        self.assertEqual(json.loads(body)["result"], "served:eth_getBalance")
+
+    def test_a_refused_method_is_refused_for_a_page_too_and_the_page_can_read_why(self) -> None:
+        for method in ("anvil_setBalance", "evm_revert", "debug_traceTransaction", "eth_accounts", "eth_sendTransaction"):
+            self.mirror.seen.clear()  # type: ignore[attr-defined]
+            response, body = self.call("POST", body=req(method))
+            self.assertEqual(response.status, 403, method)
+            self.assertEqual(response.headers.get_all("access-control-allow-origin"), ["*"], method)
+            self.assertIn(method, json.loads(body)["error"]["message"])
+            self.assertNotIn(method, self.mirror.seen)  # type: ignore[attr-defined]
+
+    def test_a_batch_with_one_refused_method_is_refused_whole(self) -> None:
+        response, _ = self.call("POST", body=[req("eth_chainId"), req("anvil_reset")])
+        self.assertEqual(response.status, 403)
+        self.assertEqual(response.headers["access-control-allow-origin"], "*")
+        self.assertNotIn("anvil_reset", self.mirror.seen)  # type: ignore[attr-defined]
+
+    def test_every_other_answer_carries_the_header(self) -> None:
+        for method, path, body, status in (
+            ("GET", "/health", None, 200),
+            ("GET", "/nowhere", None, 404),
+            ("POST", "/nowhere", req("eth_chainId"), 404),
+            ("POST", "/", None, 413),
+            # No `do_PUT`: the stdlib's own error page answers.
+            ("PUT", "/", None, 501),
+        ):
+            response, _ = self.call(method, path, body=body)
+            self.assertEqual(response.status, status, (method, path))
+            self.assertEqual(response.headers.get_all("access-control-allow-origin"), ["*"], (method, path))
+
+    def test_a_busy_guard_says_so_to_the_page(self) -> None:
+        slots = self.guard.request_slots  # type: ignore[attr-defined]
+        held = 0
+        while slots.acquire(blocking=False):
+            held += 1
+        self.addCleanup(lambda: [slots.release() for _ in range(held)])
+        response, _ = self.call("POST", body=req("eth_chainId"))
+        self.assertEqual(response.status, 429)
+        self.assertEqual(response.headers["access-control-allow-origin"], "*")
+        # A preflight takes no slot: the page learns "busy" from the POST.
+        response, _ = self.call("OPTIONS", headers={"access-control-request-method": "POST"})
+        self.assertEqual(response.status, 204)
 
 
 if __name__ == "__main__":

@@ -14,6 +14,12 @@ or dapp needs to read state and broadcast a locally signed transaction
 signed transaction is refused. The upstream is still the real mirror; the guard
 does not cache or simulate anything.
 
+A web page may call it from any origin: every response carries
+``access-control-allow-origin: *`` and a CORS preflight (``OPTIONS``) is answered
+by the guard itself, never forwarded. The headers decide who may *read* an
+answer, not what is served: the method allowlist applies to a page exactly as
+it does to curl.
+
 The public Tailscale Funnel hostnames for the chain RPCs target **this guard**,
 never the raw Anvil forward. Internal services and the operator keep the raw
 port. Testers fund themselves through the mirror faucet (``mirror-faucet.py``),
@@ -33,6 +39,7 @@ import argparse
 import ipaddress
 import json
 import logging
+import re
 import sys
 import threading
 import time
@@ -121,6 +128,22 @@ ADVANCING_GRACE_S = 30.0
 # minutes is well above chain 1's 12 s block time and the mirror's catch-up
 # jitter, and well below the measured 22 h stale head.
 HEAD_FRESHNESS_BOUND_S = 300.0
+
+# The HTTP methods the guard serves: `POST` for JSON-RPC, `GET` for health,
+# `OPTIONS` for a browser's preflight. Named to the browser in a preflight
+# answer and in `allow`.
+HTTP_METHODS = "GET, POST, OPTIONS"
+# The request header a JSON-RPC POST needs the browser's leave for, and what a
+# preflight is answered with when the page names none.
+DEFAULT_ALLOWED_HEADERS = "content-type"
+# How long a browser may reuse one preflight answer (seconds). The same day the
+# venue's info port grants (`crates/venue/src/api/cors.rs`), so one page sees
+# one policy across the mirror; a browser applies its own lower ceiling.
+PREFLIGHT_MAX_AGE_S = 86_400
+# `Access-Control-Request-Headers` is a comma-separated list of header names
+# (RFC 9110 `token`s). The guard echoes it into its answer, so anything that is
+# not such a list is refused rather than reflected.
+_HEADER_NAME_LIST = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+(?:\s*,\s*[!#$%&'*+\-.^_`|~0-9A-Za-z]+)*")
 
 
 def _parse_block_tag(value: Any) -> int | None:
@@ -257,6 +280,50 @@ class GuardHandler(BaseHTTPRequestHandler):
         remote in `X-Forwarded-For`; the socket address is the fallback."""
         forwarded = (self.headers.get("x-forwarded-for") or "").split(",")[0].strip()
         return forwarded[:64] or self.address_string()
+
+    def end_headers(self) -> None:
+        """Every response may be read by a page from any origin.
+
+        This is the one place every answer passes through, including the
+        stdlib's own (`send_error` for a malformed request line or a method the
+        guard does not implement). Without the header a browser hides the
+        response from the page, so a dapp sees a network error where curl sees
+        the guard's named refusal. The guard takes no credentials and sets no
+        cookie, so any origin is allowed and `Allow-Credentials` is not sent.
+        """
+        self.send_header("access-control-allow-origin", "*")
+        super().end_headers()
+
+    def do_OPTIONS(self) -> None:  # noqa: N802 - stdlib signature
+        """Answer a CORS preflight here; nothing reaches the mirror.
+
+        A JSON-RPC `POST` carries `content-type: application/json`, which is
+        not a CORS-safelisted value, so a browser asks first. The page's own
+        list of request headers is echoed, so a client library that adds one is
+        not refused by the mirror; with none named the JSON content type is
+        allowed. An `OPTIONS` that is not a preflight gets the method list.
+        """
+        if self.headers.get("access-control-request-method") is None:
+            self.send_response(204)
+            self.send_header("allow", HTTP_METHODS)
+            self.end_headers()
+            return
+        requested = self.headers.get("access-control-request-headers")
+        if requested is None:
+            allowed_headers = DEFAULT_ALLOWED_HEADERS
+        else:
+            allowed_headers = requested.strip()
+            if not _HEADER_NAME_LIST.fullmatch(allowed_headers):
+                self._send_json(
+                    400,
+                    {"ok": False, "error": "access-control-request-headers is not a comma-separated list of header names"},
+                )
+                return
+        self.send_response(204)
+        self.send_header("access-control-allow-methods", HTTP_METHODS)
+        self.send_header("access-control-allow-headers", allowed_headers)
+        self.send_header("access-control-max-age", str(PREFLIGHT_MAX_AGE_S))
+        self.end_headers()
 
     def _send_json(self, status: int, payload: Any) -> None:
         body = json.dumps(payload, separators=(",", ":")).encode()
@@ -593,12 +660,33 @@ def main() -> int:
     if not args.allow_public and not is_loopback_host(host):
         LOG.error("refusing non-loopback bind %s:%s without --allow-public", host, port)
         return 2
-    server = GuardServer((host, port), GuardHandler)
-    server.upstream = args.upstream  # type: ignore[attr-defined]
-    server.upstream_timeout = args.upstream_timeout  # type: ignore[attr-defined]
-    server.max_body = args.max_body  # type: ignore[attr-defined]
+    server = build_server((host, port), args.upstream, args.upstream_timeout, args.max_body, chain_id, args.read_only)
+    LOG.info("listening on %s:%s -> %s (chain %s, read_only=%s)", host, port, args.upstream, chain_id, args.read_only)
+    LOG.info("allowed methods: %s", ", ".join(sorted(ALLOWED_METHODS)))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        LOG.info("stopping")
+    finally:
+        server.server_close()
+    return 0
+
+
+def build_server(
+    address: tuple[str, int],
+    upstream: str,
+    upstream_timeout: float,
+    max_body: int,
+    chain_id: int,
+    read_only: bool,
+) -> GuardServer:
+    """A bound guard for `chain_id`, not yet serving."""
+    server = GuardServer(address, GuardHandler)
+    server.upstream = upstream  # type: ignore[attr-defined]
+    server.upstream_timeout = upstream_timeout  # type: ignore[attr-defined]
+    server.max_body = max_body  # type: ignore[attr-defined]
     server.chain_id = chain_id  # type: ignore[attr-defined]
-    server.read_only = args.read_only  # type: ignore[attr-defined]
+    server.read_only = read_only  # type: ignore[attr-defined]
     server.chain_lock = threading.Lock()  # type: ignore[attr-defined]
     server.refresh_lock = threading.Lock()  # type: ignore[attr-defined]
     server.request_slots = threading.BoundedSemaphore(64)  # type: ignore[attr-defined]
@@ -611,15 +699,7 @@ def main() -> int:
     server.last_head_stalled = None  # type: ignore[attr-defined]
     server.last_head_change_at = 0.0  # type: ignore[attr-defined]
     server.advancing = None  # type: ignore[attr-defined]
-    LOG.info("listening on %s:%s -> %s (chain %s, read_only=%s)", host, port, args.upstream, chain_id, args.read_only)
-    LOG.info("allowed methods: %s", ", ".join(sorted(ALLOWED_METHODS)))
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        LOG.info("stopping")
-    finally:
-        server.server_close()
-    return 0
+    return server
 
 
 if __name__ == "__main__":

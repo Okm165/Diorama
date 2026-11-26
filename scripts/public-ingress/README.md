@@ -15,6 +15,17 @@ operator use. A public surface must never target a raw anvil port: anvil keeps
 unlocked dev accounts, and `anvil_reset`/`evm_revert` would let anyone rewind or
 re-fork the mirror.
 
+## Browser access
+
+A web page may call every public surface from any origin. Each answers a CORS
+preflight itself and sends `access-control-allow-origin: *` on every response,
+refusals and errors included; none takes credentials, so none sends
+`access-control-allow-credentials`. On the chain RPCs the guard answers the
+`OPTIONS` and never forwards it, and the method allowlist is the same for a
+page as for curl: the headers decide who may read an answer, not what is
+served. A page that cannot read a guard response sees only a network error, so
+a refusal carries the header too.
+
 ## Mirror faucet
 
 `scripts/mirror-faucet.py` lets a tester fund their own wallet without an
