@@ -43,6 +43,13 @@ impl AdminSurface<'_> {
         deal::deal(self, journal, req).await
     }
 
+    /// `POST /admin/deals` — several deals with one registry save and one
+    /// journal write ([`deal::deal_batch`]).
+    pub async fn deals(&self, reqs: &[deal::DealRequest]) -> Result<Vec<deal::DealOutcome>> {
+        let journal = self.journal_sink().await?;
+        deal::deal_batch(self, journal, reqs).await
+    }
+
     /// `POST /admin/feed` — the on-chain oracle control (the spot-plane twin
     /// of the venue sim's `/control/crash`): one scenario answer on a
     /// MirrorPriceFeed, fresh timestamp, strictly increasing round, journaled

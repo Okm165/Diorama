@@ -10,7 +10,7 @@ use crate::admin::{
     EpochResponse, PauseResponse, ResumeResponse, RewindRequest, RewindResponse, ShadowOutcome,
     ShadowRequest,
 };
-use crate::deal::{DealOutcome, DealRequest};
+use crate::deal::{DealBatchRequest, DealOutcome, DealRequest};
 use crate::engine::Engine;
 use crate::facts::Fact;
 use crate::feeds::FeedControlRequest;
@@ -87,6 +87,7 @@ pub fn shared_routes<E: Engine>() -> Router<Arc<E>> {
         .route("/admin/rewind", post(admin_rewind::<E>))
         .route("/admin/shadow", post(admin_shadow::<E>))
         .route("/admin/deal", post(admin_deal::<E>))
+        .route("/admin/deals", post(admin_deals::<E>))
         .route("/admin/feed", post(admin_feed::<E>))
         .route("/admin/epoch", post(admin_epoch::<E>))
         .route("/admin/probes", post(admin_probes::<E>))
@@ -160,6 +161,25 @@ async fn admin_deal<E: Engine>(
         });
     }
     Ok(Json(outcome))
+}
+
+/// `/admin/deals` — the faucet's batch: the deals of one drip on this chain,
+/// answered in order, saved once. Each applied deal is one fact, as on
+/// `/admin/deal`.
+async fn admin_deals<E: Engine>(
+    State(ctx): State<Arc<E>>,
+    Json(req): Json<DealBatchRequest>,
+) -> crate::Result<Json<Vec<DealOutcome>>, E::Error> {
+    let outcomes = ctx.admin().deals(&req.deals).await?;
+    for (deal, outcome) in req.deals.iter().zip(&outcomes) {
+        if outcome.ok {
+            ctx.plane().facts.publish(Fact::DealApplied {
+                chain: ctx.label(),
+                address: deal.to,
+            });
+        }
+    }
+    Ok(Json(outcomes))
 }
 
 /// `/admin/feed` — the on-chain oracle control: crash/rally/set a

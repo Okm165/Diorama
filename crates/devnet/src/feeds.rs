@@ -279,7 +279,9 @@ async fn write_owned_slots(
         // for a value that is already what rewind writes (harmless), never a
         // marked write the rewind cannot see.
         if let Some(sink) = journal {
-            sink.journal.record(
+            // `append`: the control writes several slots at one block, and
+            // `record` would keep the last slot's undo entry only.
+            sink.journal.append(
                 sink.at,
                 &[JournalEntry::Storage {
                     address: feed,
