@@ -53,6 +53,7 @@ impl Sim {
         // The maintenance is tiered from the live meta; with none (the feed
         // still warming) the requirement reads zero and no liquidation fires —
         // the pass fails open, never liquidating on an unknown requirement.
+        self.settle_unified_accounts(feed)?;
         let accounts = self.account_snapshot()?;
         let mut out = Vec::new();
         for (address, account) in accounts {
@@ -61,6 +62,33 @@ impl Sim {
             }
         }
         Ok(out)
+    }
+
+    /// Every unified account at its one balance before the pass reads it
+    /// ([`account::Account::settle_unified`]). The trade lane settles as it
+    /// goes; this is the pass for what did not come through it — a state file
+    /// written before the rule (a flat account still carrying a realized loss
+    /// in its ledger), a deal or a send into a unified account's perp wallet.
+    /// A control-owned account is a scenario input and keeps the shape its
+    /// patch gave it, as in [`Self::check_account`].
+    fn settle_unified_accounts(&self, feed: &MarketFeed) -> Result<()> {
+        let moved = self.with_state(|st| {
+            let mut moved = false;
+            for account in st.accounts.values_mut() {
+                let scripted = account
+                    .control
+                    .as_ref()
+                    .is_some_and(super::seed::AccountSeed::changes_account_state);
+                if !scripted {
+                    moved |= account.settle_unified(feed)?;
+                }
+            }
+            Ok(moved)
+        })?;
+        if moved {
+            self.touch();
+        }
+        Ok(())
     }
 
     /// The accounts snapshot (the decision loop mutates state, so it iterates
@@ -529,8 +557,15 @@ impl Sim {
     ) -> Result<()> {
         let (address, other) = parties;
         let (own, theirs) = fills;
-        let own_effect = self.with_account(address, |a| account::apply_fill(a, own, meta))?;
-        let their_effect = self.with_account(other, |a| account::apply_fill(a, theirs, meta))?;
+        // Each side realizes at the ADL price; a unified side settles it into
+        // its one balance like any other close.
+        let close = |a: &mut account::Account, facts: &account::FillFacts| {
+            let effect = account::apply_fill(a, facts, meta)?;
+            a.settle_unified(feed)?;
+            Ok(effect)
+        };
+        let own_effect = self.with_account(address, |a| close(a, own))?;
+        let their_effect = self.with_account(other, |a| close(a, theirs))?;
         for (who, facts, effect) in [(address, own, own_effect), (other, theirs, their_effect)] {
             self.record_fill(
                 who,

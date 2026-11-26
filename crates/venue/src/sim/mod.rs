@@ -518,6 +518,11 @@ impl Sim {
     /// every value-changing path uses this. `with_account` is the raw form for
     /// paths that must not touch funding (baseline stamps, control-plane
     /// patches).
+    ///
+    /// A unified account leaves at its one balance: the funding payment and
+    /// whatever `f` realized (pnl, fees, a released margin) settle into the
+    /// collateral token's spot balance ([`Account::settle_unified`]) — also
+    /// when `f` refused, because the funding accrued before it stands.
     fn with_account_now<T>(
         &self,
         address: Address,
@@ -527,7 +532,9 @@ impl Sim {
         let clock = self.clock(crate::now_ms())?;
         self.with_account(address, |account| {
             funding::accrue_funding(account, feed, clock)?;
-            f(account)
+            let out = f(account);
+            account.settle_unified(feed)?;
+            out
         })
     }
 

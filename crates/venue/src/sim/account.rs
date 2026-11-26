@@ -234,44 +234,91 @@ impl Account {
         credit_ledger(&mut self.perps, dex, amount, what)
     }
 
-    /// What the venue does when an account is switched to `unifiedAccount`: every
-    /// perp ledger's cash moves into the spot balance of the token its dex
-    /// margins against, so the account holds one balance. Measured on the live
-    /// venue's testnet (2026-11-18): perp-class USDC and a USDC HIP-3 dex's
-    /// balance both merge into spot, nothing is lost, and open positions and
-    /// resting orders stay untouched (their margin then reads as spot `hold`).
+    /// The unified account's **one balance per collateral token** (docs, account
+    /// abstraction modes: "single balance for each asset. This balance
+    /// collateralizes all cross margin positions in that asset and is unified
+    /// with spot balance in that asset"; the info endpoint: the spot
+    /// clearinghouse state "is the source of truth for trading account balance
+    /// across spot and perps"). Every dex's cash moves into the spot balance of
+    /// the token the dex margins against, in both directions: a surplus is
+    /// credited, a deficit is debited.
     ///
-    /// A ledger whose collateral token is not USDC follows the same rule,
-    /// measured on testnet too (12.99818 USDH on the `flxn` dex became 12.99818
-    /// USDH on spot, nothing converted to USDC). A negative
-    /// ledger (a perp view below its own cash) stays put: the unified equity
-    /// pools it with spot anyway, and a debt must not turn a spot balance
-    /// negative. A dex whose token the registry cannot name is left alone.
-    pub(crate) fn fold_ledgers_into_spot(&mut self, feed: &MarketFeed) -> Result<()> {
-        let funded: Vec<String> = self
-            .perps
-            .iter()
-            .filter(|(_, ledger)| ledger.balance > Decimal::ZERO)
-            .map(|(dex, _)| dex.clone())
-            .collect();
-        for dex in funded {
+    /// Measured on the live venue's testnet at the mode switch (2026-11-18):
+    /// perp-class USDC and a USDC HIP-3 dex's balance both merge into spot,
+    /// nothing is lost, and open positions and resting orders stay untouched
+    /// (their margin then reads as spot `hold`); a ledger whose collateral token
+    /// is not USDC follows the same rule (12.99818 USDH on the `flxn` dex became
+    /// 12.99818 USDH on spot, nothing converted to USDC). Measured on mainnet
+    /// after trading (2026-11-26, a flat unified account whose last 2,000 fills
+    /// carry 1,959 perp closes and +2,396,264 of closed pnl): the perp summary
+    /// reads `accountValue 0.0`, `totalRawUsd 0.0` and
+    /// `tokenToAvailableAfterMaintenance` equals the spot `total` — realized
+    /// pnl, fees and funding settle in the spot balance and nothing stays in a
+    /// perp class.
+    ///
+    /// The dex's cash is `ledger + isolated margin` ([`dex_margin`]): an
+    /// isolated open parks its margin on the position, and it is still inside
+    /// the spot `total` (the docs' ratio: `available = spotTotal −
+    /// isolatedMargin`), so an isolated leg leaves the ledger at minus its
+    /// margin and moves nothing.
+    ///
+    /// A deficit is paid from what the spot balance holds beyond its resting
+    /// orders' reserve; the part it cannot pay stays a negative ledger — the
+    /// account is under water, and that is the waterfall's to resolve, never a
+    /// negative spot balance. A dex whose token the registry cannot name is left
+    /// alone. Returns whether anything moved.
+    pub(crate) fn fold_ledgers_into_spot(&mut self, feed: &MarketFeed) -> Result<bool> {
+        let mut any = false;
+        let dexs: Vec<String> = self.perps.keys().cloned().collect();
+        for dex in dexs {
             let token = feed.collateral_token_of(&dex);
             let Some(coin) = feed.token_name(token) else {
                 continue;
             };
-            let amount = self.perp_balance(&dex);
+            let (_, isolated) = dex_margin(self, &dex)?;
+            let cash = add(self.perp_balance(&dex), isolated, "unified dex cash")?;
+            let moved = if cash.is_sign_negative() {
+                -(-cash).min(self.spot_beyond_reserve(token))
+            } else {
+                cash
+            };
+            if moved.is_zero() {
+                continue;
+            }
             credit_entry(
                 self,
                 crate::sim::TokenRef {
                     index: token,
                     coin: &coin,
                 },
-                amount,
-                "unified switch: perp ledger into spot",
+                moved,
+                "unified balance: perp ledger into spot",
             )?;
-            *self.perp_balance_mut(&dex) = Decimal::ZERO;
+            let ledger = self.perp_balance_mut(&dex);
+            *ledger = sub(*ledger, moved, "unified balance: perp ledger into spot")?;
+            any = true;
         }
-        Ok(())
+        Ok(any)
+    }
+
+    /// What the spot balance of `token` holds beyond its resting orders'
+    /// reserve (never negative): the most a perp deficit can take from it.
+    fn spot_beyond_reserve(&self, token: u32) -> Decimal {
+        self.spot.get(&token).map_or(Decimal::ZERO, |entry| {
+            (entry.total - entry.hold.max(Decimal::ZERO)).max(Decimal::ZERO)
+        })
+    }
+
+    /// Keep a unified account at its one balance after a settlement (a fill's
+    /// realized pnl and fees, a funding payment, a margin release): the merge
+    /// the mode switch runs ([`Self::fold_ledgers_into_spot`]). A standard
+    /// account's ledgers are its balances and stay where they are. Returns
+    /// whether anything moved.
+    pub(crate) fn settle_unified(&mut self, feed: &MarketFeed) -> Result<bool> {
+        if self.mode != UserAbstraction::UnifiedAccount {
+            return Ok(false);
+        }
+        self.fold_ledgers_into_spot(feed)
     }
 
     /// The dexes the account holds a non-flat position in, sorted (`""`
@@ -1229,11 +1276,11 @@ pub(crate) fn available_after_maintenance(
     if account.mode != UserAbstraction::UnifiedAccount {
         return Ok(Vec::new());
     }
-    // The unified pool is **one**: the perp classes' balances — positive or
-    // negative, a realized loss lives in the perp ledger until a class
-    // transfer sweeps it — are the same USDC the spot entry holds. The
-    // withdrawal bound is the pool, not the spot entry alone, or a negative
-    // perp class leaves money the account does not have withdrawable
+    // The unified pool is **one**: what a dex's ledger still carries — an
+    // isolated leg's parked margin, or a deficit the spot balance could not
+    // pay ([`Account::fold_ledgers_into_spot`]) — is the same USDC the spot
+    // entry holds. The withdrawal bound is the pool, not the spot entry alone,
+    // or a negative ledger leaves money the account does not have withdrawable
     // (measured 2026-11-23: a −28.41 perp class under a 35.82 spot entry let
     // the enforcement recall 35.82 and strand the loss on the venue's ledger;
     // the pool bound delivers 7.41 and the venue ends at zero). The caller's
@@ -2209,6 +2256,7 @@ pub(crate) fn liquidate_if_needed(
     }
     account.positions.retain(|coin, _| dex_of_coin(coin) != dex);
     account.credit_perp(dex, realized, "liquidated balance")?;
+    account.settle_unified(feed)?;
     Ok(Some(Liquidation {
         positions_closed: closed,
         account_value: v.margin_summary.account_value,
@@ -2563,6 +2611,158 @@ pub(crate) mod tests {
             Decimal::from(50) - hold + v.margin_summary.account_value,
             Decimal::from(60)
         );
+    }
+
+    /// A unified account with `spot` USDC and `ledger` on the default dex.
+    fn unified_account(spot: &str, ledger: &str) -> Account {
+        let mut account = Account {
+            perps: default_perps(ledger.parse().unwrap(), 0),
+            mode: UserAbstraction::UnifiedAccount,
+            ..Account::default()
+        };
+        account.spot.insert(
+            COLLATERAL_TOKEN,
+            SpotEntry {
+                coin: "USDC".into(),
+                total: spot.parse().unwrap(),
+                hold: Decimal::ZERO,
+                entry_ntl: Decimal::ZERO,
+            },
+        );
+        account
+    }
+
+    /// An isolated position parking `margin` on itself.
+    fn isolated_leg(margin: i64) -> Position {
+        Position {
+            szi: Decimal::ONE,
+            entry_px: Decimal::from(100),
+            leverage: LeverageType::Isolated,
+            leverage_value: 10,
+            margin_used: Decimal::from(margin),
+            isolated_margin: Decimal::from(margin),
+            funding_all_time: Decimal::ZERO,
+            funding_since_open: Decimal::ZERO,
+            funding_since_change: Decimal::ZERO,
+        }
+    }
+
+    /// **A unified account's realized loss and fees are in its spot balance.**
+    ///
+    /// The two measured shapes (2026-11-25, two flat unified accounts after
+    /// their perp was closed at a loss): the ledger kept the loss and the fees
+    /// as a negative perp class beside an undiminished spot total, so the
+    /// served spot row and the spot-balance precompile read 0.161370578 free
+    /// while the venue would release 0.051125898, and a transfer sized from the
+    /// row was refused whole. The real venue has one balance: the perp summary
+    /// of a flat unified account reads zero and what may leave is the spot
+    /// total.
+    #[test]
+    fn a_unified_accounts_realized_loss_settles_into_its_spot_balance() {
+        let feed = feed_with_meta(&[("HYPE", "61.66", "61.66")], meta_with_table("HYPE", 10));
+        for (spot, ledger, settled) in [
+            ("0.161370578", "-0.11024468", "0.051125898"),
+            ("0.20446198", "-0.1957002", "0.00876178"),
+        ] {
+            let settled: Decimal = settled.parse().unwrap();
+            let mut account = unified_account(spot, ledger);
+            // The shape before: the pool already bounds what may leave, but the
+            // spot row a reader sees does not say so.
+            assert_eq!(
+                available_after_maintenance(&account, &feed).unwrap(),
+                vec![(COLLATERAL_TOKEN, settled)]
+            );
+            assert_ne!(account.spot[&COLLATERAL_TOKEN].total, settled);
+
+            account.settle_unified(&feed).unwrap();
+
+            assert_eq!(account.spot[&COLLATERAL_TOKEN].total, settled);
+            assert_eq!(account.perp_balance(""), Decimal::ZERO);
+            let v = view(&account, &feed, "").unwrap();
+            assert_eq!(v.margin_summary.account_value, Decimal::ZERO);
+            assert_eq!(v.margin_summary.total_raw_usd, Decimal::ZERO);
+            assert_eq!(
+                available_after_maintenance(&account, &feed).unwrap(),
+                vec![(COLLATERAL_TOKEN, settled)],
+                "what may leave is the spot total, unchanged by the settlement"
+            );
+            // Settling again moves nothing.
+            account.settle_unified(&feed).unwrap();
+            assert_eq!(account.spot[&COLLATERAL_TOKEN].total, settled);
+        }
+    }
+
+    /// The settlement runs in both directions and never invents a balance: a
+    /// realized profit is credited, a loss larger than the spot balance leaves
+    /// the unpaid part as the perp deficit the waterfall reads, and a resting
+    /// spot order's reserve is not spent.
+    #[test]
+    fn the_unified_settlement_credits_a_profit_and_keeps_an_unpayable_deficit() {
+        let feed = feed_with_meta(&[("HYPE", "61.66", "61.66")], meta_with_table("HYPE", 10));
+
+        let mut profit = unified_account("5", "2.5");
+        profit.settle_unified(&feed).unwrap();
+        assert_eq!(profit.spot[&COLLATERAL_TOKEN].total, "7.5".parse().unwrap());
+        assert_eq!(profit.perp_balance(""), Decimal::ZERO);
+
+        let mut under_water = unified_account("0.05", "-0.2");
+        under_water.settle_unified(&feed).unwrap();
+        assert_eq!(under_water.spot[&COLLATERAL_TOKEN].total, Decimal::ZERO);
+        assert_eq!(under_water.perp_balance(""), "-0.15".parse().unwrap());
+
+        let mut reserved = unified_account("10", "-8");
+        reserved.spot.get_mut(&COLLATERAL_TOKEN).unwrap().hold = Decimal::from(4);
+        reserved.settle_unified(&feed).unwrap();
+        assert_eq!(reserved.spot[&COLLATERAL_TOKEN].total, Decimal::from(4));
+        assert_eq!(reserved.perp_balance(""), Decimal::from(-2));
+
+        // No spot row at all: nothing to pay from, and none is created.
+        let mut no_spot = Account {
+            perps: default_perps(Decimal::from(-1), 0),
+            mode: UserAbstraction::UnifiedAccount,
+            ..Account::default()
+        };
+        no_spot.settle_unified(&feed).unwrap();
+        assert!(no_spot.spot.is_empty());
+        assert_eq!(no_spot.perp_balance(""), Decimal::from(-1));
+    }
+
+    /// An isolated leg's margin is parked on its position and is still inside
+    /// the spot total (the docs' ratio: `available = spotTotal −
+    /// isolatedMargin`), so the ledger rests at minus that margin and only
+    /// what the dex realized beyond it settles.
+    #[test]
+    fn the_unified_settlement_leaves_an_isolated_legs_margin_where_it_is() {
+        let feed = feed_with_meta(&[("BTC", "100.0", "100.0")], meta_with_table("BTC", 10));
+        let mut account = unified_account("50", "-10");
+        account.positions.insert("BTC".into(), isolated_leg(10));
+        account.settle_unified(&feed).unwrap();
+        assert_eq!(account.spot[&COLLATERAL_TOKEN].total, Decimal::from(50));
+        assert_eq!(account.perp_balance(""), Decimal::from(-10));
+
+        // A fee of 3 on top of the parked margin: the fee settles, the margin stays.
+        *account.perp_balance_mut("") = Decimal::from(-13);
+        account.settle_unified(&feed).unwrap();
+        assert_eq!(account.spot[&COLLATERAL_TOKEN].total, Decimal::from(47));
+        assert_eq!(account.perp_balance(""), Decimal::from(-10));
+    }
+
+    /// A standard account's ledgers are its balances: nothing moves.
+    #[test]
+    fn a_standard_accounts_ledgers_are_not_settled_into_spot() {
+        let feed = feed_with_meta(&[("HYPE", "61.66", "61.66")], meta_with_table("HYPE", 10));
+        for mode in [UserAbstraction::Default, UserAbstraction::Disabled] {
+            for ledger in ["-0.11024468", "3"] {
+                let mut account = unified_account("0.161370578", ledger);
+                account.mode = mode;
+                account.settle_unified(&feed).unwrap();
+                assert_eq!(
+                    account.spot[&COLLATERAL_TOKEN].total,
+                    "0.161370578".parse().unwrap()
+                );
+                assert_eq!(account.perp_balance(""), ledger.parse().unwrap());
+            }
+        }
     }
 
     /// The served unified summary carries a **cross** position's margin too,

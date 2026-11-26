@@ -669,10 +669,43 @@ fn a_unified_account_liquidates_against_its_spot_collateral() {
     let before_spot = rig.sim.account(a).unwrap().unwrap().spot[&0].total;
     let (fill, _) = liquidates_at_the_served_price(&rig, a, "ETH", true);
     assert!(fill.liquidation.is_some());
-    // The loss settles into the perp ledger; the spot collateral is intact.
+    // The loss settles into the one balance: the spot total falls by exactly
+    // what the close realized, and the collateral covered it, so no perp class
+    // is left negative.
     let after = rig.sim.account(a).unwrap().unwrap();
-    assert_eq!(after.spot[&0].total, before_spot);
-    assert!(after.perp_balance("") < Decimal::ZERO);
+    assert!(fill.closed_pnl < Decimal::ZERO);
+    assert_eq!(
+        after.spot[&0].total,
+        before_spot + fill.closed_pnl - fill.fee
+    );
+    assert_eq!(after.perp_balance(""), Decimal::ZERO);
+}
+
+/// A flat unified account that still carries a realized loss in its ledger —
+/// a state written before the trade lane settled into spot, the measured
+/// 2026-11-25 shape — is at its one balance after the next pass, and the pass
+/// liquidates nothing: the account is flat and its pool is positive.
+#[test]
+fn the_pass_brings_a_flat_unified_account_to_its_one_balance() {
+    let rig = Rig::new();
+    let a = Address::repeat_byte(0xe2);
+    rig.fund_unified(a, "0.161370578");
+    rig.sim
+        .with_account(a, |acc| {
+            *acc.perp_balance_mut("") = dec("-0.11024468");
+            Ok(())
+        })
+        .unwrap();
+
+    assert!(rig.tick().is_empty());
+
+    let after = rig.sim.account(a).unwrap().unwrap();
+    assert_eq!(after.spot[&0].total, dec("0.051125898"));
+    assert_eq!(after.perp_balance(""), Decimal::ZERO);
+    assert_eq!(
+        rig.served(a, "").margin_summary.account_value,
+        Decimal::ZERO
+    );
 }
 
 /// The partial-liquidation rule is unchanged by the new trigger: above the

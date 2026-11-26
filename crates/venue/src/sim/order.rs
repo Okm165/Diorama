@@ -3819,10 +3819,42 @@ mod tests {
             view.perp_account_value + hold,
             "the served unified summary is the perp cash plus the spot-funded margin"
         );
+        // The margin is a hold on the one balance, not a debit of it; the
+        // fill's fee is paid from that balance, and no perp class keeps it.
+        let fee = sim
+            .user_fills(a)
+            .unwrap()
+            .pop()
+            .expect("the open's fill")
+            .fee;
+        assert!(fee > Decimal::ZERO, "the open pays the taker fee");
         assert_eq!(
             account.spot.get(&0).map(|e| e.total).unwrap_or_default(),
-            "1000".parse().unwrap(),
-            "the spot collateral was not consumed by the perp fill"
+            Decimal::from(1000) - fee,
+            "the spot balance pays the fee and nothing else"
+        );
+        assert_eq!(account.perp_balance(""), Decimal::ZERO);
+
+        // The close at a loss (bought at 101, sold at 100): the realized pnl and
+        // the second fee settle in the same balance, the perp summary reads
+        // zero, and what may leave the venue is the whole spot balance.
+        sim.order(&feed, a, &ioc(Side::Sell, "0.5")).unwrap();
+        let close = sim.user_fills(a).unwrap().pop().expect("the close's fill");
+        assert_eq!(close.closed_pnl, "-0.5".parse().unwrap());
+        let flat = sim.account(a).unwrap().unwrap();
+        let spot = flat.spot.get(&0).map(|e| e.total).unwrap_or_default();
+        assert_eq!(
+            spot,
+            Decimal::from(1000) - fee + close.closed_pnl - close.fee
+        );
+        assert_eq!(flat.perp_balance(""), Decimal::ZERO);
+        let view = super::super::account::view(&flat, &feed, "").unwrap();
+        assert_eq!(view.margin_summary.account_value, Decimal::ZERO);
+        assert_eq!(view.margin_summary.total_raw_usd, Decimal::ZERO);
+        assert_eq!(
+            super::super::account::available_after_maintenance(&flat, &feed).unwrap(),
+            vec![(0, spot)],
+            "a flat unified account may send its whole spot balance"
         );
 
         // A standard account's spot holdings are not margin: the same balance
