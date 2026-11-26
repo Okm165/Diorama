@@ -173,24 +173,24 @@ unbind-claims: ## Release the claims (delete the binder pod) before starting the
 
 ##@ Images (a machine cannot clone these: they are built here)
 
-# Every image is pinned by full version tag (see k8s/base/**/*.yaml). Pre-importing
+# Every image is pinned by full version tag (see k8s/base/**/*.yaml). Pre-pulling
 # them into the k3s containerd store keeps pod start-up independent of registry
-# DNS - measured: containerd's resolver can fail transiently while podman's
-# works, which turned a deploy into ImagePullBackOff.
+# DNS at deploy time (a pull at pod start once turned a deploy into ImagePullBackOff).
+# They are pulled by containerd itself, by `name:tag@digest`: that records the
+# exact reference the pods and check-pins name. (`podman save` of a digest
+# reference followed by `ctr images import` exits 0 but records no such name -
+# measured 2026-11-26, all four pins "MISSING" right after a clean import.)
 # Single source of truth: the manifests. LOCAL_IMAGES are the images this repo
 # builds (one binary per image, `--build-arg BIN`); PINNED_IMAGES are the
 # third-party references, pinned by tag *and* digest. Bumping a version means
 # editing the manifest once.
-deps: ## Pull + import the selected instance's pinned third-party images (no build)
+deps: ## Pull the selected instance's pinned third-party images into k3s (no build)
 	@for img in $(PINNED_IMAGES); do \
+	  if $(CTR) images ls -q 2>/dev/null | grep -qxF "$$img"; then printf "== %s present\n" "$$img"; continue; fi; \
 	  printf "== %s\n" "$$img"; \
-	  $(RUNTIME) pull -q "$$img" || exit 1; \
-	  rm -f "$(IMG_TAR)"; \
-	  $(RUNTIME) save -o "$(IMG_TAR)" "$$img" || exit 1; \
-	  $(CTR) images import "$(IMG_TAR)" >/dev/null || exit 1; \
+	  $(CTR) images pull "$$img" >/dev/null || exit 1; \
 	done
-	@rm -f "$(IMG_TAR)"
-	@echo "third-party images imported: $(PINNED_IMAGES)"
+	@echo "third-party images in k3s: $(PINNED_IMAGES)"
 
 # --no-cache is deliberate: a cached layer once survived a source change and
 # the old binary shipped under the pinned tag (measured 2026-11-12 - two
