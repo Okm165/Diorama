@@ -8,6 +8,7 @@ must not reach.
 | chain 1 RPC (`mainnet-1`) | `127.0.0.1:31556` → `public-rpc-guard.py` → raw anvil-t `127.0.0.1:31546` | eth_* reads, `eth_sendRawTransaction`, net_*, web3_* | anvil_*, evm_*, hardhat_*, debug_*, `eth_accounts`, `eth_sendTransaction`, eth_sign* |
 | chain 999 RPC (`hyperliquid-1`) | `127.0.0.1:31555` → `public-rpc-guard.py` → raw anvil-v `127.0.0.1:31545` | same | same |
 | venue (`venue`) | `127.0.0.1:31090` → venue-sim info port 8090 | `/info`, `/exchange`, `/ws`, `/health` | the control port 8091 (`/control/*`, metrics) |
+| explorer (its own Funnel node, optional) | `127.0.0.1:31571` / `31572` → Otterscan (static) | the explorer page; its data comes from the chain's RPC row above, started with `--explorer` | anything the guard refuses |
 | faucet (`venue` `/faucet`) | `127.0.0.1:31560` → `mirror-faucet.py` | `GET /faucet`, `POST /faucet/drip`, `GET /faucet/health` | engine admin beyond `/admin/deal` and `/admin/deals`; any amount other than `config/faucet.toml` |
 
 The raw anvil ports stay loopback-only and are what internal services and the
@@ -25,6 +26,45 @@ refusals and errors included; none takes credentials, so none sends
 page as for curl: the headers decide who may read an answer, not what is
 served. A page that cannot read a guard response sees only a network error, so
 a refusal carries the header too.
+
+## Block explorer
+
+Not installed by default. `scripts/mirror-explorer.py` runs Otterscan (a static
+page, pinned by tag and digest) for one mirror chain on a loopback port. The
+visitor's browser calls the chain's public RPC itself, so the explorer opens no
+new path to the mirror: a visitor reads exactly what that chain's guard serves.
+
+It needs three things on the host:
+
+1. The chain's guard started with `--explorer` (add the flag to the
+   `ExecStart` of `diorama-public-rpc-mainnet` / `-venue`). The flag adds nine
+   read-only methods to the allowlist: one block's details and transactions,
+   and one transaction's call tree, internal operations and revert data. Each
+   answered in about 3 ms on both mirrors (2026-11-26). Everything else stays
+   refused.
+2. `~/.config/diorama/public-ingress.env` with the two public RPC URLs:
+   `MAINNET_PUBLIC_RPC_URL=https://mainnet-1.<tailnet>.ts.net` and
+   `HYPEREVM_PUBLIC_RPC_URL=https://hyperliquid-1.<tailnet>.ts.net`.
+3. The units `diorama-explorer-mainnet` (127.0.0.1:31571) and
+   `diorama-explorer-venue` (127.0.0.1:31572), and a Funnel in front of each.
+   Otterscan serves from the root of its origin, so it cannot share a hostname
+   with an RPC whose root is the guard: it takes its own Funnel node, one port
+   per chain (`tailscale funnel --bg --https=443 http://127.0.0.1:31571`,
+   `--https=8443 http://127.0.0.1:31572`).
+
+What a visitor gets, measured with a guard copy and headless Chromium:
+
+| page | works | does not |
+|---|---|---|
+| home, block | latest block, block details, the block's transactions | |
+| transaction | overview, logs, the call tree (Trace), the revert data | State Diff (`trace_replayTransaction`, refused) |
+| address | balance, whether it is a contract | its transaction list and creator (`ots_searchTransactions*`, `ots_getContractCreator`, refused: they walk the chain's history, and below the pin that walk goes to the upstream provider) |
+
+Limits to tell a tester: a call tree or revert reason exists only while the
+node still holds that block's state (`--prune-history`: 32 blocks on chain 1,
+about 6 minutes; 500 on chain 999, about 8 minutes); there are no contract
+names or ABIs under a mirror's wire chain id; an epoch starts a new chain and
+the old one's pages are gone.
 
 ## Mirror faucet
 

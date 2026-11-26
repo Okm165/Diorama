@@ -87,6 +87,33 @@ ALLOWED_METHODS = frozenset(
     }
 )
 
+# What a block explorer page needs beyond the wallet set, served only with
+# `--explorer`. These are the Otterscan methods (anvil implements the `ots`
+# namespace, API level 8) that read one block or re-run one transaction:
+# measured on both mirrors 2026-11-26, each answered in about 3 ms. They give an
+# outsider what `debug_traceTransaction` would: the call tree and the revert
+# data of a transaction they sent.
+#
+# Not here, on purpose: `ots_searchTransactionsBefore`/`After`,
+# `ots_getContractCreator` and `ots_getTransactionBySenderAndNonce` walk the
+# chain's history for an address. Their cost on a mirror has not been measured
+# on a node that is not producing the testers' blocks, and on a fork a walk
+# below the pin is forwarded to the upstream provider. Without them an
+# explorer shows blocks and transactions but no per-address history.
+EXPLORER_METHODS = frozenset(
+    {
+        "ots_getApiLevel",
+        "ots_hasCode",
+        "ots_getBlockDetails",
+        "ots_getBlockDetailsByHash",
+        "ots_getBlockTransactions",
+        "ots_getTransactionError",
+        "ots_getInternalOperations",
+        "ots_traceTransaction",
+        "erigon_getHeaderByNumber",
+    }
+)
+
 BLOCKED_METHODS = frozenset(
     {
         "eth_accounts",
@@ -234,11 +261,16 @@ class GuardError(Exception):
     """A request the guard refuses before it reaches the mirror."""
 
 
+def served_methods(explorer: bool) -> frozenset[str]:
+    """Every method this guard forwards: the wallet set, plus the explorer set when it is on."""
+    return ALLOWED_METHODS | EXPLORER_METHODS if explorer else ALLOWED_METHODS
+
+
 def jsonrpc_error(request_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
 
 
-def validate_request(item: Any, head: int | None = None) -> tuple[str, int]:
+def validate_request(item: Any, head: int | None = None, explorer: bool = False) -> tuple[str, int]:
     if not isinstance(item, dict):
         raise GuardError("each JSON-RPC request must be an object")
     method = item.get("method")
@@ -246,6 +278,8 @@ def validate_request(item: Any, head: int | None = None) -> tuple[str, int]:
         raise GuardError("JSON-RPC request has no method")
     if method in BLOCKED_METHODS:
         raise GuardError(f"method {method!r} is not permitted on the public mirror RPC")
+    if explorer and method in EXPLORER_METHODS:
+        return method, 0
     if method not in ALLOWED_METHODS:
         raise GuardError(
             f"method {method!r} is not served on the public mirror RPC; "
@@ -439,7 +473,7 @@ class GuardHandler(BaseHTTPRequestHandler):
                     "last_checked_at": status["last_checked_at"],
                     "allowed_methods": sorted(
                         method
-                        for method in ALLOWED_METHODS
+                        for method in served_methods(self.server.explorer)  # type: ignore[attr-defined]
                         if not (self.server.read_only and method == "eth_sendRawTransaction")  # type: ignore[attr-defined]
                     ),
                 },
@@ -487,7 +521,7 @@ class GuardHandler(BaseHTTPRequestHandler):
             return
         head = self._chain_status()["head_block"]
         try:
-            validated = [validate_request(item, head) for item in items]
+            validated = [validate_request(item, head, self.server.explorer) for item in items]  # type: ignore[attr-defined]
             methods = [method for method, _ in validated]
             log_range = sum(blocks for _, blocks in validated)
             if log_range > MAX_LOG_RANGE_BLOCKS:
@@ -658,6 +692,11 @@ def main() -> int:
         action="store_true",
         help="refuse eth_sendRawTransaction (use on a stalled/read-only chain such as chain 1)",
     )
+    parser.add_argument(
+        "--explorer",
+        action="store_true",
+        help="also serve the read-only Otterscan methods a block explorer page calls (see EXPLORER_METHODS)",
+    )
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     args = parser.parse_args()
 
@@ -679,11 +718,13 @@ def main() -> int:
     if not args.allow_public and not is_loopback_host(host):
         LOG.error("refusing non-loopback bind %s:%s without --allow-public", host, port)
         return 2
-    server = build_server((host, port), args.upstream, args.upstream_timeout, args.max_body, chain_id, args.read_only)
+    server = build_server(
+        (host, port), args.upstream, args.upstream_timeout, args.max_body, chain_id, args.read_only, args.explorer
+    )
     LOG.info(
         "listening on %s:%s -> %s (chain %s, read_only=%s)", host, port, upstream_label(args.upstream), chain_id, args.read_only
     )
-    LOG.info("allowed methods: %s", ", ".join(sorted(ALLOWED_METHODS)))
+    LOG.info("allowed methods: %s", ", ".join(sorted(served_methods(args.explorer))))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -700,6 +741,7 @@ def build_server(
     max_body: int,
     chain_id: int,
     read_only: bool,
+    explorer: bool = False,
 ) -> GuardServer:
     """A bound guard for `chain_id`, not yet serving."""
     server = GuardServer(address, GuardHandler)
@@ -708,6 +750,7 @@ def build_server(
     server.max_body = max_body  # type: ignore[attr-defined]
     server.chain_id = chain_id  # type: ignore[attr-defined]
     server.read_only = read_only  # type: ignore[attr-defined]
+    server.explorer = explorer  # type: ignore[attr-defined]
     server.chain_lock = threading.Lock()  # type: ignore[attr-defined]
     server.refresh_lock = threading.Lock()  # type: ignore[attr-defined]
     server.request_slots = threading.BoundedSemaphore(64)  # type: ignore[attr-defined]

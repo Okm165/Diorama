@@ -1,0 +1,16 @@
+[Unit]
+Description=Diorama block explorer for the chain 999 mirror (Otterscan on 127.0.0.1:31572; the browser calls the public RPC guard)
+# A static page: it adds no path to the mirror. What a visitor reads is what the
+# chain's public RPC guard serves, so that guard must run with --explorer.
+After=network-online.target
+
+[Service]
+# HYPEREVM_PUBLIC_RPC_URL: the chain's public RPC URL, this host's fact.
+EnvironmentFile=%h/.config/diorama/public-ingress.env
+ExecStart=/usr/bin/python3 -I %h/workshop/daloc/Diorama/scripts/mirror-explorer.py --chain 999 --listen 127.0.0.1:31572 --rpc-url ${HYPEREVM_PUBLIC_RPC_URL}
+ExecStop=/usr/bin/podman stop --time 5 diorama-explorer-999
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

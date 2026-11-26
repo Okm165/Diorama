@@ -69,6 +69,38 @@ class AllowlistTest(unittest.TestCase):
             guard.validate_request(req("eth_call", [{"to": "0x" + "00" * 20}, "latest", {"0x": {}}]), head=1)
 
 
+class ExplorerMethodsTest(unittest.TestCase):
+    TX = "0x" + "ab" * 32
+
+    def test_explorer_methods_are_refused_unless_the_guard_was_started_with_them(self) -> None:
+        for method in guard.EXPLORER_METHODS:
+            with self.assertRaises(guard.GuardError, msg=method):
+                guard.validate_request(req(method, [self.TX]), head=100)
+            self.assertEqual(guard.validate_request(req(method, [self.TX]), head=100, explorer=True)[0], method)
+
+    def test_the_history_walks_and_every_cheatcode_stay_refused_with_the_explorer_on(self) -> None:
+        for method in (
+            "ots_searchTransactionsBefore",
+            "ots_searchTransactionsAfter",
+            "ots_getContractCreator",
+            "ots_getTransactionBySenderAndNonce",
+            "debug_traceTransaction",
+            "trace_replayTransaction",
+            "anvil_setBalance",
+            "evm_revert",
+            "eth_accounts",
+            "eth_sendTransaction",
+        ):
+            with self.assertRaises(guard.GuardError, msg=method):
+                guard.validate_request(req(method, [self.TX]), head=100, explorer=True)
+
+    def test_the_two_sets_do_not_overlap_and_health_lists_what_is_served(self) -> None:
+        self.assertFalse(guard.EXPLORER_METHODS & guard.ALLOWED_METHODS)
+        self.assertFalse(guard.EXPLORER_METHODS & guard.BLOCKED_METHODS)
+        self.assertEqual(guard.served_methods(False), guard.ALLOWED_METHODS)
+        self.assertEqual(guard.served_methods(True), guard.ALLOWED_METHODS | guard.EXPLORER_METHODS)
+
+
 class GetLogsTest(unittest.TestCase):
     def test_latest_tag_resolves_to_the_cached_head(self) -> None:
         _, blocks = guard.validate_request(req("eth_getLogs", [{"fromBlock": "0x5a", "toBlock": "latest"}]), head=100)
@@ -248,6 +280,20 @@ class BrowserAccessTest(unittest.TestCase):
             response, _ = self.call(method, path, body=body)
             self.assertEqual(response.status, status, (method, path))
             self.assertEqual(response.headers.get_all("access-control-allow-origin"), ["*"], (method, path))
+
+    def test_an_explorer_call_is_forwarded_only_by_a_guard_started_with_the_explorer(self) -> None:
+        response, _ = self.call("POST", body=req("ots_traceTransaction", ["0x" + "ab" * 32]))
+        self.assertEqual(response.status, 403)
+        self.assertNotIn("ots_traceTransaction", self.mirror.seen)  # type: ignore[attr-defined]
+        self.guard.explorer = True  # type: ignore[attr-defined]
+        response, body = self.call("POST", body=req("ots_traceTransaction", ["0x" + "ab" * 32]))
+        self.assertEqual(response.status, 200)
+        self.assertEqual(json.loads(body)["result"], "served:ots_traceTransaction")
+        response, body = self.call("GET", "/health")
+        self.assertIn("ots_traceTransaction", json.loads(body)["allowed_methods"])
+        # The wallet-only refusals are unchanged with the explorer on.
+        response, _ = self.call("POST", body=req("ots_searchTransactionsBefore", ["0x" + "00" * 20, 0, 25]))
+        self.assertEqual(response.status, 403)
 
     def test_a_busy_guard_says_so_to_the_page(self) -> None:
         slots = self.guard.request_slots  # type: ignore[attr-defined]
