@@ -419,8 +419,16 @@ logs-check: ## Deep log scan: warnings/errors per component (last 30 min, normal
 # is a call to it. So a scenario that moves the venue is followed by the pool,
 # a liquidation's sale is traded back, and a scenario that wants the pool away
 # from the venue holds it (`pool-hold`, always with an expiry).
-price: ## Move an asset's price everywhere: make price ASSET=WHYPE PCT=-10 | PRICE=52 [STEPS=3 STEP_SECS=20]
-	@KUBECTL="$(KUBECTL)" ./scripts/price.sh move "$(ASSET)" "$(PRICE)" "$(PCT)" "$(or $(STEPS),1)" "$(or $(STEP_SECS),20)"
+#
+# MODE=market is the controlled-test posture: the venue is served without
+# `controlOwned`, so the consumer reads the move as a market (it is still a
+# journaled scenario; see the README's "Market mode"). `basis` moves the venue's
+# perp alone and leaves the spot pair, the feeds and the pool on their sources.
+price: ## Move an asset's price everywhere: make price ASSET=WHYPE PCT=-10 | PRICE=52 [STEPS=3 STEP_SECS=20] [MODE=owned|market]
+	@KUBECTL="$(KUBECTL)" ./scripts/price.sh move "$(ASSET)" "$(PRICE)" "$(PCT)" "$(or $(STEPS),1)" "$(or $(STEP_SECS),20)" "$(or $(MODE),owned)"
+
+basis: ## Move an asset's venue perp alone (basis widening): make basis ASSET=WHYPE BP=+80 [STEPS=1 STEP_SECS=20] [MODE=owned|market]
+	@KUBECTL="$(KUBECTL)" ./scripts/price.sh basis "$(ASSET)" "$(BP)" "$(or $(STEPS),1)" "$(or $(STEP_SECS),20)" "$(or $(MODE),owned)"
 
 price-reset: ## Release scenarios to their sources: make price-reset [ASSET=WHYPE] (every asset and held feed without ASSET)
 	@KUBECTL="$(KUBECTL)" ./scripts/price.sh reset "$(ASSET)"
@@ -519,5 +527,5 @@ help: ## Show this help
 	secrets snapshot snapshot-force snapshot-diorama-mainnet snapshot-diorama-venue snapshot-diorama-cctp \
 	snapshot-status epoch port-forward endpoints status logs logs-check smoke \
 	mirror-freshness substrate-attest pin-show backfill prune-blobs \
-	price price-reset price-status feed-outage pool-hold \
+	price basis price-reset price-status feed-outage pool-hold \
 	test-engine config-check config-lint fitness ci lint design-assertions ast-scope help

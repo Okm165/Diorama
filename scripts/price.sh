@@ -5,6 +5,10 @@
 #   make price ASSET=WHYPE PCT=-10          a signed percentage of where it is now
 #   make price ASSET=WHYPE PRICE=52         an absolute price (USD)
 #   make price ASSET=WHYPE PCT=-30 STEPS=3  the same move in equal steps, STEP_SECS apart
+#   make price ASSET=WHYPE PCT=-12 MODE=market
+#                                           the same move, the venue served as a market
+#   make basis ASSET=WHYPE BP=+80 [MODE=market]
+#                                           the venue's perp alone, BP basis points
 #   make price-reset [ASSET=WHYPE]          back to the sources (every asset without ASSET)
 #   make feed-outage ASSET=WHYPE            stop writing the asset's feeds: they age
 #   make pool-hold ASSET=WHYPE SECS=600 [PCT=-5 | PRICE=58]
@@ -35,6 +39,30 @@
 # `pool-hold` stops the arbitrageur on that pool for SECS (and, with PCT or
 # PRICE, swaps the pool to the dislocated price first). The hold ends at its
 # expiry or at `price-reset`.
+#
+# MODE says how the venue's held markets are SERVED, nothing else:
+#   owned   (the default) the served context carries `controlOwned`, and the
+#           consumer refuses the mark as a risk input, on purpose;
+#   market  the controlled-test posture: the same mark, oracle and book with
+#           no ownership bit, so the consumer reads an ordinary market and its
+#           risk path runs on a usable venue read. It is a scenario all the
+#           same: the simulator keeps the hold, its reason and its journal
+#           (GET /control/scenarios), `price-status` and `substrate-attest`
+#           name it, and `price-reset` releases it. A market-mode move enters
+#           the consumer's price history like a real one: it moves measured
+#           volatility until it ages out of the window.
+# Funding is never held by a price move in either mode: the served rate is the
+# live venue's, and `fundingOwned` stays unset (a funding scenario is
+# `/control/set_funding`, which marks it).
+#
+# The basis verb moves the venue's perp market(s) for the asset alone — mark,
+# oracle and the perp's book, by BP basis points of where the perp is — and
+# leaves the venue's spot pair, the chain feeds and the pool on their sources:
+# the simulator's arbitrageur keeps the pool on the live market underneath a
+# perp-only hold, so the move opens a basis instead of being arbitraged away.
+#
+# An asset is named by its row in config/scenario.toml or by its reference
+# venue market (`HYPE` is the WHYPE row, `ETH` the WETH row).
 #
 # The outage is the feed-only verb: `/admin/feed/pause` stops the feed's
 # writer and nothing restates the round, so it ages past the consumer's bound.
@@ -96,9 +124,18 @@ py() { python3 -I -c "$@"; }
 # ---- an asset's planes --------------------------------------------------------
 
 VENUE=""; FEED_1=""; FEED_999=""; POOL_999=""
+row_of_market() { # row_of_market <venue market> -> the row whose reference market it is
+  local row
+  for row in $(assets); do
+    [ "$(conf "asset.$row" venue | awk '{print $1}')" = "$1" ] && { echo "$row"; return 0; }
+  done
+  return 0
+}
 resolve() { # resolve <asset>: fills the plane variables
-  local asset="$1"
+  local asset="$1" row
   [ -n "$asset" ] || die "ASSET is required (config/scenario.toml lists them: $(assets | tr '\n' ' '))"
+  row=$(row_of_market "$asset")
+  if ! assets | grep -qxF "$asset" && [ -n "$row" ]; then asset="$row"; fi
   if assets | grep -qxF "$asset"; then
     VENUE=$(conf "asset.$asset" venue); FEED_1=$(conf "asset.$asset" feed_1)
     FEED_999=$(conf "asset.$asset" feed_999); POOL_999=$(conf "asset.$asset" pool_999)
@@ -122,6 +159,33 @@ venue_price() { # venue_price <coin> -> "<oracle-or-mid> <mark-or-mid> <owned>"
         | jq -r --arg c "$coin" '[.[0].universe, .[1]] | transpose | map(select(.[0].name == $c)) | .[0][1]
             | if . == null then "? ? ?" else "\(.oraclePx) \(.markPx) \(.controlOwned // false)" end' ;;
   esac
+}
+
+is_spot() { case "$1" in @*|*/*) return 0 ;; *) return 1 ;; esac; }
+perps() { local coin; for coin in $VENUE; do is_spot "$coin" || echo "$coin"; done; }
+
+# The simulator's scenario record (GET /control/scenarios): every held price
+# with its posture and scope, and the journal. An image older than market mode
+# does not serve it: the default move still works there, market mode and the
+# basis verb refuse.
+SCENARIOS=""
+scenarios() {
+  local out code
+  out=$($KUBECTL -n "$V_NS" exec deploy/venue-sim -- curl -sS -m 30 -w '\n%{http_code}' localhost:8091/control/scenarios) \
+    || die "venue-sim in $V_NS did not answer"
+  code=${out##*$'\n'}
+  if [ "$code" = 200 ]; then SCENARIOS=${out%$'\n'*}; else SCENARIOS=""; fi
+}
+held_row() { # held_row <coin> -> the scenario record's held entry for it
+  [ -n "$SCENARIOS" ] || return 0
+  echo "$SCENARIOS" | jq -c --arg c "$1" '.held[] | select(.coin == $c)'
+}
+need_scenarios() { # need_scenarios <what>
+  scenarios
+  [ -n "$SCENARIOS" ] || die "$1 needs a venue-sim that serves GET /control/scenarios (the image predates it: roll the venue images first)"
+}
+check_mode() {
+  case "$1" in owned|market) ;; *) die "MODE is owned (the default) or market, not '$1'" ;; esac
 }
 
 # The reference a move starts from: the first venue market's price, or (an
@@ -180,13 +244,59 @@ pool_step() { # pool_step <pool> [price] -> what the step did, one line
 
 # ---- the verbs ------------------------------------------------------------------
 
+# How a venue market is held, in words: nothing (its source), an owned
+# scenario, or a market-mode one (served without controlOwned).
+held_line() { # held_line <coin> <served controlOwned>
+  local row
+  row=$(held_row "$1")
+  if [ -z "$row" ]; then
+    [ "$2" = true ] && echo 'scenario-owned' || echo ''
+    return 0
+  fi
+  echo "$row" | jq -r --argjson now "$(date -u +%s)" '
+    (if .posture == "market" then "SCENARIO, market mode (served WITHOUT controlOwned)" else "scenario-owned" end)
+    + (if .scope == "perp" then ", perp only (basis)" else "" end)
+    + (if .since_ms > 0 then ", held \($now - (.since_ms / 1000 | floor)) s" else "" end)
+    + (if (.reason // "") != "" then " by \(.reason)" else "" end)
+    + (if .live_oracle != null then "; live oracle \(.live_oracle)" else "" end)'
+}
+
+# The perp's basis against the asset's other planes, in basis points: its
+# spot pair's mid and its chain feeds (the planes a basis move leaves).
+feed_px() { # feed_px <chain> <name> -> "<answer> <decimals>", or nothing
+  [ -n "$2" ] || return 0
+  feed_row "$1" "$2" | jq -r 'if .confirmed_answer == null then "" else "\(.confirmed_answer) \(.decimals)" end'
+}
+basis_line() {
+  local perp spot="" coin
+  perp=$(perps | head -1); [ -n "$perp" ] || return 0
+  for coin in $VENUE; do if is_spot "$coin"; then spot="$coin"; break; fi; done
+  [ -n "$spot$FEED_1$FEED_999" ] || return 0
+  set -- $(venue_price "$perp")
+  py '
+import sys
+from decimal import Decimal
+perp, spot_name, spot_px, feed_1, feed_999 = sys.argv[1:6]
+if perp == "?": sys.exit(0)
+p = Decimal(perp); parts = []
+if spot_name and spot_px not in ("", "?"):
+    parts.append("vs %s %+.1f bp" % (spot_name, (p / Decimal(spot_px) - 1) * 10000))
+for chain, feed in (("1", feed_1.split()), ("999", feed_999.split())):
+    if len(feed) == 2:
+        parts.append("vs feed %s %+.1f bp" % (chain, (p / Decimal(feed[0]).scaleb(-int(feed[1])) - 1) * 10000))
+if parts: print("  basis  perp %s oracle " % sys.argv[6] + ", ".join(parts))
+' "$1" "$spot" "$( [ -n "$spot" ] && venue_price "$spot" | awk '{print $1}')" "$(feed_px 1 "$FEED_1")" "$(feed_px 999 "$FEED_999")" "$perp"
+}
+
 status_asset() { # one line per plane
   local asset="$1" coin row
   resolve "$asset"
+  [ -n "$SCENARIOS" ] || scenarios
   for coin in $VENUE; do
     set -- $(venue_price "$coin")
-    printf '  venue  %-22s oracle %-14s mark %-14s %s\n' "$coin" "$1" "$2" "$([ "$3" = true ] && echo 'scenario-owned' || echo '')"
+    printf '  venue  %-22s oracle %-14s mark %-14s %s\n' "$coin" "$1" "$2" "$(held_line "$coin" "$3")"
   done
+  basis_line
   for chain in 1 999; do
     [ "$chain" = 1 ] && name="$FEED_1" || name="$FEED_999"
     [ -n "$name" ] || continue
@@ -202,11 +312,25 @@ status_asset() { # one line per plane
   fi
 }
 
-apply_price() { # apply_price <asset> <price>: every plane to one number
-  local asset="$1" price="$2" coin chain name row answer
+# Hold one venue market at a price: the plain body on the default (owned,
+# asset-wide) path, so an image older than market mode still answers it; the
+# posture, scope and reason otherwise.
+venue_hold() { # venue_hold <coin> <price> <mode> <scope> <reason>
+  local body
+  if [ "$3" = owned ] && [ "$4" = asset ] && [ -z "$SCENARIOS" ]; then
+    body=$(jq -cn --arg c "$1" --arg p "$2" '{coin: $c, price: $p}')
+  else
+    body=$(jq -cn --arg c "$1" --arg p "$2" --arg m "$3" --arg s "$4" --arg r "$5" \
+      '{coin: $c, price: $p, mode: $m, scope: $s, reason: $r}')
+  fi
+  sim_control price "$body" | jq -r 'if .served_control_owned == false then "held at \(.mark) (market mode: served without controlOwned)"
+    elif .mark != null then "owned at \(.mark)" else "owned" end'
+}
+
+apply_price() { # apply_price <asset> <price> <mode> <reason>: every plane to one number
+  local asset="$1" price="$2" mode="${3:-owned}" reason="${4:-}" coin chain name row answer
   for coin in $VENUE; do
-    sim_control price "$(jq -cn --arg c "$coin" --arg p "$price" '{coin: $c, price: $p}')" >/dev/null
-    printf '  %s  venue  %-12s owned at %s\n' "$(now)" "$coin" "$price"
+    printf '  %s  venue  %-12s %s\n' "$(now)" "$coin" "$(venue_hold "$coin" "$price" "$mode" asset "$reason")"
   done
   for chain in 999 1; do
     [ "$chain" = 1 ] && name="$FEED_1" || name="$FEED_999"
@@ -224,11 +348,14 @@ apply_price() { # apply_price <asset> <price>: every plane to one number
   fi
 }
 
-move() { # move <asset> <price> <pct> <steps> <step_secs>
-  local asset="$1" price="$2" pct="$3" steps="${4:-1}" step_secs="${5:-20}" ref targets i=0 p
+move() { # move <asset> <price> <pct> <steps> <step_secs> <mode>
+  local asset="$1" price="$2" pct="$3" steps="${4:-1}" step_secs="${5:-20}" mode="${6:-owned}" ref targets i=0 p reason
+  check_mode "$mode"
   resolve "$asset"
   [ -n "$price" ] || [ -n "$pct" ] || die "give PRICE=<usd> or PCT=<signed percent>"
   [ -z "$price" ] || [ -z "$pct" ] || die "give PRICE or PCT, not both"
+  if [ "$mode" = market ]; then need_scenarios "MODE=market"; else scenarios; fi
+  reason="make price ASSET=$1${pct:+ PCT=$pct}${price:+ PRICE=$price} STEPS=$steps MODE=$mode"
   ref=$(reference)
   # The steps: equal parts of the way from where the asset is to the target,
   # at the feed's precision (8 decimals).
@@ -242,12 +369,57 @@ if target <= 0 or steps < 1: sys.exit("the target must be a positive price and S
 for i in range(1, steps + 1):
     print(format((ref + (target - ref) * i / steps).quantize(Decimal("0.00000001")).normalize(), "f"))
 ' "$ref" "$price" "$pct" "$steps") || die "$targets"
-  echo "== $(now)  $asset: from $ref to $(echo "$targets" | tail -1)${pct:+ ($pct %)} in $steps step(s)"
+  echo "== $(now)  $asset: from $ref to $(echo "$targets" | tail -1)${pct:+ ($pct %)} in $steps step(s), MODE=$mode"
+  [ "$mode" = owned ] || market_caveat "$asset"
   for p in $targets; do
     i=$((i + 1))
     [ "$i" = 1 ] || sleep "$step_secs"
-    apply_price "$asset" "$p"
+    apply_price "$asset" "$p" "$mode" "$reason"
   done
+  scenarios
+  status_asset "$asset"
+}
+
+market_caveat() {
+  echo "  market mode: the venue is served WITHOUT controlOwned, so the consumer reads this move as a real market."
+  echo "  It is journaled as a scenario (GET /control/scenarios, make price-status, make substrate-attest);"
+  echo "  it enters the consumer's price history like a real move and moves measured volatility until it ages out."
+  echo "  make price-reset ASSET=$1 releases it."
+}
+
+basis() { # basis <asset> <bp> <steps> <step_secs> <mode>: the venue's perp alone
+  local asset="$1" bp="$2" steps="${3:-1}" step_secs="${4:-20}" mode="${5:-owned}" list ref targets i=0 p coin reason left
+  check_mode "$mode"
+  resolve "$asset"
+  [ -n "$bp" ] || die "give BP=<signed basis points> (the perp's move from where it is)"
+  list=$(perps); [ -n "$list" ] || die "$asset has no venue perp in $CONF (venue = \"$VENUE\")"
+  need_scenarios "make basis"
+  reason="make basis ASSET=$1 BP=$bp STEPS=$steps MODE=$mode"
+  set -- $(venue_price "$(echo "$list" | head -1)")
+  [ "$1" != "?" ] || die "the venue serves no price for $(echo "$list" | head -1)"
+  ref=$1
+  targets=$(py '
+import sys
+from decimal import Decimal, getcontext
+getcontext().prec = 50
+ref, bp, steps = Decimal(sys.argv[1]), Decimal(sys.argv[2]), int(sys.argv[3] or 1)
+target = ref * (1 + bp / 10000)
+if target <= 0 or steps < 1: sys.exit("the target must be a positive price and STEPS at least 1")
+for i in range(1, steps + 1):
+    print(format((ref + (target - ref) * i / steps).quantize(Decimal("0.00000001")).normalize(), "f"))
+' "$ref" "$bp" "$steps") || die "$targets"
+  echo "== $(now)  $asset: the venue perp alone, from $ref to $(echo "$targets" | tail -1) ($bp bp) in $steps step(s), MODE=$mode"
+  left="$(for coin in $VENUE; do if is_spot "$coin"; then printf 'venue %s, ' "$coin"; fi; done)${FEED_1:+feed 1 $FEED_1, }${FEED_999:+feed 999 $FEED_999, }${POOL_999:+pool 999 $POOL_999 (the arbitrageur keeps it on the live market), }"
+  echo "  left on their sources: ${left%, }"
+  [ "$mode" = owned ] || market_caveat "$asset"
+  for p in $targets; do
+    i=$((i + 1))
+    [ "$i" = 1 ] || sleep "$step_secs"
+    for coin in $list; do
+      printf '  %s  venue  %-12s %s (perp only)\n' "$(now)" "$coin" "$(venue_hold "$coin" "$p" "$mode" perp "$reason")"
+    done
+  done
+  scenarios
   status_asset "$asset"
 }
 
@@ -299,6 +471,19 @@ reset() { # reset [asset]
     [ -z "$held" ] || die "chain $chain still holds: $held"
   done
   echo "  no feed is held on either chain"
+  # Whatever venue price is still held (a market outside the table, a
+  # control route called by hand), in either posture.
+  scenarios
+  if [ -n "$SCENARIOS" ]; then
+    echo "$SCENARIOS" | jq -r '.held[].coin' | while IFS= read -r held; do
+      sim_control price "$(jq -cn --arg c "$held" '{coin: $c}')" >/dev/null
+      printf '  %s  venue  %-12s handed back to the live market\n' "$(now)" "$held"
+    done
+    scenarios
+    held=$(echo "$SCENARIOS" | jq -r '[.held[].coin] | join(", ")')
+    [ -z "$held" ] || die "the venue still holds: $held"
+    echo "  no venue price is held"
+  fi
 }
 
 outage() { # outage <asset>: stop writing its feeds
@@ -342,6 +527,7 @@ print(format(target.quantize(Decimal("0.00000001")).normalize(), "f"))
 
 status() { # status [asset]
   local asset="$1"
+  scenarios
   for asset in ${asset:-$(assets)}; do
     echo "== $(now)  $asset"
     status_asset "$asset"
@@ -350,9 +536,10 @@ status() { # status [asset]
 
 case "${1:-}" in
   move)   shift; move "$@" ;;
+  basis)  shift; basis "$@" ;;
   reset)  reset "${2:-}" ;;
   outage) outage "${2:-}" ;;
   hold)   hold "${2:-}" "${3:-}" "${4:-}" "${5:-}" ;;
   status) status "${2:-}" ;;
-  *) die "usage: price.sh move <asset> <price|''> <pct|''> [steps] [step_secs] | reset [asset] | outage <asset> | hold <asset> <secs> <price|''> <pct|''> | status [asset]" ;;
+  *) die "usage: price.sh move <asset> <price|''> <pct|''> [steps] [step_secs] [owned|market] | basis <asset> <bp> [steps] [step_secs] [owned|market] | reset [asset] | outage <asset> | hold <asset> <secs> <price|''> <pct|''> | status [asset]" ;;
 esac

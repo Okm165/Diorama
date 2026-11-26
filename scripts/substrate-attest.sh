@@ -139,6 +139,68 @@ else
   bad "venue-sim /readyz ${sim_ready:-unreachable}"
 fi
 
+# The scenario record (GET /control/scenarios). A held venue price is a
+# scenario's, not the market's — and a market-mode hold (`make price …
+# MODE=market`, `make basis … MODE=market`) is served WITHOUT `controlOwned`,
+# so nothing in the market data says so. This pass names every one in force,
+# and every market-mode window of the last day (released ones too): the
+# consumer's price history, and the volatility it measures from it, carry a
+# market-mode move like a real one until it ages out.
+scenarios=$("$K" -n "$NS_VENUE" exec deploy/venue-sim -- curl -sf -m 15 localhost:8091/control/scenarios 2>/dev/null </dev/null || true)
+if [ -z "$scenarios" ]; then
+  warning "venue-sim serves no scenario record (GET /control/scenarios: an image older than market mode); a held venue price is visible only by its controlOwned bit"
+else
+  while IFS='|' read -r kind line; do
+    case "$kind" in
+      ok) ok "$line" ;;
+      warn) warning "$line" ;;
+      info) info "$line" ;;
+    esac
+  done < <(printf '%s' "$scenarios" | python3 -I -c '
+import json, sys, time
+d = json.load(sys.stdin)
+now = time.time() * 1000
+def ago(ms): return "%d s" % ((now - ms) / 1000) if ms else "unknown age"
+def utc(ms): return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ms / 1000))
+held = d.get("held", [])
+for h in held:
+    scope = ", perp only (basis: the spot pair, the feeds and the pool stay on their sources)" if h["scope"] == "perp" else ""
+    live = " (live oracle %s)" % h["live_oracle"] if h.get("live_oracle") else ""
+    if h["posture"] == "market":
+        print("warn|venue %s HELD at %s%s by a MARKET-MODE scenario%s, %s, by %s: served WITHOUT controlOwned, so the consumer reads it as a market - evidence from this window is a scenario, not organic data (make price-reset ends it)"
+              % (h["coin"], h["mark"], live, scope, ago(h["since_ms"]), h["reason"] or "an unnamed caller"))
+    else:
+        print("warn|venue %s HELD at %s%s by an owned scenario%s, %s, by %s: served controlOwned (the consumer refuses it as a risk input)"
+              % (h["coin"], h["mark"], live, scope, ago(h["since_ms"]), h["reason"] or "an unnamed caller"))
+for coin in d.get("scripted_books", []):
+    print("warn|venue %s book scripted by /control/set_book (served controlOwned)" % coin)
+for coin in d.get("funding", []):
+    print("warn|venue %s funding held by /control/set_funding (served fundingOwned)" % coin)
+if d.get("stalled_until_ms"):
+    print("warn|venue live plane STALLED until %s (the staleness drill)" % utc(d["stalled_until_ms"]))
+if not held and not d.get("scripted_books") and not d.get("funding") and not d.get("stalled_until_ms"):
+    print("ok|no venue scenario in force: every venue market is served from the live venue")
+# Market-mode windows of the last 24 h, from the journal.
+open_at, windows = {}, []
+for e in d.get("journal", []):
+    coin, act = e["coin"], e["action"]
+    if act == "hold" and e.get("posture") == "market":
+        open_at.setdefault(coin, e)
+    elif act == "hold":
+        if coin in open_at: windows.append((open_at.pop(coin), e["at_ms"]))
+    elif act == "release" and coin in open_at:
+        windows.append((open_at.pop(coin), e["at_ms"]))
+    elif act == "reset":
+        windows += [(start, e["at_ms"]) for start in open_at.values()]
+        open_at = {}
+windows += [(start, None) for start in open_at.values()]
+for start, end in windows:
+    if (end or now) < now - 86400000: continue
+    print("info|market-mode scenario on venue %s (%s) %s .. %s, by %s: in the consumer price history (and its measured volatility) like a real move until it ages out"
+          % (start["coin"], start.get("scope", "asset"), utc(start["at_ms"]), utc(end) if end else "now", start.get("reason") or "an unnamed caller"))
+')
+fi
+
 echo "== consumer deployment code =="
 [ -n "$CONSUMER_REGISTRY_PATH" ] \
   || CONSUMER_REGISTRY_PATH=$("$K" -n "$NS_CONSUMER" exec deploy/gateway -- printenv CHAIN_REGISTRY_FILE 2>/dev/null | tr -d '\r')

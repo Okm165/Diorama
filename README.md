@@ -273,7 +273,7 @@ data that any host can re-download.
 | `diorama-mainnet/engine-state` | 10Gi | 7.5Mi | mainnet engine | `cursor.json`, `journal/` (rewind), `shadow.json` (the COW record of T's writes), `drift.jsonl` | **copy** (7.5 Mi): exactness for ~0 cost. Re-derive = re-follow from the pin + re-scan T's own blocks into the shadow registry (the rewind window is lost) |
 | `diorama-venue/anvil-v-state` | 20Gi | 1.4Gi | `anvil-v` | `/state/pin` (51273700), `anvil-state.json` (257 Mi), fork cache, seven pre-epoch backups | **copy** (~260 Mi w/o backups): V's epoch state. Re-derive = a fresh pin; the venue's writes are gone |
 | `diorama-venue/engine-state` | 10Gi | 5.8Mi | venue engine | `cursor.json`, `shadow.json` (5.8 Mi — the venue's write record), `drift.jsonl`; the journal is empty | **copy** (5.8 Mi): without it a same-pin re-fork cannot restore the venue's writes (ADR 0003) and the write-backs are only recoverable from a re-scan |
-| `diorama-venue/venue-sim-state` | 5Gi | 120Ki | `venue-sim` | `sim.json` (the market/account scenario), `feed.json`, dated backups | **copy** (120Ki). Re-derive = `/control/reset` blanks the account plane and the sim re-seeds from its config |
+| `diorama-venue/venue-sim-state` | 5Gi | 120Ki | `venue-sim` | `sim.json` (the market/account scenario), `feed.json` (held prices and their provenance), `scenario-journal.json` (every price hold and release), dated backups | **copy** (120Ki). Re-derive = `/control/reset` blanks the account plane and the sim re-seeds from its config |
 | `diorama-cctp/cctp-state` | 5Gi | 760Ki | `cctp-bridge` | `cctp.json` (watcher cursors + in-flight ledger), `retired/` | **copy** (760Ki). Re-derive = the watcher re-scans both chains; a burn in flight at the cut needs re-attesting |
 
 Total claimed: 1990 GiB. Total live data: ~624 GiB. `k3s`' local-path
@@ -514,6 +514,57 @@ owns the market, and each engine holds the feed and restates the scripted
 answer every 300 s (`scripted_feed_heartbeat_secs`). Chain 1's pools are not
 moved (they are forked mainnet pools the engine mirrors every block, so they
 already carry the real market's arbitrage) and the output says so on each run.
+
+**Market mode and the basis move (the controlled-test posture).** By default a
+held venue price is served with the mirror's `controlOwned` bit, and the
+consumer refuses it as a risk input on purpose — so on the default posture a
+unified book's venue leg reads as unusable and a stress shows the refusal path,
+never the product's behaviour on a usable read. Two verbs exist for the
+stresses that need the other path:
+
+```sh
+make price ASSET=WHYPE PCT=-12 STEPS=3 STEP_SECS=60 MODE=market   # ASSET=HYPE names the same row
+make basis ASSET=WHYPE BP=+80 [STEPS=1 STEP_SECS=20] [MODE=market]
+make price-status ASSET=WHYPE     # names the hold, its posture and the live price under it
+make price-reset ASSET=WHYPE      # releases it (or everything, without ASSET)
+```
+
+- `MODE=market` moves every plane exactly as the default does (venue mark,
+  oracle and book; the chain feeds; the pool, through the arbitrageur), and
+  serves the venue context **without** `controlOwned`: the consumer reads an
+  ordinary market. `MODE=owned` is the default and is unchanged.
+- `make basis` moves the venue's **perp** alone — mark, oracle and the perp's
+  book, by `BP` basis points of where the perp is — and leaves the venue's spot
+  pair, the chain feeds and the pool on their sources: the arbitrageur keeps the
+  pool on the live market underneath a perp-only hold, and the print loop keeps
+  the chain print there. The status line prints the perp's basis against the
+  spot pair and each feed. It takes `MODE` the same way.
+- **Funding is never held by either verb.** The served rate stays the live
+  venue's and `fundingOwned` stays unset — correct, because nothing scripted
+  it. A real premium move would also move funding; a stress that needs that
+  holds funding with `/control/set_funding`, which is served `fundingOwned`.
+- **A held price is never overwritten by the live feed.** The live context keeps
+  landing underneath (so the account plane's `time` stays an honest stamp) and
+  is not served for the coin until `price-reset`, in either posture.
+- **It is still a scenario, and the record says so.** The simulator keeps each
+  hold's posture, scope, start and the command that set it, and an append-only
+  journal of every hold and release (`GET /control/scenarios` on 8091, persisted
+  in `scenario-journal.json` beside `feed.json`, kept through a reset, cleared
+  only by `make epoch`). `make price-status` prints it per market;
+  `make substrate-attest` warns on every hold in force and lists every
+  market-mode window of the last 24 h, released ones included.
+
+**The evidence caveat.** A market-mode move is indistinguishable from a real
+one in the market data. It enters the consumer's price history like a real
+move, so it moves the volatility the consumer measures from that history (and
+anything derived from it) until it ages out of the window. Evidence gathered
+during or after one must name it: take the window from the attestation or the
+journal, and treat anything measured over it as a scenario's, not organic.
+
+| route (8091) | body | effect |
+|---|---|---|
+| `POST /control/price` | `{"coin": "HYPE", "price": "54.5", "mode": "market", "scope": "perp", "reason": "…"}` | hold the coin's mark, oracle and book at `price`; `mode` `owned` (default) or `market`, `scope` `asset` (default) or `perp`; no `price` hands the coin back |
+| `GET /control/scenarios` | | every held price (posture, scope, since, reason, the live price under it, whether it is served `controlOwned`), scripted books, held funding, the stall, the journal |
 
 **The chain-999 pools have an arbitrageur.** A v3 pool on V is the fork pin's
 state plus the devnet's own swaps — the follow cannot mirror a pool's storage —

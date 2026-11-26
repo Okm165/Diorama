@@ -70,7 +70,12 @@
 #     traded after it: `make price` (the venue is owned at the scenario's
 #     number; the verb also steps the pool there itself, at once), the
 #     simulator's /control/crash, /control/rally and /control/price, and
-#     `make price-reset` (the live market again);
+#     `make price-reset` (the live market again). The posture does not
+#     matter: a `MODE=market` move (served without controlOwned) is followed
+#     exactly like an owned one;
+#   * a perp-only hold (`make basis`) is NOT followed: the reference stays the
+#     live market underneath it, so the pool stays where the market is and the
+#     perp opens a basis against it. The basis verb is how the perp moves alone;
 #   * what moves only a chain feed leaves the pool with the venue:
 #     `make feed-outage`, and `make price` for an asset with no venue market
 #     (USDC, STETH). The feed ages or disagrees; the market still trades;
