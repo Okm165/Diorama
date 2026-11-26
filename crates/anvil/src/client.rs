@@ -491,15 +491,17 @@ impl Rpc {
 
     fn transport(endpoint: &str, method: &str, source: reqwest::Error) -> Error {
         Error::Transport {
-            endpoint: endpoint.to_string(),
+            endpoint: endpoint.into(),
             method: method.to_string(),
-            source,
+            // reqwest prints the request URL in its own message; the endpoint
+            // is already named by its label.
+            source: source.without_url(),
         }
     }
 
     fn status(endpoint: &str, method: &str, status: u16, body: &str) -> Error {
         Error::Status {
-            endpoint: endpoint.to_string(),
+            endpoint: endpoint.into(),
             method: method.to_string(),
             status,
             body: truncate(body, 300).to_string(),
@@ -508,7 +510,7 @@ impl Rpc {
 
     fn rpc(endpoint: &str, method: &str, payload: RpcError) -> Error {
         Error::Rpc {
-            endpoint: endpoint.to_string(),
+            endpoint: endpoint.into(),
             method: method.to_string(),
             payload,
         }
@@ -516,7 +518,7 @@ impl Rpc {
 
     fn decode(endpoint: &str, method: &str, source: serde_json::Error) -> Error {
         Error::Decode {
-            endpoint: endpoint.to_string(),
+            endpoint: endpoint.into(),
             method: method.to_string(),
             source,
         }
@@ -524,7 +526,7 @@ impl Rpc {
 
     fn encode(endpoint: &str, method: &str, source: serde_json::Error) -> Error {
         Error::Encode {
-            method: format!("{method} ({endpoint})"),
+            method: format!("{method} ({})", crate::endpoint_label(endpoint)),
             source,
         }
     }
@@ -720,7 +722,7 @@ impl Rpc {
             Ok(answer) => answer,
             Err(fault) => {
                 tracing::debug!(
-                    endpoint = %endpoint,
+                    endpoint = %crate::endpoint_label(endpoint),
                     method,
                     error = %fault,
                     "endpoint transport fault; cooling it down and trying the next endpoint"
@@ -730,13 +732,13 @@ impl Rpc {
         };
         if endpoint_fault(status, &text) {
             tracing::debug!(
-                endpoint = %endpoint,
+                endpoint = %crate::endpoint_label(endpoint),
                 method,
                 status = status.as_u16(),
                 "endpoint fault; cooling it down and trying the next endpoint"
             );
             return Err(Error::EndpointFault {
-                endpoint: endpoint.to_string(),
+                endpoint: endpoint.into(),
                 method: method.to_string(),
                 detail: format!("HTTP {}: {}", status.as_u16(), truncate(&text, 300)),
             });
@@ -745,14 +747,14 @@ impl Rpc {
             Ok(packet) => Ok(packet),
             Err(fault) => {
                 tracing::debug!(
-                    endpoint = %endpoint,
+                    endpoint = %crate::endpoint_label(endpoint),
                     method,
                     error = %fault,
                     "endpoint answered a body that is not JSON-RPC; cooling it down and trying \
                      the next endpoint"
                 );
                 Err(Error::EndpointFault {
-                    endpoint: endpoint.to_string(),
+                    endpoint: endpoint.into(),
                     method: method.to_string(),
                     detail: format!("HTTP {}: {fault}", status.as_u16()),
                 })
@@ -802,7 +804,7 @@ impl HeadWitness {
                 });
             if head.is_none_or(|head| head.to::<u64>() < self.floor) {
                 return Err(Error::BlockMissing {
-                    endpoint: endpoint.to_string(),
+                    endpoint: endpoint.into(),
                     n: self.floor,
                 });
             }
@@ -953,7 +955,7 @@ impl Rpc {
     fn retire_capabilities(&self, endpoint: &str, roles: &[&str]) {
         for role in self.pool.retire_capabilities(endpoint, roles) {
             tracing::warn!(
-                endpoint,
+                endpoint = %crate::endpoint_label(endpoint),
                 capability = %role,
                 "endpoint refused a capability-gated method (-32601); its claim is retired for \
                  this process and the pool stops admitting it for that capability"
@@ -968,7 +970,7 @@ impl Rpc {
         let retired = self.pool.retire_capability(url, role);
         if retired {
             tracing::warn!(
-                endpoint = url,
+                endpoint = %crate::endpoint_label(url),
                 capability = role,
                 "endpoint refused a capability-gated method (-32601); its claim is retired for \
                  this process and the pool stops admitting it for that capability"
@@ -1151,7 +1153,7 @@ impl Rpc {
 
     fn batch_task_error_text(&self, message: String) -> Error {
         Error::Rpc {
-            endpoint: self.url().to_string(),
+            endpoint: self.url().into(),
             method: "batch".to_string(),
             payload: RpcError {
                 code: -1,
@@ -1271,7 +1273,7 @@ impl Rpc {
                 ),
                 Err(payload) => {
                     return Err(Error::Rpc {
-                        endpoint: self.url().to_string(),
+                        endpoint: self.url().into(),
                         method: "batch".to_string(),
                         payload,
                     })
@@ -1292,7 +1294,7 @@ impl Rpc {
             Ok(raw) => serde_json::from_str::<Option<T>>(raw.get())
                 .map_err(|source| Self::decode(self.url(), method, source)),
             Err(payload) => Err(Error::Rpc {
-                endpoint: self.url().to_string(),
+                endpoint: self.url().into(),
                 method: method.to_string(),
                 payload,
             }),
@@ -1341,7 +1343,7 @@ impl Rpc {
             ResponsePacket::Single(response) => match Self::response_result(response) {
                 Err(payload) => Err(Self::rpc(&endpoint, "batch", payload)),
                 Ok(_) => Err(Error::BatchDecode {
-                    endpoint,
+                    endpoint: endpoint.into(),
                     request: truncate(body.get(), 600).to_string(),
                     source: serde_json::Error::custom("a single success answer to a batch call"),
                 }),
@@ -1482,7 +1484,7 @@ impl Rpc {
                 Ok(got) if got == expected => verified += 1,
                 Ok(got) => {
                     return Err(Error::WrongChain {
-                        endpoint: self.pool.url(index).to_string(),
+                        endpoint: self.pool.url(index).into(),
                         got,
                         want: expected,
                     });
@@ -1500,7 +1502,7 @@ impl Rpc {
         self.call_opt(BLOCK_BY_NUMBER, (U64::from(n), txs.full()))
             .await?
             .ok_or_else(|| Error::BlockMissing {
-                endpoint: self.url().to_string(),
+                endpoint: self.url().into(),
                 n,
             })
     }
@@ -1525,7 +1527,7 @@ impl Rpc {
             .next()
             .flatten()
             .ok_or_else(|| Error::BlockMissing {
-                endpoint: self.url().to_string(),
+                endpoint: self.url().into(),
                 n,
             })
             .and_then(|raw| self.decode_item("head_and_block", Some(raw)))?;
@@ -2541,6 +2543,68 @@ mod tests {
                 .expect("write response");
         });
         (format!("http://{address}"), handle)
+    }
+
+    /// Everything a fault can print: its message, its `Debug`, and every
+    /// source down the chain (what a fatal error logs).
+    fn every_printing_of(error: &Error) -> String {
+        use std::error::Error as _;
+        let mut printed = format!("{error} | {error:?}");
+        let mut source = error.source();
+        while let Some(cause) = source {
+            printed.push_str(&format!(" | {cause} | {cause:?}"));
+            source = cause.source();
+        }
+        printed
+    }
+
+    /// An endpoint URL can carry its provider's key in the userinfo, the path
+    /// or the query. No fault of a call to it prints the key: not the
+    /// transport fault of a closed port (reqwest's own message names the
+    /// request URL), not a JSON-RPC refusal, not an unparsable answer.
+    #[tokio::test]
+    async fn no_fault_prints_the_endpoint_url() {
+        const KEY: &str = "k3yK3yk3yK3yk3yK3yk3yK3y";
+        let keyed = |base: &str| {
+            let address = base.trim_start_matches("http://");
+            format!("http://user:{KEY}@{address}/node/v1/{KEY}?apikey={KEY}")
+        };
+
+        // A closed port: bound, read, and released before the call.
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            format!("http://{}", listener.local_addr().expect("local address"))
+        };
+        let rpc = Rpc::new(&keyed(&closed), Duration::from_secs(5)).unwrap();
+        let error = rpc
+            .call_raw("eth_blockNumber", crate::NO_PARAMS)
+            .await
+            .expect_err("nothing listens");
+        let printed = every_printing_of(&error);
+        assert!(!printed.contains(KEY), "{printed}");
+        assert!(
+            printed.contains(&closed),
+            "the label names the endpoint: {printed}"
+        );
+
+        for body in [
+            r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"execution reverted"}}"#,
+            "<html>not json-rpc</html>",
+        ] {
+            let (base, server) = serve_once(body);
+            let rpc = Rpc::new(&keyed(&base), Duration::from_secs(5)).unwrap();
+            let error = rpc
+                .call_raw("eth_call", crate::NO_PARAMS)
+                .await
+                .expect_err("a refusal or an unparsable answer");
+            server.join().unwrap();
+            let printed = every_printing_of(&error);
+            assert!(!printed.contains(KEY), "{printed}");
+            assert!(
+                printed.contains(&base),
+                "the label names the endpoint: {printed}"
+            );
+        }
     }
 
     /// A node's `invalid block height` answer is not a retryable internal

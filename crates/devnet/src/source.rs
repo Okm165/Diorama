@@ -363,7 +363,7 @@ fn note_absent(
 ) {
     tracing::warn!(
         source = what,
-        url = %spec.url,
+        endpoint = %diorama_anvil::endpoint_label(&spec.url),
         capability = capability.name(),
         retired,
         "a declared capability is not served by this endpoint - the claim and the provider \
@@ -380,6 +380,8 @@ async fn audit_endpoint(
     rpc: &diorama_anvil::Rpc,
     gaps: &mut Vec<String>,
 ) -> Vec<Capability> {
+    // The endpoint's printable name: its URL can carry a key.
+    let endpoint = diorama_anvil::endpoint_label(&spec.url);
     let head = match rpc
         .call_endpoint::<U64>(index, "eth_blockNumber", diorama_anvil::NO_PARAMS)
         .await
@@ -388,7 +390,7 @@ async fn audit_endpoint(
         Err(error) => {
             // Not even a height: the endpoint is cooling for the process and
             // every claim it made is unverified.
-            gaps.push(format!("{}: unreachable ({error})", spec.url));
+            gaps.push(format!("{endpoint}: unreachable ({error})"));
             return Vec::new();
         }
     };
@@ -413,12 +415,11 @@ async fn audit_endpoint(
                 // gap, exactly as before.
                 let retired = rpc.retire_capability(&spec.url, role);
                 note_absent(what, spec, capability, retired);
-                gaps.push(format!("{}: {} absent", spec.url, capability.name()));
+                gaps.push(format!("{endpoint}: {} absent", capability.name()));
             }
             Probe::Unknown(error) => {
                 gaps.push(format!(
-                    "{}: {} unverified ({error})",
-                    spec.url,
+                    "{endpoint}: {} unverified ({error})",
                     capability.name()
                 ));
             }
@@ -426,7 +427,7 @@ async fn audit_endpoint(
     }
     tracing::info!(
         source = what,
-        url = %spec.url,
+        endpoint = %endpoint,
         declared = ?spec.roles,
         confirmed = ?confirmed.iter().map(|c| c.name()).collect::<Vec<_>>(),
         "capability audit: endpoint claims vs measured answers"

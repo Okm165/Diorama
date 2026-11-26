@@ -507,8 +507,8 @@ impl diorama_devnet::engine::EngineService for Ctx {
 
     fn log_start(ctx: &Self) {
         tracing::info!(
-            source = %ctx.source_rpc.url(),
-            target_rpc = %ctx.target_rpc.url(),
+            source = %diorama_anvil::endpoint_label(ctx.source_rpc.url()),
+            target_rpc = %diorama_anvil::endpoint_label(ctx.target_rpc.url()),
             pin = ?diorama_devnet::pin::resolved_pin(&ctx.pin),
             watchlist = ctx.mirror.scope().watch().accounts.len(),
             "mirror engine starting"

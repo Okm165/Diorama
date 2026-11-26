@@ -58,20 +58,26 @@ pub enum Error {
     /// hand-built client cannot smuggle a non-HTTP scheme into an HTTP pool
     /// (or a non-WS scheme into the venue's websocket pool).
     #[error("{endpoint:?} is not a valid endpoint for this transport")]
-    InvalidEndpoint { endpoint: String },
+    InvalidEndpoint { endpoint: crate::EndpointLabel },
 
     /// One endpoint attribute is unusable (a zero weight would make weighted
     /// admission undefined; a zero log-range cap would make every chunk
     /// empty). Refused at pool construction, where the config's typo is
     /// still attributable to one URL.
     #[error("{endpoint}: invalid endpoint attribute: {detail}")]
-    InvalidEndpointAttribute { endpoint: String, detail: String },
+    InvalidEndpointAttribute {
+        endpoint: crate::EndpointLabel,
+        detail: String,
+    },
 
     /// The same URL was declared twice with different attributes. Keeping
     /// the first silently would make the deployment's actual chain/weight
     /// depend on list order; the config is ambiguous, so the pool refuses it.
     #[error("{endpoint}: duplicate URL with conflicting attributes: {detail}")]
-    ConflictingEndpointAttributes { endpoint: String, detail: String },
+    ConflictingEndpointAttributes {
+        endpoint: crate::EndpointLabel,
+        detail: String,
+    },
 
     /// An `eth_getLogs` range exceeds the endpoint's declared cap. The client
     /// refuses it locally instead of forwarding a request the provider will
@@ -94,7 +100,7 @@ pub enum Error {
     /// the boot assert names it and refuses the pool.
     #[error("{endpoint} is chain {got}, expected {want}")]
     WrongChain {
-        endpoint: String,
+        endpoint: crate::EndpointLabel,
         got: u64,
         want: u64,
     },
@@ -104,7 +110,7 @@ pub enum Error {
     /// caller sees this only when every round is exhausted.
     #[error("{endpoint}: {method}: endpoint fault: {detail}")]
     EndpointFault {
-        endpoint: String,
+        endpoint: crate::EndpointLabel,
         method: String,
         detail: String,
     },
@@ -134,7 +140,7 @@ pub enum Error {
 
     #[error("{endpoint}: {method}: transport")]
     Transport {
-        endpoint: String,
+        endpoint: crate::EndpointLabel,
         method: String,
         #[source]
         source: reqwest::Error,
@@ -157,7 +163,7 @@ pub enum Error {
     /// protocol. A JSON-RPC error on a non-2xx status is [`Error::Rpc`].
     #[error("{endpoint}: {method}: HTTP {status}: {body}")]
     Status {
-        endpoint: String,
+        endpoint: crate::EndpointLabel,
         method: String,
         status: u16,
         body: String,
@@ -170,14 +176,14 @@ pub enum Error {
     /// and `data` verbatim.
     #[error("{endpoint}: {method}: {payload}")]
     Rpc {
-        endpoint: String,
+        endpoint: crate::EndpointLabel,
         method: String,
         payload: RpcError,
     },
 
     #[error("{endpoint}: {method}: decoding the answer")]
     Decode {
-        endpoint: String,
+        endpoint: crate::EndpointLabel,
         method: String,
         #[source]
         source: serde_json::Error,
@@ -207,7 +213,7 @@ pub enum Error {
     /// correlation can be reconstructed from the error alone.
     #[error("{endpoint}: batch response did not parse (request was {request})")]
     BatchDecode {
-        endpoint: String,
+        endpoint: crate::EndpointLabel,
         request: String,
         #[source]
         source: serde_json::Error,
@@ -220,7 +226,10 @@ pub enum Error {
 
     /// The node does not have the block: a fact the caller gates on, named.
     #[error("{endpoint}: block {n} is not available")]
-    BlockMissing { endpoint: String, n: u64 },
+    BlockMissing {
+        endpoint: crate::EndpointLabel,
+        n: u64,
+    },
 
     /// A submitted write mined and REVERTED (receipt status 0x0).
     /// `eth_sendTransaction` answering a hash proves admission, not
@@ -368,7 +377,7 @@ impl Error {
             | Error::Rpc { endpoint, .. }
             | Error::Decode { endpoint, .. }
             | Error::BatchDecode { endpoint, .. }
-            | Error::BlockMissing { endpoint, .. } => endpoint,
+            | Error::BlockMissing { endpoint, .. } => endpoint.as_str(),
         }
     }
 }

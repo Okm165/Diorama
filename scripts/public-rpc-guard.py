@@ -44,6 +44,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -603,6 +604,24 @@ def derive_advancing(
     return advancing, last_change_at
 
 
+def upstream_label(url: str) -> str:
+    """What a log line may say about the upstream: `scheme://host[:port]`.
+
+    The userinfo, the path and the query are dropped: an RPC URL can carry a
+    provider key in any of them. A value that does not parse is not echoed.
+    """
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return "<unreadable upstream>"
+    if not parts.scheme or not host:
+        return "<unreadable upstream>"
+    if ":" in host:
+        host = f"[{host}]"
+    return f"{parts.scheme}://{host}" + (f":{port}" if port is not None else "")
+
+
 def parse_listen(raw: str) -> tuple[str, int]:
     host, sep, port = raw.rpartition(":")
     if not sep or not host:
@@ -661,7 +680,9 @@ def main() -> int:
         LOG.error("refusing non-loopback bind %s:%s without --allow-public", host, port)
         return 2
     server = build_server((host, port), args.upstream, args.upstream_timeout, args.max_body, chain_id, args.read_only)
-    LOG.info("listening on %s:%s -> %s (chain %s, read_only=%s)", host, port, args.upstream, chain_id, args.read_only)
+    LOG.info(
+        "listening on %s:%s -> %s (chain %s, read_only=%s)", host, port, upstream_label(args.upstream), chain_id, args.read_only
+    )
     LOG.info("allowed methods: %s", ", ".join(sorted(ALLOWED_METHODS)))
     try:
         server.serve_forever()

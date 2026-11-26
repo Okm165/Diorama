@@ -345,17 +345,19 @@ impl EndpointPool {
                 continue;
             }
             if !scheme.accepts(&spec.url) {
-                return Err(Error::InvalidEndpoint { endpoint: spec.url });
+                return Err(Error::InvalidEndpoint {
+                    endpoint: spec.url.into(),
+                });
             }
             if spec.weight == 0 {
                 return Err(Error::InvalidEndpointAttribute {
-                    endpoint: spec.url,
+                    endpoint: spec.url.into(),
                     detail: "weight must be >= 1".into(),
                 });
             }
             if spec.max_log_range == 0 {
                 return Err(Error::InvalidEndpointAttribute {
-                    endpoint: spec.url,
+                    endpoint: spec.url.into(),
                     detail: "max_log_range must be > 0".into(),
                 });
             }
@@ -364,7 +366,7 @@ impl EndpointPool {
                 Some(known) if same_attributes(known, &spec) => {}
                 Some(_) => {
                     return Err(Error::ConflictingEndpointAttributes {
-                        endpoint: spec.url,
+                        endpoint: spec.url.into(),
                         detail: "the same URL is declared with different roles/chain_id/weight/max_log_range"
                             .into(),
                     });
@@ -434,7 +436,7 @@ impl EndpointPool {
             if let Some(declared) = spec.chain_id {
                 if declared != expected {
                     return Err(Error::WrongChain {
-                        endpoint: self.url(index).to_string(),
+                        endpoint: self.url(index).into(),
                         got: declared,
                         want: expected,
                     });
@@ -801,7 +803,7 @@ impl EndpointPool {
                 AttemptOutcome::Fault(fault) => {
                     self.record_failure(index, now_ms());
                     tracing::debug!(
-                        endpoint = %self.url(index),
+                        endpoint = %crate::endpoint_label(self.url(index)),
                         "endpoint fault; cooling it down and trying the next endpoint"
                     );
                     *last = Some(fault);

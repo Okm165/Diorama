@@ -33,23 +33,26 @@ pub enum BeaconError {
         source: reqwest::Error,
     },
 
-    #[error("beacon {url} transport")]
+    /// The beacon node is named by its label in every variant: the request
+    /// URL can carry a provider key, and the route adds nothing the caller
+    /// does not already say.
+    #[error("beacon {endpoint} transport")]
     Transport {
-        url: String,
+        endpoint: diorama_anvil::EndpointLabel,
         #[source]
         source: reqwest::Error,
     },
 
-    #[error("beacon {url}: HTTP {status}: {body}")]
+    #[error("beacon {endpoint}: HTTP {status}: {body}")]
     Status {
-        url: String,
+        endpoint: diorama_anvil::EndpointLabel,
         status: u16,
         body: String,
     },
 
-    #[error("beacon {url}: bad json")]
+    #[error("beacon {endpoint}: bad json")]
     Decode {
-        url: String,
+        endpoint: diorama_anvil::EndpointLabel,
         #[source]
         source: serde_json::Error,
     },
@@ -83,7 +86,7 @@ pub(crate) struct TopUpBody {
 /// read as a missing object.
 fn decode_json<T: serde::de::DeserializeOwned>(url: &str, text: &str) -> Result<T, BeaconError> {
     serde_json::from_str(text).map_err(|source| BeaconError::Decode {
-        url: url.to_string(),
+        endpoint: url.into(),
         source,
     })
 }
@@ -227,8 +230,8 @@ impl BeaconClient {
             .send()
             .await
             .map_err(|source| BeaconError::Transport {
-                url: url.clone(),
-                source,
+                endpoint: url.as_str().into(),
+                source: source.without_url(),
             })?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
@@ -246,8 +249,8 @@ impl BeaconClient {
             .send()
             .await
             .map_err(|source| BeaconError::Transport {
-                url: url.to_string(),
-                source,
+                endpoint: url.into(),
+                source: source.without_url(),
             })?;
         self.body_text(url, resp).await
     }
@@ -257,12 +260,12 @@ impl BeaconClient {
     async fn body_text(&self, url: &str, resp: reqwest::Response) -> Result<String, BeaconError> {
         let status = resp.status();
         let text = resp.text().await.map_err(|source| BeaconError::Transport {
-            url: url.to_string(),
-            source,
+            endpoint: url.into(),
+            source: source.without_url(),
         })?;
         if !status.is_success() {
             return Err(BeaconError::Status {
-                url: url.to_string(),
+                endpoint: url.into(),
                 status: status.as_u16(),
                 body: truncate(&text, 160).to_string(),
             });

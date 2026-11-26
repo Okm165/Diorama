@@ -231,7 +231,11 @@ fn read_outcome(
     error: tokio_tungstenite::tungstenite::Error,
 ) -> SessionOutcome {
     if delivered {
-        tracing::warn!(url = %url, error = %error, "market websocket read failed; reconnecting");
+        tracing::warn!(
+            endpoint = %diorama_anvil::endpoint_label(url),
+            error = %error,
+            "market websocket read failed; reconnecting"
+        );
         SessionOutcome::Served
     } else {
         SessionOutcome::Failed(WsError::Read(error))
@@ -298,7 +302,7 @@ impl WsClient {
                     SessionOutcome::Failed(error) => {
                         self.pool.record_failure(index, now_ms());
                         tracing::warn!(
-                            url = %url,
+                            endpoint = %diorama_anvil::endpoint_label(&url),
                             error = %error,
                             "market websocket endpoint failed; trying the next endpoint"
                         );
@@ -520,7 +524,7 @@ impl WsClient {
                     state.delivered = true;
                     self.feed.metrics.mark_ws_up();
                     self.pool.record_success(index, now_ms());
-                    tracing::info!(url = %url, "market websocket live");
+                    tracing::info!(endpoint = %diorama_anvil::endpoint_label(url), "market websocket live");
                 }
             }
             Frame::Control => {}
@@ -534,7 +538,7 @@ impl WsClient {
                 // missing coin behind the same staleness gate, and the relay
                 // does not ask for it again for a while.
                 tracing::warn!(
-                    url = %url,
+                    endpoint = %diorama_anvil::endpoint_label(url),
                     coin = %coin,
                     "venue refused one coin subscription; keeping the session"
                 );

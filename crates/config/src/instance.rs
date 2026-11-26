@@ -239,8 +239,9 @@ fn check_seen(
         }
         Some(known) if known == attributes => {}
         Some(_) => issues.push(format!(
-            "{key}: {url:?} is also declared in another endpoint group with \
-             different capabilities/chain_id/weight/max_log_range"
+            "{key}: {} is also declared in another endpoint group with \
+             different capabilities/chain_id/weight/max_log_range",
+            diorama_anvil::endpoint_label(url)
         )),
     }
 }
@@ -271,17 +272,23 @@ fn check_endpoint_entry(
             && !url.starts_with("ws://")
             && !url.starts_with("wss://")
         {
-            issues.push(format!("{key}: entry {url:?} is not an http(s)/ws(s) URL"));
+            issues.push(format!(
+                "{key}: entry {} is not an http(s)/ws(s) URL",
+                diorama_anvil::endpoint_label(url)
+            ));
         }
         check_seen(seen, key, url, &entry_attributes, issues);
     }
     if entry.weight == 0 {
-        issues.push(format!("{key}: entry {} weight must be >= 1", entry.url));
+        issues.push(format!(
+            "{key}: entry {} weight must be >= 1",
+            diorama_anvil::endpoint_label(&entry.url)
+        ));
     }
     if entry.max_log_range == Some(0) {
         issues.push(format!(
             "{key}: entry {} max_log_range must be > 0",
-            entry.url
+            diorama_anvil::endpoint_label(&entry.url)
         ));
     }
 }
@@ -1421,14 +1428,19 @@ fn check_url(key: &str, value: &str, schemes: [&str; 2], what: &str, issues: &mu
     }
     if value.contains(',') {
         issues.push(format!(
-            "{key} \"{value}\" is a comma-separated list; a single {what} URL is required here"
+            "{key} is a comma-separated list; a single {what} URL is required here"
         ));
         return;
     }
     let host = schemes.iter().find_map(|s| value.strip_prefix(s));
     let ok = matches!(host, Some(h) if !h.is_empty() && !h.starts_with('/') && !h.contains(char::is_whitespace));
     if !ok {
-        issues.push(format!("{key} \"{value}\" is not a {what} URL with a host"));
+        // The entry is named by its key and its label, never its text: a
+        // malformed URL is as likely to hold a key as a valid one.
+        issues.push(format!(
+            "{key} ({}) is not a {what} URL with a host",
+            diorama_anvil::endpoint_label(value)
+        ));
     }
 }
 

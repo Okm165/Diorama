@@ -181,8 +181,8 @@ impl diorama_devnet::engine::EngineService for Ctx {
 
     fn log_start(ctx: &Self) {
         tracing::info!(
-            source = %ctx.source_rpc.url(),
-            anvil_t = %ctx.target_rpc.url(),
+            source = %diorama_anvil::endpoint_label(ctx.source_rpc.url()),
+            anvil_t = %diorama_anvil::endpoint_label(ctx.target_rpc.url()),
             follow = ctx.follow_tag(),
             watchlist = ctx.mirror.scope().watch().accounts.len(),
             "mirror engine starting"

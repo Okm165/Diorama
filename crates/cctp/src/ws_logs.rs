@@ -289,7 +289,7 @@ impl WsLogs {
             self.health.record_reconnect();
             tracing::warn!(
                 chain = self.chain,
-                url = %self.url,
+                endpoint = %diorama_anvil::endpoint_label(&self.url),
                 attempt,
                 backoff_ms = delay.as_millis() as u64,
                 "cctp websocket log lane disconnected; reconnecting"
@@ -368,7 +368,7 @@ impl WsLogs {
                 self.health.mark_connected();
                 tracing::info!(
                     chain = self.chain,
-                    url = %self.url,
+                    endpoint = %diorama_anvil::endpoint_label(&self.url),
                     %subscription,
                     "cctp websocket log subscription live"
                 );
@@ -387,7 +387,7 @@ impl WsLogs {
             Frame::Malformed(error) => {
                 tracing::debug!(
                     chain = self.chain,
-                    url = %self.url,
+                    endpoint = %diorama_anvil::endpoint_label(&self.url),
                     %error,
                     "unparsable cctp websocket frame ignored"
                 );
@@ -406,7 +406,7 @@ impl WsLogs {
         if delivered {
             tracing::warn!(
                 chain = self.chain,
-                url = %self.url,
+                endpoint = %diorama_anvil::endpoint_label(&self.url),
                 %error,
                 "cctp websocket read failed; reconnecting"
             );

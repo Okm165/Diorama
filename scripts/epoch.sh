@@ -155,7 +155,7 @@ V_PIN_HASH=$(curl -s -m 20 -H 'content-type: application/json' \
 # fallback that is gone is found here, not on the day the primary fails.
 V_FALLBACKS=$(awk '/^fork_fallback_urls[[:space:]]*=/{f=1} f{print} f && /\]/{exit}' "$V_SPEC" | grep -oE '"https?://[^"]*"' | tr -d '"' || true)
 for url in $V_FALLBACKS; do
-  host=$(echo "$url" | sed -E 's#^https?://([^/]+).*#\1#')
+  host=$(echo "$url" | sed -E 's#^https?://([^/?\#]*@)?([^/?\#]+).*#\2#')
   [ "$(rpc "$url" eth_chainId '[]')" = 0x3e7 ] || die "the chain-999 fork source $host does not answer chain id 999"
   hash=$(curl -s -m 20 -H 'content-type: application/json' \
     -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getBlockByNumber\",\"params\":[\"$(printf '0x%x' "$V_PIN")\",false]}" "$url" | jq -r '.result.hash // empty')

@@ -216,7 +216,8 @@ async fn follow_one(
                 "print_sync: the engine refused a feed write"
             );
         }
-        Err(e) => tracing::warn!(coin = %coin, error = %e, "print_sync: engine admin unreachable"),
+        // `without_url`: reqwest prints the request URL in its own message.
+        Err(e) => tracing::warn!(coin = %coin, error = %e.without_url(), "print_sync: engine admin unreachable"),
     }
 }
 

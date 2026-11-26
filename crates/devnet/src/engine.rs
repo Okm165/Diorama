@@ -293,11 +293,10 @@ pub fn source_pool(
 /// The source's short identity for the steady lines: the URL's host without
 /// the scheme or port (the mainnet's local node, the venue's live
 /// RPC host) — a heartbeat's reader should never have to guess which chain
-/// the numbers describe.
+/// the numbers describe. The userinfo, the path and the query never reach it
+/// ([`diorama_anvil::endpoint_host`]): the URL can carry a key in any of them.
 pub fn source_host(url: &str) -> &str {
-    let no_scheme = url.split("://").nth(1).unwrap_or(url);
-    let host_port = no_scheme.split('/').next().unwrap_or(no_scheme);
-    host_port.split(':').next().unwrap_or(host_port)
+    diorama_anvil::endpoint_host(url)
 }
 
 pub struct FollowStatus<'a> {
@@ -710,8 +709,16 @@ mod tests {
             super::source_host("https://rpc.hyperliquid.xyz/evm"),
             "rpc.hyperliquid.xyz"
         );
-        // A bare host passes through (the helper never panics on odd input).
-        assert_eq!(super::source_host("reth"), "reth");
+        // A key in the userinfo is not the host.
+        assert_eq!(
+            super::source_host("https://k3yK3yk3yK3y@rpc.hyperliquid.xyz/evm"),
+            "rpc.hyperliquid.xyz"
+        );
+        // A value that is not a URL is never echoed.
+        assert_eq!(
+            super::source_host("reth"),
+            diorama_anvil::UNREADABLE_ENDPOINT
+        );
     }
 
     #[derive(Debug, thiserror::Error)]

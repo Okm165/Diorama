@@ -84,13 +84,16 @@ impl AdminSurface<'_> {
         if let Err(e) = target.anvil_reset_fork_latest(source_url).await {
             confirm_reset(target, before, e).await?;
         }
+        // The source is named by its label, in the log and in the answer (the
+        // simulator logs the answer and hands it on): the URL can carry a key.
+        let source = diorama_anvil::endpoint_label(source_url);
         tracing::warn!(
-            source = %source_url,
+            source = %source,
             "the devnet chain was re-pinned to the source's latest block; the engine reconciles on its next pass"
         );
         Ok(EpochResponse {
             reset: true,
-            source: source_url.to_string(),
+            source,
         })
     }
 
@@ -538,7 +541,7 @@ async fn confirm_reset(target: &Rpc, before: Option<u64>, e: diorama_anvil::Erro
 }
 
 /// `/admin/epoch`'s wire shape (both engines): the re-pin applied, and the
-/// source it re-pinned to. Built by [`AdminSurface::epoch_repin`], so the two
+/// label (`scheme://host[:port]`, never the URL) of the source it re-pinned to. Built by [`AdminSurface::epoch_repin`], so the two
 /// engines' handlers serve one shared type — nothing per-crate to drift — and
 /// the sim's `epoch_new` reads it back as the same type (the channel is ours
 /// on both ends).

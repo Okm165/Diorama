@@ -4,6 +4,7 @@
 mod backoff;
 mod bal;
 mod client;
+mod endpoint;
 mod error;
 mod pad;
 mod pool;
@@ -33,6 +34,7 @@ pub const LATEST: &str = "latest";
 pub const TRACE_BLOCK_METHOD: &str = "debug_traceBlockByNumber";
 pub use bal::*;
 pub use client::*;
+pub use endpoint::{endpoint_host, endpoint_label, EndpointLabel, UNREADABLE_ENDPOINT};
 pub use error::*;
 pub use pad::*;
 pub use trace::*;

@@ -133,12 +133,18 @@ impl EngineClient {
             .body(request.json)
             .send()
             .await
-            .map_err(|source| EngineApiError::Transport { method, source })?;
+            .map_err(|source| EngineApiError::Transport {
+                method,
+                source: source.without_url(),
+            })?;
         let status = resp.status();
         let text = resp
             .text()
             .await
-            .map_err(|source| EngineApiError::Transport { method, source })?;
+            .map_err(|source| EngineApiError::Transport {
+                method,
+                source: source.without_url(),
+            })?;
         parse_response(method, status, &text)
     }
 

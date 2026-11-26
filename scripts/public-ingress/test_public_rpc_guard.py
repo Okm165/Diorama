@@ -87,6 +87,27 @@ class GetLogsTest(unittest.TestCase):
             guard.validate_request(req("eth_getLogs", [{"fromBlock": "0x1", "toBlock": "latest"}]), head=None)
 
 
+class UpstreamLabelTest(unittest.TestCase):
+    KEY = "k3yK3yk3yK3yk3yK3yk3yK3y"
+
+    def test_the_label_is_the_scheme_and_the_host(self) -> None:
+        self.assertEqual(guard.upstream_label("http://127.0.0.1:31546"), "http://127.0.0.1:31546")
+        self.assertEqual(guard.upstream_label("https://rpc.example/evm"), "https://rpc.example")
+        self.assertEqual(guard.upstream_label("http://[::1]:8545/x"), "http://[::1]:8545")
+
+    def test_no_spelling_of_a_key_reaches_the_label(self) -> None:
+        for url in (
+            f"https://rpc.example/node/v1/{self.KEY}",
+            f"https://rpc.example/evm?apikey={self.KEY}",
+            f"https://user:{self.KEY}@rpc.example:8443/evm",
+            f"https://{self.KEY}@rpc.example",
+            f"rpc.example/{self.KEY}",
+            f"https://rpc.example:{self.KEY}/",
+            self.KEY,
+        ):
+            self.assertNotIn(self.KEY, guard.upstream_label(url), url)
+
+
 CHAIN_ID = 900_000_001
 
 

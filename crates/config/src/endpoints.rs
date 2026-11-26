@@ -15,6 +15,15 @@
 //! list is a load error naming the endpoint, never a runtime surprise in the
 //! engine. `@name` is a reference to `[endpoints.<name>]`; the loader expands
 //! it before validation, so one URL list has one home.
+//!
+//! **A URL is never printed.** An endpoint URL can carry its provider's key in
+//! the path, the query or the userinfo, so every `Display`, `Debug` and error
+//! in this module names an endpoint by its label (`scheme://host[:port]`,
+//! [`diorama_anvil::endpoint_label`]) and its position in the list. The text
+//! of a URL leaves these types only through the accessors that hand it to a
+//! client (`primary`, `as_slice`, `iter`) and through `Serialize`, which is
+//! what the operator's own `diorama-config get`/`effective` print on request.
+use diorama_anvil::endpoint_label;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -35,6 +44,17 @@ pub(crate) fn is_http_url(value: &str) -> bool {
 /// Whether `value` starts with an accepted WS scheme.
 pub(crate) fn is_ws_url(value: &str) -> bool {
     value.starts_with(WS_SCHEME) || value.starts_with(WSS_SCHEME)
+}
+
+/// How an error names one entry of a list: its position and its label, never
+/// its text (a mistyped entry is as likely to hold a key as a valid one).
+pub(crate) fn entry_name(index: usize, endpoint: &str) -> String {
+    format!("endpoint {} ({})", index + 1, endpoint_label(endpoint))
+}
+
+/// The labels of a list of URLs, for `Debug` and `Display`.
+fn labels(urls: &[String]) -> Vec<String> {
+    urls.iter().map(|url| endpoint_label(url)).collect()
 }
 
 /// Whether `value` is a named-group reference (`@hyperevm`).
@@ -123,7 +143,7 @@ impl Capability {
 /// the entry lands in, so one group can carry an http/ws pair per provider.
 /// Every field except `url` is the provider's difference, surfaced: a missing
 /// capability is a *refusal to claim*, not an oversight.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EndpointEntry {
     pub url: String,
@@ -148,6 +168,19 @@ pub struct EndpointEntry {
     pub chain_id: Option<u64>,
 }
 
+impl fmt::Debug for EndpointEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EndpointEntry")
+            .field("url", &endpoint_label(&self.url))
+            .field("ws", &self.ws.as_deref().map(endpoint_label))
+            .field("capabilities", &self.capabilities)
+            .field("weight", &self.weight)
+            .field("max_log_range", &self.max_log_range)
+            .field("chain_id", &self.chain_id)
+            .finish()
+    }
+}
+
 /// A named endpoint group: the single home of a deployment's URL lists.
 ///
 /// ```toml
@@ -165,7 +198,7 @@ pub struct EndpointEntry {
 /// per-endpoint capabilities, weights and log-range caps. Entry URLs are
 /// appended after the flat lists (flat = deployment preference, entries =
 /// provider detail).
-#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct EndpointGroup {
     #[serde(default)]
@@ -193,6 +226,20 @@ pub struct EndpointGroup {
     /// caps, http/ws pairs). Flat lists and entries compose.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<EndpointEntry>,
+}
+
+impl fmt::Debug for EndpointGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EndpointGroup")
+            .field("http", &labels(&self.http))
+            .field("ws", &labels(&self.ws))
+            .field("roles", &self.roles)
+            .field("chain_id", &self.chain_id)
+            .field("weight", &self.weight)
+            .field("max_log_range", &self.max_log_range)
+            .field("entries", &self.entries)
+            .finish()
+    }
 }
 
 impl EndpointGroup {
@@ -238,8 +285,12 @@ impl EndpointGroup {
         names
             .iter()
             .map(|n| {
-                Capability::parse(n)
-                    .ok_or_else(|| format!("unknown capability {n:?} on endpoint {url:?}"))
+                Capability::parse(n).ok_or_else(|| {
+                    format!(
+                        "unknown capability {n:?} on endpoint {}",
+                        endpoint_label(url)
+                    )
+                })
             })
             .collect()
     }
@@ -258,6 +309,73 @@ const fn one() -> u32 {
     1
 }
 
+/// The consumer's boundary check for both spellings: no reference survives,
+/// and every entry carries the plane's scheme. An entry is named by position
+/// and label; a `${VAR}` or `@group` reference is named by its own name, which
+/// is not a secret.
+fn validate_entries(
+    entries: &[String],
+    accepts: fn(&str) -> bool,
+    what: &str,
+) -> Result<(), String> {
+    for (index, endpoint) in entries.iter().enumerate() {
+        if endpoint.contains("${") {
+            return Err(format!(
+                "endpoint {} holds an unresolved reference ({})",
+                index + 1,
+                reference_names(endpoint)
+            ));
+        }
+        if is_ref(endpoint) {
+            return Err(format!(
+                "endpoint {} is an unexpanded group reference ({})",
+                index + 1,
+                group_name(endpoint)
+            ));
+        }
+        if !accepts(endpoint) {
+            return Err(format!("{} is not {what} URL", entry_name(index, endpoint)));
+        }
+    }
+    Ok(())
+}
+
+/// The `${NAME}` references in a value, by name. Only the names are returned:
+/// the text around a reference may already be an expanded key.
+fn reference_names(value: &str) -> String {
+    let names: Vec<String> = value
+        .split("${")
+        .skip(1)
+        .filter_map(|rest| rest.split_once('}'))
+        .map(|(name, _)| name)
+        .filter(|name| is_plain_name(name))
+        .map(|name| format!("${{{name}}}"))
+        .collect();
+    if names.is_empty() {
+        "the name is not readable".to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// The `@name` of a group reference, when it is a plain name.
+fn group_name(value: &str) -> String {
+    let name = value.trim_start_matches('@');
+    if is_plain_name(name) {
+        format!("@{name}")
+    } else {
+        "the name is not readable".to_string()
+    }
+}
+
+/// A config identifier: letters, digits, `_`, `-`, `.`.
+fn is_plain_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
 /// The shared parser for both spellings: split comma-separated values, trim,
 /// keep first-seen order, and validate the scheme. `@name` is kept verbatim
 /// for the loader's expansion.
@@ -267,6 +385,7 @@ fn parse_values(
     label: &str,
 ) -> Result<Vec<String>, String> {
     let mut endpoints = Vec::new();
+    let mut position = 0;
     for value in values {
         for part in value.split(',') {
             let part = part.trim();
@@ -277,8 +396,12 @@ fn parse_values(
                 && !is_ref(part)
                 && !allowed.iter().any(|scheme| part.starts_with(scheme))
             {
-                return Err(format!("endpoint {part:?} is not a {label} URL"));
+                return Err(format!(
+                    "{} is not a {label} URL",
+                    entry_name(position, part)
+                ));
             }
+            position += 1;
             if !endpoints.iter().any(|known| known == part) {
                 endpoints.push(part.to_string());
             }
@@ -305,9 +428,15 @@ fn push_unique(out: &mut Vec<String>, value: &str) {
 /// `primary()` is the endpoint the deployment declares first: the one the
 /// fork source and `/admin/epoch` use. The engine's read client fans out over
 /// the whole set (see `diorama_anvil::EndpointPool`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct Endpoints(Vec<String>);
+
+impl fmt::Debug for Endpoints {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Endpoints").field(&labels(&self.0)).finish()
+    }
+}
 
 impl Endpoints {
     /// Parse a list of raw values. Each value may itself be a comma-separated
@@ -323,20 +452,7 @@ impl Endpoints {
     /// deliberately keeps unresolved references so a pod that does not own a
     /// section is not failed by it).
     pub fn validate(&self) -> Result<(), String> {
-        for endpoint in &self.0 {
-            if endpoint.contains("${") {
-                return Err(format!("endpoint {endpoint:?} is an unresolved reference"));
-            }
-            if is_ref(endpoint) {
-                return Err(format!(
-                    "endpoint {endpoint:?} is an unexpanded group reference"
-                ));
-            }
-            if !is_http_url(endpoint) {
-                return Err(format!("endpoint {endpoint:?} is not an http(s) URL"));
-            }
-        }
-        Ok(())
+        validate_entries(&self.0, is_http_url, "an http(s)")
     }
 
     /// Replace `@name` entries with the group's `http` list. The loader calls
@@ -412,9 +528,11 @@ impl<'de> Deserialize<'de> for Endpoints {
     }
 }
 
+/// The endpoints' labels, comma-separated: what a log line may say about the
+/// set. The URLs themselves are `as_slice()`.
 impl fmt::Display for Endpoints {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0.join(","))
+        f.write_str(&labels(&self.0).join(","))
     }
 }
 
@@ -426,9 +544,17 @@ impl From<Endpoints> for Vec<String> {
 
 /// The websocket spelling of [`Endpoints`]: one or more `ws(s)://` URLs, in
 /// preference order. The venue's market feed rotates over them on reconnect.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(transparent)]
 pub struct WsEndpoints(Vec<String>);
+
+impl fmt::Debug for WsEndpoints {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("WsEndpoints")
+            .field(&labels(&self.0))
+            .finish()
+    }
+}
 
 impl WsEndpoints {
     pub fn parse(values: impl IntoIterator<Item = String>) -> Result<Self, String> {
@@ -436,20 +562,7 @@ impl WsEndpoints {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        for endpoint in &self.0 {
-            if endpoint.contains("${") {
-                return Err(format!("endpoint {endpoint:?} is an unresolved reference"));
-            }
-            if is_ref(endpoint) {
-                return Err(format!(
-                    "endpoint {endpoint:?} is an unexpanded group reference"
-                ));
-            }
-            if !is_ws_url(endpoint) {
-                return Err(format!("endpoint {endpoint:?} is not a ws(s) URL"));
-            }
-        }
-        Ok(())
+        validate_entries(&self.0, is_ws_url, "a ws(s)")
     }
 
     /// Replace `@name` entries with the group's `ws` list.
@@ -518,9 +631,10 @@ impl<'de> Deserialize<'de> for WsEndpoints {
     }
 }
 
+/// The endpoints' labels, comma-separated (see [`Endpoints`]'s `Display`).
 impl fmt::Display for WsEndpoints {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0.join(","))
+        f.write_str(&labels(&self.0).join(","))
     }
 }
 
@@ -586,10 +700,97 @@ mod tests {
     }
 
     #[test]
-    fn a_non_http_endpoint_is_refused_by_name() {
-        let error =
-            Endpoints::parse(["wss://a.example/ws".to_string()]).expect_err("not an http url");
-        assert!(error.contains("wss://a.example/ws"), "{error}");
+    fn a_non_http_endpoint_is_refused_by_position_and_label() {
+        let error = Endpoints::parse([
+            "http://ok.example".to_string(),
+            "wss://a.example/ws".to_string(),
+        ])
+        .expect_err("not an http url");
+        assert!(error.contains("endpoint 2 (wss://a.example)"), "{error}");
+        assert!(!error.contains("/ws"), "{error}");
+    }
+
+    /// A stand-in for a provider key in each place a URL can carry one.
+    const KEY: &str = "k3yK3yk3yK3yk3yK3yk3yK3y";
+
+    fn keyed_urls(scheme: &str) -> Vec<String> {
+        vec![
+            format!("{scheme}://api.example/node/v1/{KEY}"),
+            format!("{scheme}://rpc.example/evm?apikey={KEY}"),
+            format!("{scheme}://user:{KEY}@gw.example:8443/evm"),
+        ]
+    }
+
+    #[test]
+    fn no_way_of_printing_a_set_shows_a_key() {
+        let http = Endpoints::parse(keyed_urls("https")).unwrap();
+        let ws = WsEndpoints::parse(keyed_urls("wss")).unwrap();
+        let printed = format!("{http} {http:?} {http:#?} {ws} {ws:?} {ws:#?}");
+        assert!(!printed.contains(KEY), "{printed}");
+        assert_eq!(
+            http.to_string(),
+            "https://api.example,https://rpc.example,https://gw.example:8443"
+        );
+        assert_eq!(
+            ws.to_string(),
+            "wss://api.example,wss://rpc.example,wss://gw.example:8443"
+        );
+        // The clients still get the URLs themselves.
+        assert_eq!(http.as_slice(), keyed_urls("https"));
+        assert_eq!(ws.primary(), keyed_urls("wss")[0]);
+    }
+
+    #[test]
+    fn no_way_of_printing_a_group_shows_a_key() {
+        let group = EndpointGroup {
+            http: keyed_urls("https"),
+            ws: keyed_urls("wss"),
+            entries: vec![EndpointEntry {
+                url: keyed_urls("https")[0].clone(),
+                ws: Some(keyed_urls("wss")[1].clone()),
+                capabilities: vec!["no_such_capability".into()],
+                weight: 1,
+                max_log_range: None,
+                chain_id: None,
+            }],
+            ..EndpointGroup::default()
+        };
+        let printed = format!("{group:?} {group:#?} {:?}", group.entries[0]);
+        assert!(!printed.contains(KEY), "{printed}");
+        assert!(printed.contains("https://api.example"), "{printed}");
+        let error = group
+            .capabilities_for(&group.entries[0].url)
+            .expect_err("an unknown capability");
+        assert!(!error.contains(KEY), "{error}");
+        assert!(error.contains("on endpoint https://api.example"), "{error}");
+    }
+
+    #[test]
+    fn no_refusal_shows_a_key() {
+        // The wrong plane's scheme, at parse and at the consumer's boundary.
+        let error = Endpoints::parse(keyed_urls("wss")).expect_err("ws in an http list");
+        assert!(!error.contains(KEY), "{error}");
+        assert!(error.contains("endpoint 1 (wss://api.example)"), "{error}");
+        // A value with no scheme at all is named by position only.
+        let error = Endpoints::parse([format!("api.example/{KEY}")]).expect_err("no scheme");
+        assert!(!error.contains(KEY), "{error}");
+        assert!(
+            error.contains("endpoint 1 (<unreadable endpoint>)"),
+            "{error}"
+        );
+        // A half-expanded reference: the expanded half may already be a key.
+        let half = Endpoints::parse([format!("https://api.example/{KEY}/${{HL_TAIL}}")]).unwrap();
+        let error = half.validate().expect_err("unresolved");
+        assert!(!error.contains(KEY), "{error}");
+        assert_eq!(
+            error,
+            "endpoint 1 holds an unresolved reference (${HL_TAIL})"
+        );
+        let group = Endpoints::parse(["@hyperevm".to_string()]).unwrap();
+        assert_eq!(
+            group.validate().expect_err("unexpanded"),
+            "endpoint 1 is an unexpanded group reference (@hyperevm)"
+        );
     }
 
     #[test]

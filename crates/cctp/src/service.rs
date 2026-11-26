@@ -127,7 +127,14 @@ fn print_topology(
             chain.name,
             chain.chain_id,
             chain.domain,
-            chain.rpc.urls().join(",")
+            // Labels, not URLs: this goes to the pod's stdout.
+            chain
+                .rpc
+                .urls()
+                .iter()
+                .map(|url| diorama_anvil::endpoint_label(url))
+                .collect::<Vec<_>>()
+                .join(",")
         );
     }
     for lane in &lanes {
