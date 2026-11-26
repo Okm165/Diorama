@@ -463,55 +463,53 @@ mod tests {
                 .expect("a hex word")
         }
 
+        fn hex(word: U256) -> serde_json::Value {
+            serde_json::Value::String(format!("0x{word:064x}"))
+        }
+
+        /// `(account, slot)` of a storage call's first two params.
+        fn key(params: &serde_json::Value) -> (Address, U256) {
+            (
+                params[0].as_str().unwrap().parse().unwrap(),
+                word(&params[1]),
+            )
+        }
+
+        /// `balanceOf(holder)`: the holder's mapping word, from the call's
+        /// `stateDiff` override when it names that word, else from storage.
+        fn balance_of(storage: &Storage, params: &serde_json::Value) -> serde_json::Value {
+            let call = &params[0];
+            let token: Address = call["to"].as_str().unwrap().parse().unwrap();
+            let data = call["input"].as_str().or(call["data"].as_str()).unwrap();
+            let holder: Address = format!("0x{}", &data[data.len() - 40..]).parse().unwrap();
+            let slot = diorama_anvil::mapping_slot(holder, U256::from(BASE));
+            let overridden = params[2]
+                .as_object()
+                .and_then(|accounts| accounts.values().next())
+                .and_then(|account| account["stateDiff"].as_object())
+                .and_then(|diff| {
+                    diff.iter()
+                        .find(|(key, _)| key.parse::<U256>().ok() == Some(slot))
+                })
+                .map(|(_, value)| word(value));
+            let stored = storage.lock().unwrap().get(&(token, slot)).copied();
+            hex(overridden.or(stored).unwrap_or_default())
+        }
+
         fn answer(storage: &Storage, call: &serde_json::Value) -> serde_json::Value {
             let params = &call["params"];
             let result = match call["method"].as_str().unwrap_or_default() {
-                "eth_call" => {
-                    let token: Address = params[0]["to"].as_str().unwrap().parse().unwrap();
-                    let data = params[0]["input"]
-                        .as_str()
-                        .or(params[0]["data"].as_str())
-                        .unwrap();
-                    let holder: Address =
-                        format!("0x{}", &data[data.len() - 40..]).parse().unwrap();
-                    let slot = diorama_anvil::mapping_slot(holder, U256::from(BASE));
-                    let overridden = params[2]
-                        .as_object()
-                        .and_then(|accounts| accounts.values().next())
-                        .and_then(|account| account["stateDiff"].as_object())
-                        .and_then(|diff| {
-                            diff.iter()
-                                .find(|(key, _)| key.parse::<U256>().ok() == Some(slot))
-                        })
-                        .map(|(_, value)| word(value));
-                    let stored = storage.lock().unwrap().get(&(token, slot)).copied();
-                    Some(format!(
-                        "0x{:064x}",
-                        overridden.or(stored).unwrap_or_default()
-                    ))
-                }
+                "eth_call" => Some(balance_of(storage, params)),
                 "eth_getStorageAt" => {
-                    let key = (
-                        params[0].as_str().unwrap().parse().unwrap(),
-                        word(&params[1]),
-                    );
-                    Some(format!(
-                        "0x{:064x}",
-                        storage
-                            .lock()
-                            .unwrap()
-                            .get(&key)
-                            .copied()
-                            .unwrap_or_default()
-                    ))
+                    let stored = storage.lock().unwrap().get(&key(params)).copied();
+                    Some(hex(stored.unwrap_or_default()))
                 }
                 "anvil_setStorageAt" => {
-                    let key = (
-                        params[0].as_str().unwrap().parse().unwrap(),
-                        word(&params[1]),
-                    );
-                    storage.lock().unwrap().insert(key, word(&params[2]));
-                    return serde_json::json!({"jsonrpc": "2.0", "id": call["id"], "result": true});
+                    storage
+                        .lock()
+                        .unwrap()
+                        .insert(key(params), word(&params[2]));
+                    Some(serde_json::Value::Bool(true))
                 }
                 _ => None,
             };
@@ -577,78 +575,125 @@ mod tests {
         }
     }
 
+    /// The pieces a deal needs, over the node above: its storage, a client, and
+    /// a plane in a directory of its own.
+    struct Bench {
+        storage: node::Storage,
+        rpc: std::sync::Arc<Rpc>,
+        dir: std::path::PathBuf,
+        plane: Plane,
+        source: crate::source::RawSource,
+    }
+
+    impl Bench {
+        fn new(tag: &str) -> Self {
+            let storage = node::Storage::default();
+            let url = node::serve(storage.clone());
+            let rpc =
+                std::sync::Arc::new(Rpc::new(&url, std::time::Duration::from_secs(5)).unwrap());
+            let dir = crate::test_dir(tag);
+            let _ = std::fs::remove_dir_all(&dir);
+            let plane = Plane::open(&dir, dir.join("journal"), 64, &[]).unwrap();
+            let source =
+                crate::source::RawSource::new(rpc.clone(), crate::source::Capabilities::none());
+            Self {
+                storage,
+                rpc,
+                dir,
+                plane,
+                source,
+            }
+        }
+
+        fn surface(&self) -> AdminSurface<'_> {
+            AdminSurface {
+                plane: &self.plane,
+                target: &self.rpc,
+                source: &self.source,
+                chunk_size: 100,
+                journal_scope: crate::engine::JournalScope::OwnWrites,
+            }
+        }
+
+        fn sink(&self, at: u64) -> JournalSink<'_> {
+            JournalSink {
+                journal: &self.plane.journal,
+                at,
+            }
+        }
+
+        /// The block's undo entries, as `(token, before-value)`.
+        fn befores(&self, block: u64) -> Vec<(Address, U256)> {
+            let entries = self.plane.journal.load(block).unwrap();
+            entries
+                .into_iter()
+                .map(|entry| match entry {
+                    JournalEntry::Storage {
+                        address, before, ..
+                    } => (address, before),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn request(token: Address, to: Address, amount: u64) -> DealRequest {
+        DealRequest {
+            token,
+            to,
+            amount: U256::from(amount),
+        }
+    }
+
     /// A batch of deals: every balance is written and marked, the registry on
     /// disk holds every mark, and the journal holds every undo entry at the
     /// one block — including the entry of a deal made at that block before
     /// the batch, which `record` used to erase.
     #[tokio::test]
     async fn a_batch_deals_every_token_and_saves_and_journals_once() {
-        let storage = node::Storage::default();
-        let rpc = std::sync::Arc::new(
-            Rpc::new(
-                &node::serve(storage.clone()),
-                std::time::Duration::from_secs(5),
-            )
-            .unwrap(),
-        );
-        let dir = crate::test_dir("deal-batch");
-        let _ = std::fs::remove_dir_all(&dir);
-        let plane = Plane::open(&dir, dir.join("journal"), 64, &[]).unwrap();
-        let source =
-            crate::source::RawSource::new(rpc.clone(), crate::source::Capabilities::none());
-        let surface = AdminSurface {
-            plane: &plane,
-            target: &rpc,
-            source: &source,
-            chunk_size: 100,
-            journal_scope: crate::engine::JournalScope::OwnWrites,
-        };
+        let bench = Bench::new("deal-batch");
         let to = address!("00000000000000000000000000000000000000aa");
-        let tokens = [
-            Address::repeat_byte(1),
-            Address::repeat_byte(2),
-            Address::repeat_byte(3),
-        ];
+        let tokens = [1u8, 2, 3].map(Address::repeat_byte);
         let slot = diorama_anvil::mapping_slot(to, U256::from(node::BASE));
         // The second token already holds a balance: its undo entry is that value.
-        storage
+        let held = U256::from(7u64);
+        bench
+            .storage
             .lock()
             .unwrap()
-            .insert((tokens[1], slot), U256::from(7u64));
-        let sink = || {
-            Some(JournalSink {
-                journal: &plane.journal,
-                at: 40,
-            })
-        };
+            .insert((tokens[1], slot), held);
 
         // One single deal first, at the same block the batch lands at.
-        let first = DealRequest {
-            token: tokens[0],
-            to,
-            amount: U256::from(100u64),
-        };
-        assert!(deal(&surface, sink(), &first).await.unwrap().ok);
-
-        let batch: Vec<DealRequest> = tokens[1..]
-            .iter()
-            .map(|token| DealRequest {
-                token: *token,
-                to,
-                amount: U256::from(500u64),
-            })
-            .collect();
-        let outcomes = deal_batch(&surface, sink(), &batch).await.unwrap();
+        let first = request(tokens[0], to, 100);
+        assert!(
+            deal(&bench.surface(), Some(bench.sink(40)), &first)
+                .await
+                .unwrap()
+                .ok
+        );
+        let batch = [request(tokens[1], to, 500), request(tokens[2], to, 500)];
+        let outcomes = deal_batch(&bench.surface(), Some(bench.sink(40)), &batch)
+            .await
+            .unwrap();
         assert_eq!(
             outcomes.iter().map(|o| o.ok).collect::<Vec<_>>(),
             [true, true]
         );
 
         for (token, amount) in [(tokens[0], 100u64), (tokens[1], 500), (tokens[2], 500)] {
-            assert_eq!(storage.lock().unwrap()[&(token, slot)], U256::from(amount));
+            assert_eq!(
+                bench.storage.lock().unwrap()[&(token, slot)],
+                U256::from(amount)
+            );
         }
         // The registry on disk, not the one in memory.
-        let saved = Shadow::load(&dir.join("shadow.json")).unwrap();
+        let saved = Shadow::load(&bench.dir.join("shadow.json")).unwrap();
         for token in tokens {
             assert!(
                 saved.slots[&token].contains(&slot),
@@ -656,53 +701,22 @@ mod tests {
             );
         }
         // One block, three undo entries, each the value before its deal.
-        let befores: Vec<(Address, U256)> = plane
-            .journal
-            .load(40)
-            .unwrap()
-            .into_iter()
-            .map(|entry| match entry {
-                JournalEntry::Storage {
-                    address, before, ..
-                } => (address, before),
-                other => panic!("{other:?}"),
-            })
-            .collect();
         assert_eq!(
-            befores,
+            bench.befores(40),
             vec![
                 (tokens[0], U256::ZERO),
-                (tokens[1], U256::from(7u64)),
+                (tokens[1], held),
                 (tokens[2], U256::ZERO)
             ]
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An empty batch writes nothing and saves nothing.
     #[tokio::test]
     async fn an_empty_batch_touches_nothing() {
-        let rpc = std::sync::Arc::new(
-            Rpc::new(
-                &node::serve(node::Storage::default()),
-                std::time::Duration::from_secs(5),
-            )
-            .unwrap(),
-        );
-        let dir = crate::test_dir("deal-batch-empty");
-        let _ = std::fs::remove_dir_all(&dir);
-        let plane = Plane::open(&dir, dir.join("journal"), 64, &[]).unwrap();
-        let source =
-            crate::source::RawSource::new(rpc.clone(), crate::source::Capabilities::none());
-        let surface = AdminSurface {
-            plane: &plane,
-            target: &rpc,
-            source: &source,
-            chunk_size: 100,
-            journal_scope: crate::engine::JournalScope::OwnWrites,
-        };
-        assert!(deal_batch(&surface, None, &[]).await.unwrap().is_empty());
-        assert!(!dir.join("shadow.json").exists());
-        let _ = std::fs::remove_dir_all(&dir);
+        let bench = Bench::new("deal-batch-empty");
+        let outcomes = deal_batch(&bench.surface(), None, &[]).await.unwrap();
+        assert!(outcomes.is_empty());
+        assert!(!bench.dir.join("shadow.json").exists());
     }
 }
