@@ -47,5 +47,9 @@ engine = "http://127.0.0.1:31583/api/v1/namespaces/diorama-venue/services/engine
 native = { symbol = "HYPE", decimals = 18, amount = "10" }
 tokens = [
   { symbol = "USDC", address = "0xb88339cb7199b77e23db6e890353e22632ba630f", decimals = 6, amount = "10000" },
+  # USDT0 (on-chain symbol USD₮0), the consumer's USDT collateral on this chain
+  # and the asset of the pool config/scenario.toml [asset.USDT] names. The same
+  # amount as the other stable rows.
+  { symbol = "USDT", address = "0xb8ce59fc3717ada4c02eadf9682a9e934f625ebb", decimals = 6, amount = "10000" },
   { symbol = "WHYPE", address = "0x5555555555555555555555555555555555555555", decimals = 18, amount = "200" },
 ]

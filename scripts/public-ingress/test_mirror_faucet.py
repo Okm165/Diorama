@@ -35,6 +35,21 @@ class AmountsTest(unittest.TestCase):
             self.assertTrue(any(token["symbol"] == "USDC" for token in chain.tokens), chain.chain_id)
             self.assertGreater(chain.native["target"], 0)
 
+    def test_every_chain_999_asset_with_a_sale_pool_is_dealt(self) -> None:
+        """A chain-999 collateral has a sale pool row in the scenario table
+        (`token_999`). A tester cannot open a position in a collateral the
+        faucet does not deal (USDT, tester finding F-23), so the faucet's list
+        may not lag the table."""
+        scenario = tomllib.loads((ROOT / "config" / "scenario.toml").read_text())
+        config = tomllib.loads((ROOT / "config" / "faucet.toml").read_text())
+        venue = next(chain for chain in config["chains"] if chain["chain_id"] == 999)
+        dealt = {token["address"].lower() for token in venue["tokens"]}
+        pooled = {
+            name: row["token_999"].lower() for name, row in scenario["asset"].items() if "token_999" in row
+        }
+        self.assertTrue(pooled, "the scenario table names no chain-999 pool")
+        for name, token in pooled.items():
+            self.assertIn(token, dealt, f"[asset.{name}] token_999 {token} is not a faucet token on chain 999")
 
     def test_a_wire_id_off_the_mirror_rule_is_refused(self) -> None:
         config = tomllib.loads((ROOT / "config" / "faucet.toml").read_text())
