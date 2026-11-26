@@ -202,7 +202,12 @@ state_dir = "/state"
 # the poller fetch that dex's own meta (`metaAndAssetCtxs` with a `dex`
 # parameter) and fold it into the account-plane view — a market missing from
 # the served meta is unpriceable, so a listed market must exist upstream.
-markets = ["BTC", "ETH", "HYPE", "SOL", "xyz:SP500", "xyz:XYZ100", "xyz:GOLD", "xyz:SILVER", "xyz:COPPER", "xyz:BRENTOIL", "xyz:CL", "xyz:NATGAS", "xyz:NVDA", "xyz:AAPL", "xyz:TSLA", "xyz:GOOGL", "xyz:META", "xyz:MSFT", "xyz:AMZN", "xyz:AMD", "xyz:MU", "xyz:COIN", "xyz:EUR", "xyz:SOXL", "xyz:PLTR", "xyz:ORCL", "xyz:NFLX", "xyz:COST", "xyz:LLY", "xyz:TSM", "xyz:INTC", "xyz:ARM", "xyz:ASML", "xyz:HOOD", "xyz:MSTR", "xyz:BABA", "xyz:GME", "xyz:PLATINUM", "xyz:PALLADIUM", "xyz:URNM", "xyz:XLE", "xyz:TLT", "xyz:JPY", "xyz:KR200"]
+# The mirrored spot plane: PURR/USDC (pair index 0) plus the USDC-quoted pairs
+# by live 24 h notional volume (venue spotMetaAndAssetCtxs, 2026-11-26): HYPE
+# @107, UBTC @142, UETH @151, UZEC @272, USOL @156, UPUMP @188, USDT0 @166, and
+# the 2026-11-26 additions XAUT0 @182 ($1.7M/day) and USDE @150 ($0.2M/day).
+spot_markets = ["PURR/USDC", "@142", "@107", "@151", "@272", "@156", "@166", "@188", "@182", "@150"]
+markets = ["BTC", "ETH", "HYPE", "SOL", "XRP", "DOGE", "BNB", "ADA", "SUI", "LINK", "AAVE", "UNI", "NEAR", "ZEC", "ENA", "xyz:SP500", "xyz:XYZ100", "xyz:GOLD", "xyz:SILVER", "xyz:COPPER", "xyz:BRENTOIL", "xyz:CL", "xyz:NATGAS", "xyz:NVDA", "xyz:AAPL", "xyz:TSLA", "xyz:GOOGL", "xyz:META", "xyz:MSFT", "xyz:AMZN", "xyz:AMD", "xyz:MU", "xyz:COIN", "xyz:EUR", "xyz:SOXL", "xyz:PLTR", "xyz:ORCL", "xyz:NFLX", "xyz:COST", "xyz:LLY", "xyz:TSM", "xyz:INTC", "xyz:ARM", "xyz:ASML", "xyz:HOOD", "xyz:MSTR", "xyz:BABA", "xyz:GME", "xyz:PLATINUM", "xyz:PALLADIUM", "xyz:URNM", "xyz:XLE", "xyz:TLT", "xyz:JPY", "xyz:KR200", "xyz:ANT"]
 
 # Keep the mirror's on-chain spot prints in step with the sim's own oracle.
 # A long-running sim walks its oracle; a print seeded once at deploy drifts out
