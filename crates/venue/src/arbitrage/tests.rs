@@ -3,6 +3,7 @@
 //! the venue. Every number a test starts from is one the live substrate
 //! showed on 2026-11-25.
 use super::*;
+use crate::feed::hold::{Hold, Posture, Scope};
 use crate::feed::PriceOverride;
 use alloy_primitives::{address, U512};
 
@@ -425,6 +426,55 @@ async fn a_scenario_that_moves_the_oracle_is_followed() {
     world.hype_oracle("61.5", later);
     world.arbitrageur.pass(later).await;
     assert!(at_reference(world.whype_gap("61.5").await));
+}
+
+/// The controlled-test posture is followed exactly like the owned one: a
+/// market-mode `make price` moves the pool with the venue.
+#[tokio::test]
+async fn a_market_mode_scenario_is_followed_like_an_owned_one() {
+    let world = World::new("61.932", "61.932");
+    let hold = Hold {
+        posture: Posture::Market,
+        scope: Scope::Asset,
+        since_ms: NOW,
+        reason: "make price ASSET=WHYPE PCT=-10 MODE=market".into(),
+        book: false,
+    };
+    let shock = PriceOverride {
+        mark: d("55.7388"),
+        oracle: d("55.7388"),
+    };
+    world.feed.hold_price("HYPE", shock, hold).expect("held");
+    world.arbitrageur.pass(NOW).await;
+    assert_eq!(world.chain.swaps(), 1);
+    assert!(at_reference(world.whype_gap("55.7388").await));
+}
+
+/// A basis move (`make basis`) holds the venue's perp alone: the pool is not
+/// traded toward it and keeps following the live market underneath, so the
+/// perp opens a basis against the pool and the chain feed.
+#[tokio::test]
+async fn a_perp_only_basis_move_leaves_the_pool_on_the_live_market() {
+    let world = World::new("61.932", "61.932");
+    let hold = Hold {
+        posture: Posture::Market,
+        scope: Scope::Perp,
+        since_ms: NOW,
+        reason: "make basis ASSET=WHYPE BP=+80 MODE=market".into(),
+        book: false,
+    };
+    let widened = PriceOverride {
+        mark: d("62.427456"),
+        oracle: d("62.427456"),
+    };
+    world.feed.hold_price("HYPE", widened, hold).expect("held");
+    world.arbitrageur.pass(NOW).await;
+    assert_eq!(world.chain.swaps(), 0, "the pool is not traded toward the perp");
+    assert!(at_reference(world.whype_gap("61.932").await));
+    // The live market keeps being the pool's reference while the perp is held.
+    world.hype_oracle("61.0", NOW + 2_000);
+    world.arbitrageur.pass(NOW + 2_000).await;
+    assert!(at_reference(world.whype_gap("61.0").await));
 }
 
 /// A swap that moves the pool away from the venue — a liquidation's sale —

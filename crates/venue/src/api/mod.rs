@@ -299,6 +299,7 @@ pub fn control_router(state: Arc<ApiState>) -> Router {
             "/control/state/{address}",
             get(control::get_state).post(control::post_state),
         )
+        .route("/control/scenarios", get(control::scenarios))
         .route("/control/arbitrage", get(arbitrage::status))
         .route("/control/arbitrage/step", post(arbitrage::step))
         .route("/control/arbitrage/hold", post(arbitrage::hold))

@@ -6,6 +6,7 @@
 //! scenario's own accounting.
 use super::ApiState;
 use crate::error::{Error, Result};
+use crate::feed::hold::{Hold, JournalEntry, Posture, Scope};
 use crate::feed::PriceOverride;
 use crate::sim::account::Account;
 use crate::sim::seed::{control_view, AccountSeed};
@@ -420,11 +421,19 @@ pub(crate) struct PriceMoveRequest {
 #[derive(Debug, Serialize)]
 pub(crate) struct PriceMoveResponse {
     pub coin: String,
+    /// Whether a scenario holds the coin's price after this write (in either
+    /// posture; `served_control_owned` says how it is served).
     pub owned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mark: Option<Decimal>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oracle: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub posture: Option<Posture>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Scope>,
+    /// Whether the coin's served context now carries `controlOwned`.
+    pub served_control_owned: bool,
 }
 
 /// Which way the scenario's price move goes.
@@ -522,7 +531,8 @@ fn move_price(
     let mark = feed.mark(&req.coin).ok_or_else(|| Error::NoMarket {
         coin: req.coin.clone(),
     })?;
-    own_price_at(feed, req.coin, mark, dir.apply(mark, pct), dir.verb())
+    let hold = Hold::owned(format!("control/{}", dir.verb()));
+    own_price_at(feed, req.coin, mark, dir.apply(mark, pct), hold)
 }
 
 /// Hand the coin back to live updates: the price and the book it owned.
@@ -535,27 +545,34 @@ fn hand_back_price(feed: &crate::feed::MarketFeed, coin: String) -> Result<Price
     // (measured 2026-11-20: the LIQ-01 crash handed back, the HYPE
     // book stayed owned, and MX-09's create refused on it).
     feed.clear_book(&coin)?;
+    let served_control_owned = feed.market_is_owned(&coin);
     Ok(PriceMoveResponse {
         coin,
         owned: false,
         mark: None,
         oracle: None,
+        posture: None,
+        scope: None,
+        served_control_owned,
     })
 }
 
-/// Own the coin at `moved`: mark, oracle and the whole book.
+/// Hold the coin at `moved`: mark, oracle and the whole book, with the hold's
+/// provenance (its posture decides whether the coin is served
+/// `controlOwned`; its scope whether the pool and the chain print follow).
 fn own_price_at(
     feed: &crate::feed::MarketFeed,
     coin: String,
     mark: Decimal,
     moved: Decimal,
-    verb: &'static str,
+    hold: Hold,
 ) -> Result<PriceMoveResponse> {
     let price = PriceOverride {
         mark: moved,
         oracle: moved,
     };
-    feed.own_price(&coin, price)?;
+    let (posture, scope) = (hold.posture, hold.scope);
+    feed.hold_price(&coin, price, hold)?;
     // A price move owns the **whole perp market**, not only the
     // mark/oracle. The liquidation lane closes a position against the
     // book, so leaving the book at the old price let a 55% rally
@@ -572,14 +589,25 @@ fn own_price_at(
             }
         }
         book.time = crate::now_ms();
-        feed.own_book(&book)?;
+        feed.own_move_book(&book)?;
     }
-    tracing::warn!(coin = %coin, mark = %moved, move = verb, "sim price move: mark, oracle and book owned");
+    let served_control_owned = feed.market_is_owned(&coin);
+    tracing::warn!(
+        coin = %coin,
+        mark = %moved,
+        posture = posture.as_str(),
+        scope = scope.as_str(),
+        served_control_owned,
+        "sim price move: mark, oracle and book held"
+    );
     Ok(PriceMoveResponse {
         coin,
         owned: true,
         mark: Some(moved),
         oracle: Some(moved),
+        posture: Some(posture),
+        scope: Some(scope),
+        served_control_owned,
     })
 }
 
@@ -591,6 +619,19 @@ pub(crate) struct PriceSetRequest {
     /// updates.
     #[serde(default)]
     pub price: Option<Decimal>,
+    /// `owned` (the default: served `controlOwned`) or `market` (the
+    /// controlled-test posture: served as an ordinary market, journaled as a
+    /// scenario all the same).
+    #[serde(default)]
+    pub mode: Posture,
+    /// `asset` (the default: the pool and the chain print follow the price) or
+    /// `perp` (the basis move: only the venue's perp moves).
+    #[serde(default)]
+    pub scope: Scope,
+    /// Who asked (the scenario verb's command line); kept with the hold and in
+    /// the journal.
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 /// `/control/price` — own the coin's mark, oracle and book at one absolute
@@ -611,7 +652,83 @@ pub(crate) async fn price(
     let mark = state.feed.mark(&req.coin).ok_or_else(|| Error::NoMarket {
         coin: req.coin.clone(),
     })?;
-    own_price_at(&state.feed, req.coin, mark, price, "price").map(Json)
+    let hold = Hold {
+        posture: req.mode,
+        scope: req.scope,
+        since_ms: crate::now_ms(),
+        reason: req.reason.unwrap_or_else(|| "control/price".to_string()),
+        book: false,
+    };
+    own_price_at(&state.feed, req.coin, mark, price, hold).map(Json)
+}
+
+/// One held price as `GET /control/scenarios` serves it.
+#[derive(Debug, Serialize)]
+pub(crate) struct HeldPrice {
+    pub coin: String,
+    pub mark: Decimal,
+    pub oracle: Decimal,
+    pub posture: Posture,
+    pub scope: Scope,
+    /// Epoch ms of the hold's last write (0: a hold from a state file that
+    /// predates the provenance record).
+    pub since_ms: u64,
+    pub reason: String,
+    /// Whether the served context carries `controlOwned` (false for a
+    /// market-posture hold: the consumer reads it as a market).
+    pub served_control_owned: bool,
+    /// The live venue's own figures underneath the hold.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_mark: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_oracle: Option<Decimal>,
+}
+
+/// `GET /control/scenarios`: every scenario the market plane holds and the
+/// journal of price holds and releases.
+#[derive(Debug, Serialize)]
+pub(crate) struct ScenariosResponse {
+    pub held: Vec<HeldPrice>,
+    /// Coins whose book is scripted by `/control/set_book` (not a held price's
+    /// own book).
+    pub scripted_books: Vec<String>,
+    /// Coins whose funding rate a scenario owns (`/control/set_funding`).
+    pub funding: Vec<String>,
+    /// The staleness drill's deadline (0 = not stalled).
+    pub stalled_until_ms: u64,
+    pub journal: Vec<JournalEntry>,
+}
+
+/// `GET /control/scenarios` — the scenario record: what a reader of the
+/// market data alone cannot see once a hold is served as a market.
+pub(crate) async fn scenarios(State(state): State<Arc<ApiState>>) -> Json<ScenariosResponse> {
+    Json(scenarios_of(&state.feed))
+}
+
+fn scenarios_of(feed: &crate::feed::MarketFeed) -> ScenariosResponse {
+    let held = feed
+        .holds()
+        .into_iter()
+        .map(|(coin, price, hold)| HeldPrice {
+            served_control_owned: feed.market_is_owned(&coin),
+            live_mark: feed.live_mark(&coin),
+            live_oracle: feed.live_oracle(&coin),
+            mark: price.mark,
+            oracle: price.oracle,
+            posture: hold.posture,
+            scope: hold.scope,
+            since_ms: hold.since_ms,
+            reason: hold.reason,
+            coin,
+        })
+        .collect();
+    ScenariosResponse {
+        held,
+        scripted_books: feed.scripted_books(),
+        funding: feed.owned_funding(),
+        stalled_until_ms: feed.stalled_until(),
+        journal: feed.journal(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1140,7 +1257,7 @@ mod tests {
         let feed = MarketFeed::memory(vec!["HYPE".to_string()]);
         let live = rust_decimal::Decimal::from(60);
         let target: rust_decimal::Decimal = "52.10370000".parse().unwrap();
-        let out = own_price_at(&feed, "HYPE".to_string(), live, target, "price").expect("owned");
+        let out = own_price_at(&feed, "HYPE".to_string(), live, target, Hold::owned("price")).expect("owned");
         assert!(out.owned);
         assert_eq!(out.mark, Some(target));
         assert_eq!(feed.mark("HYPE"), Some(target));
@@ -1180,5 +1297,88 @@ mod tests {
 
         assert!(!feed.market_is_owned("HYPE"), "the hand-back must release the price AND the book");
         assert!(!feed.scripted_book("HYPE"), "the book must not stay scripted after the hand-back");
+    }
+
+    fn hype_with_a_book() -> MarketFeed {
+        let feed = MarketFeed::memory(vec!["HYPE".to_string()]);
+        let meta: crate::wire::Meta =
+            serde_json::from_str(r#"{"universe":[{"name":"HYPE","szDecimals":2,"maxLeverage":10}]}"#).unwrap();
+        feed.put_meta(meta, 1_000);
+        feed.put_ctx("HYPE".into(), crate::wire::test_ctx("60", "60"), 1_000);
+        let level = |px: i64| Level {
+            px: Decimal::from(px),
+            sz: Decimal::from(10),
+            n: 1,
+        };
+        feed.put_book(
+            L2Book {
+                coin: "HYPE".to_string(),
+                time: 1_000,
+                levels: [vec![level(59)], vec![level(61)]],
+                spread: None,
+            },
+            1_000,
+        );
+        feed
+    }
+
+    /// `/control/price` with `mode: market`: the market (mark, oracle, the
+    /// whole book) moves exactly as the owned move does, the coin is served
+    /// without `controlOwned`, and the scenario record names it until — and
+    /// after — the hand-back.
+    #[test]
+    fn a_market_mode_price_moves_the_market_unowned_and_is_journaled() {
+        let feed = hype_with_a_book();
+        let req: PriceSetRequest = serde_json::from_str(
+            r#"{"coin":"HYPE","price":"54","mode":"market","reason":"make price ASSET=WHYPE PCT=-10 MODE=market"}"#,
+        )
+        .expect("the request shape");
+        assert_eq!((req.mode, req.scope), (Posture::Market, Scope::Asset));
+        let hold = Hold {
+            posture: req.mode,
+            scope: req.scope,
+            since_ms: crate::now_ms(),
+            reason: req.reason.clone().unwrap(),
+            book: false,
+        };
+        let out = own_price_at(&feed, "HYPE".into(), Decimal::from(60), Decimal::from(54), hold).expect("held");
+        assert!(out.owned, "a scenario holds the price");
+        assert!(!out.served_control_owned, "served as a market");
+        assert_eq!(out.posture, Some(Posture::Market));
+        let book = feed.book("HYPE", crate::now_ms()).expect("the book");
+        assert_eq!(book.levels[0][0].px, "53.1".parse::<Decimal>().unwrap(), "the book moved with the price");
+        assert!(!feed.market_is_owned("HYPE"), "the move's own book keeps the posture");
+
+        let record = scenarios_of(&feed);
+        assert_eq!(record.held.len(), 1);
+        let entry = &record.held[0];
+        assert_eq!((entry.posture, entry.scope, entry.served_control_owned), (Posture::Market, Scope::Asset, false));
+        assert_eq!(entry.live_oracle, Some(Decimal::from(60)), "the live market underneath is named");
+        assert_eq!(entry.reason, "make price ASSET=WHYPE PCT=-10 MODE=market");
+
+        hand_back_price(&feed, "HYPE".into()).expect("handed back");
+        assert!(!feed.scripted_book("HYPE"));
+        let record = scenarios_of(&feed);
+        assert!(record.held.is_empty());
+        assert_eq!(record.journal.len(), 2, "the hold and its release stay on the record");
+        assert_eq!(record.journal[1].posture, Some(Posture::Market));
+    }
+
+    /// The default is the owned posture, and a mode the route does not know
+    /// is refused rather than defaulted.
+    #[test]
+    fn the_price_route_defaults_to_owned_and_refuses_an_unknown_mode() {
+        let req: PriceSetRequest = serde_json::from_str(r#"{"coin":"HYPE","price":"54"}"#).unwrap();
+        assert_eq!((req.mode, req.scope), (Posture::Owned, Scope::Asset));
+        let basis: PriceSetRequest =
+            serde_json::from_str(r#"{"coin":"HYPE","price":"60.48","mode":"market","scope":"perp"}"#).unwrap();
+        assert_eq!((basis.mode, basis.scope), (Posture::Market, Scope::Perp));
+        assert!(serde_json::from_str::<PriceSetRequest>(r#"{"coin":"HYPE","price":"54","mode":"organic"}"#).is_err());
+        assert!(serde_json::from_str::<PriceSetRequest>(r#"{"coin":"HYPE","price":"54","scope":"spot"}"#).is_err());
+
+        let feed = hype_with_a_book();
+        let out = own_price_at(&feed, "HYPE".into(), Decimal::from(60), Decimal::from(54), Hold::owned("price"))
+            .expect("held");
+        assert!(out.served_control_owned, "the owned move is served controlOwned, as before");
     }
 }

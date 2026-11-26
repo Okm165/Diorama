@@ -19,6 +19,9 @@
 //! read a different mark than the sim used for margin.
 pub(crate) mod budget;
 pub(crate) mod dex;
+pub(crate) mod hold;
+#[cfg(test)]
+mod hold_tests;
 pub(crate) mod l2;
 pub(crate) mod metrics;
 pub(crate) mod relay;
@@ -29,6 +32,7 @@ use crate::error::Result;
 use crate::wire::{AllMids, AssetCtx, InfoRequest, L2Book, Meta, PerpDex};
 use budget::Budget;
 use dex::{dex_of_coin, DexRegistry, PerpDexInfo};
+use hold::{Hold, JournalEntry, Posture, Scope, JOURNAL_LEN};
 use diorama_devnet::store;
 use metrics::FeedMetrics;
 use rust_decimal::Decimal;
@@ -66,6 +70,29 @@ pub(crate) struct Overrides {
     /// The order lane's consumed levels (devnet-owned sizes).
     #[serde(default)]
     pub consumptions: Vec<Consumption>,
+    /// The provenance of each held price ([`hold`]): its posture (served
+    /// `controlOwned` or as a market), its scope (every plane or the perp
+    /// alone) and who asked. A price with no entry is owned and asset-wide.
+    #[serde(default)]
+    pub holds: BTreeMap<String, Hold>,
+}
+
+impl Overrides {
+    /// Whether the control plane owns a **price input** of `coin` as served:
+    /// an owned held price, a scripted book that is not a market-posture
+    /// move's own, or the stalled live plane. A market-posture hold
+    /// ([`Posture::Market`]) moves the same mark, oracle and book and is not
+    /// counted: that is the controlled-test posture, and its scenario record
+    /// is the hold itself.
+    fn control_owns(&self, coin: &str, stalled: bool) -> bool {
+        let market = self
+            .holds
+            .get(coin)
+            .filter(|hold| hold.posture == Posture::Market);
+        let price = self.prices.contains_key(coin) && market.is_none();
+        let book = self.books.contains_key(coin) && !market.is_some_and(|hold| hold.book);
+        price || book || stalled
+    }
 }
 
 /// One consumed book level (per-level ownership + consumption
@@ -309,6 +336,10 @@ pub struct MarketFeed {
     pub spot_markets: Vec<String>,
     /// The overrides' state file; `None` keeps them in memory only.
     path: Option<PathBuf>,
+    /// The scenario journal ([`hold`]): every price hold and release, newest
+    /// last, bounded. Kept apart from the overrides (which every served read
+    /// clones) in its own file beside them.
+    journal: RwLock<VecDeque<JournalEntry>>,
     /// Serializes persists (snapshot + write): a concurrent pair must not let
     /// an older snapshot's rename land last.
     persist_lock: std::sync::Mutex<()>,
@@ -333,9 +364,12 @@ impl MarketFeed {
     /// Load the persisted overrides beside the live cache.
     pub fn load(path: PathBuf, markets: Vec<String>) -> Result<Self> {
         let overrides = store::load::<Overrides>(&path, "feed overrides")?.unwrap_or_default();
+        let journal =
+            store::load::<VecDeque<JournalEntry>>(&journal_path(&path), "scenario journal")?.unwrap_or_default();
         Ok(Self {
             cache: RwLock::new(Cache::default()),
             overrides: RwLock::new(overrides),
+            journal: RwLock::new(journal),
             budget: Budget::default(),
             metrics: FeedMetrics::new(&markets),
             markets,
@@ -355,6 +389,7 @@ impl MarketFeed {
         Self {
             cache: RwLock::new(Cache::default()),
             overrides: RwLock::new(Overrides::default()),
+            journal: RwLock::new(VecDeque::new()),
             budget: Budget::default(),
             metrics: FeedMetrics::new(&markets),
             markets,
@@ -429,6 +464,22 @@ impl MarketFeed {
     pub(crate) fn stalled(&self) -> bool {
         let until = self.stalled_until_ms.load(Ordering::Relaxed);
         until != 0 && crate::now_ms() < until
+    }
+
+    /// The stall's deadline while one is in force (0 = not stalled).
+    pub(crate) fn stalled_until(&self) -> u64 {
+        if self.stalled() {
+            self.stalled_until_ms.load(Ordering::Relaxed)
+        } else {
+            0
+        }
+    }
+
+    /// The coins whose funding rate a scenario owns now (an expired override
+    /// is inert and not listed).
+    pub(crate) fn owned_funding(&self) -> Vec<String> {
+        let funding: Vec<String> = self.read_overrides().funding.keys().cloned().collect();
+        funding.into_iter().filter(|coin| self.funding_is_owned(coin)).collect()
     }
 
     /// The served book's age when it is live-sourced and older than `max_ms`:
@@ -577,17 +628,67 @@ impl MarketFeed {
     /// WHYPE oracle: `oracle-liveness` refuses `controlOwned` contexts, and a
     /// forgotten funding override therefore stopped every re-stamp until the
     /// proof gate expired. Funding ownership is [`Self::funding_is_owned`].
+    ///
+    /// A market-posture hold (`make price … MODE=market`) is not counted: it
+    /// moves the same inputs and is served as a market on purpose. Every held
+    /// price, in either posture, is listed by [`Self::holds`].
     pub fn market_is_owned(&self, coin: &str) -> bool {
-        let o = self.read_overrides();
-        o.prices.contains_key(coin) || o.books.contains_key(coin) || self.stalled()
+        self.read_overrides().control_owns(coin, self.stalled())
     }
 
-    /// Whether a scenario owns this coin's **price** (`/control/price`,
-    /// `/control/crash`, `/control/rally`). An owned price is the scenario's
-    /// present: it is current however long ago it was set, where a live price
-    /// is only as current as its last update.
-    pub fn price_is_owned(&self, coin: &str) -> bool {
-        self.read_overrides().prices.contains_key(coin)
+    /// The held oracle the harness's **other planes** follow for `coin`: the
+    /// held price (the scenario's present, current however long ago it was
+    /// set) when its scope is the whole asset, `None` when nothing holds
+    /// it or the hold is the perp's alone (`make basis` — the pool and the
+    /// chain print then stay on the live market).
+    pub(crate) fn asset_hold_oracle(&self, coin: &str) -> Option<Decimal> {
+        let o = self.read_overrides();
+        let price = o.prices.get(coin)?;
+        let scope = o.holds.get(coin).map_or(Scope::Asset, |hold| hold.scope);
+        (scope == Scope::Asset).then_some(price.oracle)
+    }
+
+    /// The oracle the harness's other planes follow for `coin`: the held price
+    /// of an asset-wide hold, else the live oracle (a perp-only hold leaves
+    /// them on the live market).
+    pub(crate) fn asset_oracle(&self, coin: &str) -> Option<Decimal> {
+        self.asset_hold_oracle(coin).or_else(|| self.live_oracle(coin))
+    }
+
+    /// Every held price with its provenance (a price held without one reads
+    /// as an owned, asset-wide hold of unknown age).
+    pub fn holds(&self) -> Vec<(String, PriceOverride, Hold)> {
+        let o = self.read_overrides();
+        o.prices
+            .iter()
+            .map(|(coin, price)| {
+                let hold = o.holds.get(coin).cloned().unwrap_or(Hold {
+                    since_ms: 0,
+                    ..Hold::owned("")
+                });
+                (coin.clone(), *price, hold)
+            })
+            .collect()
+    }
+
+    /// The scripted books that are not a held price's own (`/control/set_book`).
+    pub fn scripted_books(&self) -> Vec<String> {
+        let o = self.read_overrides();
+        o.books
+            .keys()
+            .filter(|coin| !o.holds.get(*coin).is_some_and(|hold| hold.book))
+            .cloned()
+            .collect()
+    }
+
+    /// The scenario journal, oldest first.
+    pub fn journal(&self) -> Vec<JournalEntry> {
+        self.journal
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Whether this coin's hourly funding rate is scenario-owned and still
@@ -942,18 +1043,63 @@ impl MarketFeed {
         self.notify();
     }
 
-    /// `crash`: own this coin's mark and oracle (live updates stop mattering
-    /// until [`Self::clear_price`]).
+    /// Own this coin's mark and oracle, owned and asset-wide (live updates
+    /// stop mattering until [`Self::clear_price`]). The tests' shorthand; the
+    /// control routes write a provenance ([`Self::hold_price`]).
+    #[cfg(test)]
     pub(crate) fn own_price(&self, coin: &str, price: PriceOverride) -> Result<()> {
-        self.write_overrides()
-            .prices
-            .insert(coin.to_string(), price);
-        self.persist()
+        self.hold_price(coin, price, Hold::owned("own_price"))
+    }
+
+    /// Hold this coin's mark and oracle with a provenance: the live feed keeps
+    /// landing underneath (the cache and its stamps advance) and is never
+    /// served for the coin until [`Self::clear_price`], whatever the posture.
+    pub(crate) fn hold_price(&self, coin: &str, price: PriceOverride, hold: Hold) -> Result<()> {
+        let entry = JournalEntry::hold(coin, price.mark, &hold);
+        {
+            let mut o = self.write_overrides();
+            o.prices.insert(coin.to_string(), price);
+            o.holds.insert(coin.to_string(), hold);
+        }
+        self.persist()?;
+        self.record(entry)
     }
 
     pub fn clear_price(&self, coin: &str) -> Result<()> {
-        self.write_overrides().prices.remove(coin);
-        self.persist()
+        let released = {
+            let mut o = self.write_overrides();
+            let hold = o.holds.remove(coin);
+            o.prices.remove(coin).map(|_| hold)
+        };
+        self.persist()?;
+        match released {
+            Some(hold) => self.record(JournalEntry::release(coin, hold.as_ref())),
+            None => Ok(()),
+        }
+    }
+
+    /// Append one journal entry and write the journal file.
+    fn record(&self, entry: JournalEntry) -> Result<()> {
+        let snapshot = {
+            let mut journal = self
+                .journal
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            journal.push_back(entry);
+            while journal.len() > JOURNAL_LEN {
+                journal.pop_front();
+            }
+            journal.clone()
+        };
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let _serial = self
+            .persist_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        store::save(&journal_path(path), &snapshot, "scenario journal")?;
+        Ok(())
     }
 
     pub fn own_funding(&self, coin: &str, rate: Decimal, expires_ms: Option<u64>) -> Result<()> {
@@ -1012,10 +1158,25 @@ impl MarketFeed {
         self.read_overrides().consumptions.len() as u64
     }
 
+    /// `/control/set_book`: a scripted book is a control write, served
+    /// `controlOwned` whatever posture a held price on the coin has.
     pub(crate) fn own_book(&self, book: &L2Book) -> Result<()> {
+        self.script_book(book, false)
+    }
+
+    /// The book a held price moves with it (shifted by the price's ratio): it
+    /// carries the hold's posture.
+    pub(crate) fn own_move_book(&self, book: &L2Book) -> Result<()> {
+        self.script_book(book, true)
+    }
+
+    fn script_book(&self, book: &L2Book, moved_with_price: bool) -> Result<()> {
         {
             let mut o = self.write_overrides();
             o.books.insert(book.coin.clone(), book.clone());
+            if let Some(hold) = o.holds.get_mut(&book.coin) {
+                hold.book = moved_with_price;
+            }
         }
         // A new scripted base re-scopes the coin's consumptions: the deltas
         // for prices it still carries stay, the rest are pruned (I6 — pruned,
@@ -1032,6 +1193,9 @@ impl MarketFeed {
         {
             let mut o = self.write_overrides();
             o.books.remove(coin);
+            if let Some(hold) = o.holds.get_mut(coin) {
+                hold.book = false;
+            }
             // I4: the hand-back restores the live book — the coin's consumed
             // levels are part of what the devnet owned, so they drop with it.
             o.consumptions.retain(|c| c.coin != coin);
@@ -1045,7 +1209,10 @@ impl MarketFeed {
     pub fn clear_overrides(&self) -> Result<()> {
         *self.write_overrides() = Overrides::default();
         self.metrics.set_owned_levels(0);
-        self.persist()
+        self.persist()?;
+        // The journal is the record of what was held; a reset is one more
+        // entry in it, not its end.
+        self.record(JournalEntry::reset())
     }
 
     /// The number of scenario-owned feed values (`crash` prices + `set_funding`
@@ -1073,6 +1240,12 @@ impl MarketFeed {
         if let Some(p) = self.read_overrides().prices.get(coin) {
             return Some(p.mark);
         }
+        self.live_mark(coin)
+    }
+
+    /// The coin's **live** mark, whatever a scenario holds: what the venue's
+    /// own feed last said (a spot pair's `allMids` value).
+    pub fn live_mark(&self, coin: &str) -> Option<Decimal> {
         let cache = self.read();
         if let Some(mark) = cache.ctxs.get(coin).map(|c| c.mark_px) {
             return Some(mark);
@@ -1103,6 +1276,11 @@ impl MarketFeed {
         if let Some(p) = self.read_overrides().prices.get(coin) {
             return Some(p.oracle);
         }
+        self.live_oracle(coin)
+    }
+
+    /// The coin's **live** oracle, whatever a scenario holds.
+    pub fn live_oracle(&self, coin: &str) -> Option<Decimal> {
         self.read().ctxs.get(coin).map(|c| c.oracle_px)
     }
 
@@ -1741,6 +1919,12 @@ impl MarketFeed {
     }
 }
 
+/// The scenario journal's file: beside the overrides' (`feed.json` →
+/// `scenario-journal.json`).
+fn journal_path(overrides: &std::path::Path) -> PathBuf {
+    overrides.with_file_name("scenario-journal.json")
+}
+
 /// The served book: the base book minus the consumed sizes — level-scoped, so
 /// a level the devnet never touched serves the live size verbatim. A fully
 /// consumed level leaves the book (the wire never carries a zero size); the
@@ -1774,7 +1958,8 @@ fn apply_consumptions(mut book: L2Book, consumptions: &[Consumption]) -> L2Book 
 ///
 /// `control_owned` is the PRICE ownership bit: the mark/oracle
 /// (`crash`/`rally`), the book (`set_book`) or the whole live plane
-/// (`stall`). Funding moves no mark and is reported separately
+/// (`stall`) — less a market-posture hold, which serves the held mark,
+/// oracle and book as a market. Funding moves no mark and is reported separately
 /// (`funding_owned`); conflating the two froze the mirror's WHYPE oracle on
 /// a funding-only scenario.
 fn served_ctx(
@@ -1785,8 +1970,7 @@ fn served_ctx(
     name: &str,
 ) -> Option<AssetCtx> {
     let mut ctx = ctxs.get(name)?.clone();
-    let price_owned =
-        overrides.prices.contains_key(name) || overrides.books.contains_key(name) || stalled;
+    let price_owned = overrides.control_owns(name, stalled);
     let funding_owned = overrides.funding.contains_key(name)
         && overrides
             .funding_expires_ms

@@ -1845,6 +1845,60 @@ mod tests {
         );
     }
 
+    /// The account plane follows the held price's posture: a short priced
+    /// from a market-posture hold is served at the held mark and without
+    /// `controlOwned` (the consumer's venue term reads it as a market); the
+    /// same hold in the default posture marks the account owned, as before.
+    #[test]
+    fn an_account_priced_from_a_market_posture_hold_is_served_as_a_market() {
+        use crate::feed::hold::{Hold, Posture, Scope};
+        let feed = feed_with(&[("HYPE", "100", "100")]);
+        feed.put_meta(meta_with_table("HYPE", 10), 1);
+        let sim = Sim::memory();
+        let a = Address::repeat_byte(0xde);
+        sim.set_account(
+            a,
+            serde_json::from_str(
+                r#"{
+                    "marginSummary": {"accountValue": "20", "totalNtlPos": "100", "totalRawUsd": "120", "totalMarginUsed": "10"},
+                    "assetPositions": [{
+                        "type": "oneWay",
+                        "position": {
+                            "coin": "HYPE", "entryPx": "100", "leverage": {"type": "cross", "value": 10},
+                            "marginUsed": "10", "maxLeverage": 10, "positionValue": "100",
+                            "returnOnEquity": "0", "szi": "-1", "unrealizedPnl": "0",
+                            "cumFunding": {"allTime": "0", "sinceOpen": "0", "sinceChange": "0"}
+                        }
+                    }]
+                }"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        sim.clear_control_fixture(a).unwrap();
+        let at_88 = crate::feed::PriceOverride {
+            mark: Decimal::from(88),
+            oracle: Decimal::from(88),
+        };
+        let hold = |posture| Hold {
+            posture,
+            scope: Scope::Asset,
+            since_ms: 1,
+            reason: "make price ASSET=WHYPE PCT=-12 MODE=market".into(),
+            book: false,
+        };
+        feed.hold_price("HYPE", at_88, hold(Posture::Market)).unwrap();
+        let account = sim.account(a).unwrap().unwrap();
+        let served = super::account::clearinghouse(&account, &feed, "", 1).unwrap();
+        assert!(!served.control_owned, "a market-posture hold is served as a market");
+        let position = &served.asset_positions[0].position;
+        assert_eq!(position.unrealized_pnl, Decimal::from(12), "the short is priced at the held mark");
+
+        feed.hold_price("HYPE", at_88, hold(Posture::Owned)).unwrap();
+        let served = super::account::clearinghouse(&account, &feed, "", 1).unwrap();
+        assert!(served.control_owned, "the owned posture marks the account, as before");
+    }
+
     /// The waterfall must not turn a control-plane balance patch into a venue
     /// liquidation. The measured 2026-10-31 10:53 patch on `0x6807…` drove an
     /// active account below maintenance; the backstop took the position and the

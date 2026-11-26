@@ -167,7 +167,8 @@ async fn follow_one(
     address: Address,
     policy: Policy,
 ) {
-    let Some(oracle) = feed.oracle(coin) else { return };
+    // The asset's oracle: a perp-only hold (`make basis`) is not followed.
+    let Some(oracle) = feed.asset_oracle(coin) else { return };
     let Some((current, scale_by)) = installed_print(rpc, decimals, address).await else {
         return;
     };

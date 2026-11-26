@@ -758,16 +758,20 @@ impl Cause {
 
 /// The venue's price for `market`, when the venue is speaking: a perp's
 /// oracle or a spot pair's mid no older than the market plane's staleness
-/// window, or a scenario's owned price (the scenario's present, never stale).
+/// window, or a scenario's held price (the scenario's present, never stale).
 /// `None` is a silent venue — stalled, down, or a market it does not carry —
 /// and a pool is not traded against a price nobody is quoting.
+///
+/// A held price is followed in either posture (owned or market) when it holds
+/// the whole asset; a perp-only hold (`make basis`) is not: the pool stays on
+/// the live market underneath, which is the basis the move opens.
 pub(crate) fn reference(feed: &MarketFeed, market: &str, now_ms: u64) -> Option<Decimal> {
-    if feed.price_is_owned(market) {
-        return feed.oracle(market);
+    if let Some(held) = feed.asset_hold_oracle(market) {
+        return Some(held);
     }
-    let (price, age_ms) = match feed.oracle(market) {
+    let (price, age_ms) = match feed.live_oracle(market) {
         Some(oracle) => (oracle, feed.stale_ms(market, now_ms)?),
-        None => (feed.mark(market)?, feed.mids_age_ms(now_ms)?),
+        None => (feed.live_mark(market)?, feed.mids_age_ms(now_ms)?),
     };
     (age_ms <= MarketFeed::MAX_STALE_MS && price > Decimal::ZERO).then_some(price)
 }
