@@ -98,7 +98,7 @@ pub struct Watcher {
 
 /// Why a stale record is parked (invariant I6): its burn transaction no
 /// longer exists on this chain.
-const PARK_REASON: &str =
+pub(crate) const PARK_REASON: &str =
     "source chain re-pinned or rewound: the burn transaction no longer exists";
 
 /// The park's outcome: the record was marked with the reason, or it is gone

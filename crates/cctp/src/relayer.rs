@@ -108,6 +108,17 @@ impl RelayNow {
     }
 }
 
+/// Whether a parked record is in the one class the manual-mode sweep may retire:
+/// its source burn is gone from the pinned history, so neither this bridge nor the
+/// consumer's relay can ever mint it. Two independent marks say so — the watcher's
+/// rewind reason, or at least one source-gone observation from
+/// [`Relayer::account_for_gone_burn`]. A record parked for any other reason (a
+/// pinned `destinationCaller`, repeated node refusals) keeps a live burn and must
+/// stay for the operator, so it is never selected.
+fn is_retirable_park(state: RelayState, source_gone_observations: u32, park_reason: Option<&str>) -> bool {
+    state == RelayState::Parked && (source_gone_observations > 0 || park_reason == Some(crate::watcher::PARK_REASON))
+}
+
 impl Relayer {
     /// The steady loop: one pass per interval; per-message failures are logged
     /// and counted, never fatal.
@@ -160,9 +171,43 @@ impl Relayer {
             tracing::warn!(error = %e, "cctp destination window check failed");
         }
         if self.mode == RelayerMode::Manual {
+            // Manual mode hands **minting** to the consumer's relay (this bridge attests
+            // and serves, it never mints), but a prior-epoch park is not a relay: the
+            // source burn no longer exists on the pinned history, so no one — this
+            // bridge or the consumer — can ever mint it. Without this sweep the live
+            // parked count never falls, `/health` stays degraded forever, and the
+            // consumer's relay refuses cross-chain capacity on a fact with no remedy.
+            // Measured 2026-11-27: 32 live parks, every one
+            // `source chain re-pinned or rewound: the burn transaction no longer exists`.
+            self.retire_gone_parked().await?;
             return Ok(0);
         }
         self.relay_now(RelayNow::All).await
+    }
+
+    /// Retire the parked records whose source burn is gone. This is the one
+    /// lifecycle move Manual mode owes: it changes no chain state, mints nothing,
+    /// and only advances a record the two-observation rule already proved
+    /// unrecoverable ([`Self::account_for_gone_burn`]). The sweep is bounded to
+    /// the rewind class — a record parked for any other reason (a pinned
+    /// `destinationCaller`, repeated node refusals) keeps its burn and is left
+    /// alone for the operator, so a steady park cannot turn into a per-tick RPC
+    /// read of a burn that still exists.
+    async fn retire_gone_parked(&self) -> Result<()> {
+        let parked = self.store.with(|state| {
+            Ok(state
+                .messages
+                .iter()
+                .filter(|m| is_retirable_park(m.state, m.source_gone_observations, m.park_reason.as_deref()))
+                .cloned()
+                .collect::<Vec<_>>())
+        })?;
+        for record in &parked {
+            if let Err(e) = self.account_for_gone_burn(record).await {
+                tracing::warn!(nonce = %record.nonce, error = %e, "cctp parked-retire sweep failed; will retry");
+            }
+        }
+        Ok(())
     }
 
     /// Relay the SIGNED records now: the target's records (the auto tick and
@@ -718,5 +763,29 @@ impl Relayer {
                 },
             )?
             .unwrap_or(0))
+    }
+}
+
+#[cfg(test)]
+mod retirable_park_tests {
+    use super::{RelayState, is_retirable_park};
+
+    /// The rewind class is the only one the manual-mode sweep touches; everything
+    /// else parked keeps a burn the operator may still be able to mint.
+    #[test]
+    fn only_the_rewind_class_is_retirable() {
+        assert!(is_retirable_park(RelayState::Parked, 0, Some(crate::watcher::PARK_REASON)));
+        assert!(is_retirable_park(RelayState::Parked, 1, Some("anything else")));
+        assert!(!is_retirable_park(RelayState::Parked, 0, Some("destinationCaller is pinned elsewhere")));
+        assert!(!is_retirable_park(RelayState::Parked, 0, None));
+    }
+
+    /// Retirement is a parked-record move: a signed message must keep its relay
+    /// chance even if its reason text looked like a rewind.
+    #[test]
+    fn a_non_parked_record_is_never_retired() {
+        for state in [RelayState::Signed, RelayState::Relayed, RelayState::Retired, RelayState::HandedOff] {
+            assert!(!is_retirable_park(state, 5, Some(crate::watcher::PARK_REASON)), "{state:?}");
+        }
     }
 }
