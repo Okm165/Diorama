@@ -368,7 +368,12 @@ spec:
                   now=$(date +%s)
                   ts=$(cast block latest -f timestamp --rpc-url http://127.0.0.1:8545 --rpc-timeout 4) || exit 1
                   cast balance 0x0000000000000000000000000000000000000000 --rpc-url http://127.0.0.1:8545 --rpc-timeout 4 >/dev/null || exit 1
-                  age=$((now - ts)); [ "$age" -le 10 ] || { echo "head is ${age} s old (bound 10 s)"; exit 1; }
+                  # The engine, not a free-running miner, produces most blocks: it drains a
+                  # non-empty pool and writes a source window, so an idle V's head can sit
+                  # for tens of seconds without being stalled. The mainnet mirror's T uses
+                  # the same 90 s bound; 10 s flapped V out of its Service (and the engine
+                  # could not reach it) whenever the venue was quiet.
+                  age=$((now - ts)); [ "$age" -le 90 ] || { echo "head is ${age} s old (bound 90 s)"; exit 1; }
             # The 900 s state dump stops the RPC server for 7.4-7.5 s (measured
             # twice in 30 min on 2026-11-24: 20:01:42Z and 20:31:58Z, each an 8 s
             # block-production gap). The old 5 s/5 s/3 shape counted a dump as a
