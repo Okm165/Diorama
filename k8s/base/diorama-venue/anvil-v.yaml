@@ -440,6 +440,11 @@ metadata:
   labels: { app.kubernetes.io/name: anvil-v, app.kubernetes.io/part-of: diorama-venue }
 spec:
   selector: { app.kubernetes.io/name: anvil-v }
+  # The consumer is a client of the node, not of its readiness verdict: a probe
+  # that loses one 4 s RPC race must not remove the only endpoint and turn every
+  # dependent read into a transport error. Readiness still reports the head's age
+  # and the liveness probe still restarts a dead process (T has the same setting).
+  publishNotReadyAddresses: true
   ports:
     # anvil serves WebSocket upgrades on the same port as HTTP (the consumer's
     # eth_subscribe rides ws://anvil-v:8545).
