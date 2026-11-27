@@ -106,6 +106,7 @@ pub(crate) fn spawn(sim_section: &diorama_config::VenueSimSection, feed: &Arc<Ma
         deadband_bps: sync.deadband_bps,
         max_step_bps: sync.max_step_bps,
         heartbeat_secs: sync.heartbeat_secs,
+        interval_secs: sync.interval_ms.div_ceil(1_000),
     };
     let timeout = Duration::from_secs(sim_section.rpc_timeout_secs);
     let feed = Arc::clone(feed);
@@ -130,25 +131,36 @@ struct Policy {
     deadband_bps: u16,
     max_step_bps: u16,
     heartbeat_secs: Option<u64>,
+    /// The loop's own tick. The heartbeat is **due one tick early**: the loop
+    /// can only restate on a tick, so waiting for the round to reach the
+    /// declared heartbeat guarantees it crosses the consumer's bound before the
+    /// next pass. The lead is the loop's granularity, not a margin invented here.
+    interval_secs: u64,
 }
 
-/// Whether an unmoved print is due its heartbeat: the round is at least
-/// `heartbeat_secs` old **and** the sim's oracle for the coin was updated
-/// within the market plane's staleness window. A publisher that has stopped
-/// hearing its source must not vouch for the price.
+/// Whether an unmoved print is due its heartbeat: the round plus the loop's
+/// next tick would reach `heartbeat_secs`, **and** the sim's oracle for the coin
+/// was updated within the market plane's staleness window. A publisher that has
+/// stopped hearing its source must not vouch for the price.
+///
+/// The tick lead is what keeps the round inside the declared heartbeat: the
+/// loop restates at `heartbeat - interval` so the *published* round is at most
+/// `heartbeat` old when the consumer reads it. Without it, a writer whose tick
+/// lands just after the bound crosses it on every cycle by construction.
 #[must_use]
 pub(crate) fn heartbeat_due(
     heartbeat_secs: Option<u64>,
     updated_at_s: u64,
     oracle_at_ms: Option<u64>,
     now_ms: u64,
+    interval_secs: u64,
 ) -> bool {
     let (Some(heartbeat), Some(oracle_at)) = (heartbeat_secs, oracle_at_ms) else {
         return false;
     };
     let round_age_s = (now_ms / 1000).saturating_sub(updated_at_s);
     let oracle_live = now_ms.saturating_sub(oracle_at) <= MarketFeed::MAX_STALE_MS;
-    oracle_live && round_age_s >= heartbeat
+    oracle_live && round_age_s.saturating_add(interval_secs) >= heartbeat
 }
 
 /// One feed's pass: read the oracle and the chain's answer, and step the print
@@ -181,7 +193,7 @@ async fn follow_one(
         let Ok(Some(updated_at)) = diorama_devnet::feeds::read_feed_updated_at(rpc, address).await else {
             return;
         };
-        if !heartbeat_due(policy.heartbeat_secs, updated_at, feed.last_ctx_at(coin), crate::now_ms()) {
+        if !heartbeat_due(policy.heartbeat_secs, updated_at, feed.last_ctx_at(coin), crate::now_ms(), policy.interval_secs) {
             return;
         }
         (current, true)
@@ -271,15 +283,15 @@ mod tests {
         let secs = now / 1000;
         let live = Some(now - 5_000);
         // Not configured: never.
-        assert!(!heartbeat_due(None, 0, live, now));
+        assert!(!heartbeat_due(None, 0, live, now, 15));
         // The round is younger than the heartbeat: not yet.
-        assert!(!heartbeat_due(Some(300), secs - 299, live, now));
+        assert!(!heartbeat_due(Some(300), secs - 284, live, now, 15));
         // Old enough, oracle live: due.
-        assert!(heartbeat_due(Some(300), secs - 300, live, now));
+        assert!(heartbeat_due(Some(300), secs - 285, live, now, 15));
         // Old enough, but the oracle has not been heard inside the staleness
         // window (or never): the print must age.
-        assert!(!heartbeat_due(Some(300), secs - 900, Some(now - 31_000), now));
-        assert!(!heartbeat_due(Some(300), secs - 900, None, now));
+        assert!(!heartbeat_due(Some(300), secs - 900, Some(now - 31_000), now, 15));
+        assert!(!heartbeat_due(Some(300), secs - 900, None, now, 15));
     }
 
     /// The decision table: the deadband holds a quiet feed quiet, a real drift
