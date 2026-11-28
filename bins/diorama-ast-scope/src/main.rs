@@ -209,6 +209,16 @@ impl Item {
         }
     }
 
+    /// The value of the metric a violation names — a depth violation must print
+    /// the depth, not the (passing) line count.
+    fn value_for(&self, metric: &str) -> usize {
+        match metric {
+            "depth" => self.depth,
+            "lines" => self.lines,
+            _ => self.size,
+        }
+    }
+
     fn is_test(&self) -> bool {
         self.scope == Scope::Tests
     }
@@ -229,8 +239,24 @@ fn main() {
     let mut uses = MemberUses::default();
     let mut registries = Vec::new();
     let mut corpus = Vec::new();
+    // An out-of-line `#[cfg(test)] mod parity;` in a parent file declares the
+    // whole child file as test fixtures; the child has no attribute of its own
+    // to see. Resolve those declarations first, then parse each file in its
+    // scope.
+    let test_files = test_module_files(&files);
+    let mut pass = Pass {
+        items: &mut items,
+        fields: &mut fields,
+        uses: &mut uses,
+        registries: &mut registries,
+    };
     for file in &files {
-        parse_into(file, &mut items, &mut fields, &mut uses, &mut registries);
+        let scope = if test_files.contains(file) {
+            Scope::Tests
+        } else {
+            Scope::Source
+        };
+        parse_into(file, scope, &mut pass);
         if let Ok(text) = std::fs::read_to_string(file) {
             corpus.push(text);
         }
@@ -240,15 +266,18 @@ fn main() {
     std::process::exit(gate(&items, &registries));
 }
 
+/// The four collections one file contributes to. Bundled so the parser's
+/// signature stays readable as the pass grows.
+struct Pass<'a> {
+    items: &'a mut Vec<Item>,
+    fields: &'a mut FieldAccesses,
+    uses: &'a mut MemberUses,
+    registries: &'a mut Vec<RegistrySet>,
+}
+
 /// The file's production items and the `self.field` accesses its impl blocks
 /// make (the dispersion reading's input).
-fn parse_into(
-    path: &Path,
-    items: &mut Vec<Item>,
-    fields: &mut FieldAccesses,
-    uses: &mut MemberUses,
-    registries: &mut Vec<RegistrySet>,
-) {
+fn parse_into(path: &Path, scope: Scope, pass: &mut Pass<'_>) {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) => {
@@ -264,10 +293,65 @@ fn parse_into(
         }
     };
     let file = path.to_string_lossy().to_string();
-    walk(&file, &parsed.items, Scope::Source, items);
-    walk_fields(&file, &parsed.items, Scope::Source, fields);
-    registry_sets(&file, &parsed.items, registries);
-    uses.visit_file(&parsed);
+    walk(&file, &parsed.items, scope, pass.items);
+    walk_fields(&file, &parsed.items, scope, pass.fields);
+    registry_sets(&file, &parsed.items, pass.registries);
+    pass.uses.visit_file(&parsed);
+}
+
+/// The files a parent declares as test modules, out of line:
+/// `#[cfg(test)] mod name;` in `dir/parent.rs` owns `dir/parent/name.rs` (or
+/// `dir/parent/name/mod.rs`); in `dir/mod.rs`, `dir/name.rs`. The child file
+/// carries no attribute of its own, so the scope must be resolved here.
+fn test_module_files(files: &[PathBuf]) -> HashSet<PathBuf> {
+    let present: HashSet<&Path> = files.iter().map(PathBuf::as_path).collect();
+    let mut out = HashSet::new();
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(parsed) = syn::parse_file(&text) else {
+            continue;
+        };
+        collect_test_mods(path, &parsed.items, &present, &mut out);
+    }
+    out
+}
+
+fn collect_test_mods(
+    parent: &Path,
+    items: &[syn::Item],
+    present: &HashSet<&Path>,
+    out: &mut HashSet<PathBuf>,
+) {
+    for item in items {
+        let syn::Item::Mod(m) = item else { continue };
+        if m.content.is_none() && has_test_attr(&m.attrs) {
+            for candidate in module_candidates(parent, &m.ident.to_string()) {
+                if present.contains(candidate.as_path()) {
+                    out.insert(candidate);
+                }
+            }
+        }
+        if let Some((_, inner)) = &m.content {
+            collect_test_mods(parent, inner, present, out);
+        }
+    }
+}
+
+/// Where an out-of-line `mod name;` in `parent` may live.
+fn module_candidates(parent: &Path, name: &str) -> Vec<PathBuf> {
+    let dir = parent.parent().unwrap_or_else(|| Path::new(""));
+    let mut candidates = Vec::with_capacity(2);
+    if parent.file_name().is_some_and(|f| f == "mod.rs") {
+        candidates.push(dir.join(format!("{name}.rs")));
+        candidates.push(dir.join(name).join("mod.rs"));
+    } else {
+        let stem = parent.file_stem().unwrap_or_default();
+        candidates.push(dir.join(stem).join(format!("{name}.rs")));
+        candidates.push(dir.join(stem).join(name).join("mod.rs"));
+    }
+    candidates
 }
 
 /// The `self.<field>` accesses per type per file: where a type's behavior
@@ -1814,20 +1898,54 @@ fn generated_records(sets: &[RegistrySet]) {
     }
 }
 
+/// The shrink-only structural debt register, embedded so the gate can run from
+/// any working directory. See `debt.tsv` for the columns and the rules.
+const DEBT_TSV: &str = include_str!("../debt.tsv");
+
+fn debt_key(file: &str, name: &str, metric: &str) -> String {
+    format!("{file}\t{name}\t{metric}")
+}
+
+/// Parse `debt.tsv` into `key -> measured`. A malformed row is a build fault,
+/// not a warning: a silently dropped row would turn debt into a new violation.
+fn debt_rows() -> HashMap<String, usize> {
+    let mut rows = HashMap::new();
+    for (line_no, line) in DEBT_TSV.lines().enumerate() {
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [file, name, metric, measured, _limit, _owner] = fields.as_slice() else {
+            panic!(
+                "debt.tsv:{}: expected 6 tab-separated columns, got {}",
+                line_no + 1,
+                fields.len()
+            );
+        };
+        let measured: usize = measured
+            .parse()
+            .unwrap_or_else(|e| panic!("debt.tsv:{}: measured is not a number: {e}", line_no + 1));
+        rows.insert(debt_key(file, name, metric), measured);
+    }
+    rows
+}
+
 fn gate(items: &[Item], registries: &[RegistrySet]) -> i32 {
     let mut bad = 0;
+    // The shrink-only debt register (`debt.tsv`). It lists every structural
+    // violation that predates the gate's enforcement, with its measured value.
+    // A listed item may stay, but may not grow; a row whose item no longer
+    // violates is stale and must be deleted; an unlisted violation is new and
+    // fails. This keeps the gate green without claiming the debt is paid.
+    let debt = debt_rows();
+    let mut paid: HashSet<String> = debt.keys().cloned().collect();
     for item in items.iter().filter(|i| !i.is_test()) {
-        if let Some(v) = item.violation() {
-            println!(
-                "VIOLATION: {}:{} is {} {} (limit {})",
-                item.file,
-                item.name,
-                item.metric(),
-                v.metric,
-                v.limit
-            );
+        if !admits_shape(item, &debt, &mut paid) {
             bad = 1;
         }
+    }
+    if !reports_stale_debt(&paid) {
+        bad = 1;
     }
     for set in registries {
         if set.fields > MAX_GENERATED {
@@ -1848,13 +1966,62 @@ fn gate(items: &[Item], registries: &[RegistrySet]) -> i32 {
     bad
 }
 
+/// Whether one item's shape is admitted: no violation, or a registered debt
+/// that has not grown. Marks the row as still live.
+fn admits_shape(item: &Item, debt: &HashMap<String, usize>, paid: &mut HashSet<String>) -> bool {
+    let Some(v) = item.violation() else {
+        return true;
+    };
+    let key = debt_key(&item.file, &item.name, v.metric);
+    let value = item.value_for(v.metric);
+    match debt.get(&key) {
+        Some(measured) if value <= *measured => {
+            paid.remove(&key);
+            true
+        }
+        Some(measured) => {
+            println!(
+                "VIOLATION: {}:{} is {} {} (limit {}) — grew past its registered debt of {measured} (fix it or split it)",
+                item.file, item.name, value, v.metric, v.limit
+            );
+            false
+        }
+        None => {
+            println!(
+                "VIOLATION: {}:{} is {} {} (limit {})",
+                item.file, item.name, value, v.metric, v.limit
+            );
+            false
+        }
+    }
+}
+
+/// A row that no longer matches a violation is paid debt: the register must
+/// shrink, or it becomes a list of things nobody re-measured.
+fn reports_stale_debt(paid: &HashSet<String>) -> bool {
+    let mut stale: Vec<&String> = paid.iter().collect();
+    stale.sort();
+    for key in &stale {
+        println!(
+            "VIOLATION: debt row `{key}` is stale — its item no longer violates; delete the row"
+        );
+    }
+    stale.is_empty()
+}
+
 fn has_test_attr(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(is_test_attr)
 }
 
-/// `#[test]` or `#[cfg(test)]` — the two markers the suite uses.
+/// `#[test]`, `#[tokio::test]`, or `#[cfg(test)]` — the markers the suite uses.
+/// A qualified test attribute (`#[tokio::test]`, `#[async_std::test]`) ends in
+/// the `test` segment; matching only the bare path missed every async test.
 fn is_test_attr(a: &syn::Attribute) -> bool {
-    if a.path().is_ident("test") {
+    if a.path()
+        .segments
+        .last()
+        .is_some_and(|segment| segment.ident == "test")
+    {
         return true;
     }
     a.path().is_ident("cfg")
