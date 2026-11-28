@@ -11,6 +11,9 @@
 # - the ONLY per-deployment config source (hardcoded values, gitignored so
 # keyed endpoints and wallet keys never enter git).
 config/instances/*/specialization.toml
+# The faucet host specialization carries only the kube-proxy base; the tracked
+# template is `config/faucet.local.example.toml`.
+config/faucet.local.toml
 
 # The host harness surface (the operator's loopback forwards; no pod reads it)
 k8s/overlays/*/harness.env

@@ -29,7 +29,7 @@ class AmountsTest(unittest.TestCase):
 
     def test_the_shipped_config_parses_and_names_both_mirrors(self) -> None:
         config = tomllib.loads((ROOT / "config" / "faucet.toml").read_text())
-        chains = [faucet.Chain(raw, 1.0) for raw in config["chains"]]
+        chains = [faucet.Chain(raw, 1.0, faucet.Upstream("http://127.0.0.1:31583")) for raw in config["chains"]]
         self.assertEqual([chain.chain_id for chain in chains], [1, 999])
         self.assertEqual([chain.evm_chain_id for chain in chains], [900_000_001, 900_000_999])
         for chain in chains:
@@ -56,7 +56,7 @@ class AmountsTest(unittest.TestCase):
         config = tomllib.loads((ROOT / "config" / "faucet.toml").read_text())
         raw = dict(config["chains"][0], evm_chain_id=1)
         with self.assertRaises(ValueError):
-            faucet.Chain(raw, 1.0)
+            faucet.Chain(raw, 1.0, faucet.Upstream("http://127.0.0.1:31583"))
 
 
 class TopUpAllTest(unittest.TestCase):
@@ -250,11 +250,17 @@ class OutcomeTest(unittest.TestCase):
         # The faucet's upstreams go through the API server's Service proxy, which
         # resolves endpoints per request; a `kubectl port-forward` port is pinned to
         # one pod and stranded the faucet after the 2026-11-26 epoch.
-        config = tomllib.loads((ROOT / "config" / "faucet.toml").read_text())
-        for raw in config["chains"]:
-            for key in ("rpc", "engine"):
-                self.assertIn("/services/", raw[key], f"chain {raw['chain_id']} {key}")
-                self.assertIn("/proxy", raw[key], f"chain {raw['chain_id']} {key}")
+        text = (ROOT / "config" / "faucet.toml").read_text()
+        # The tracked topology names the namespace/service/port, never a host:
+        # the loopback base is the gitignored `faucet.local.toml` specialization.
+        self.assertNotIn("127.0.0.1", text)
+        self.assertNotIn("://", text.split("[[chains]]", 1)[1])
+        config = tomllib.loads(text)
+        chains = [faucet.Chain(raw, 1.0, faucet.Upstream("http://127.0.0.1:31583")) for raw in config["chains"]]
+        for chain in chains:
+            for url in (chain.rpc, chain.engine):
+                self.assertIn("/services/", url, f"chain {chain.chain_id}")
+                self.assertIn("/proxy", url, f"chain {chain.chain_id}")
 
 
 if __name__ == "__main__":

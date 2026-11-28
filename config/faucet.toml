@@ -9,13 +9,15 @@
 # each mirror engine's `POST /admin/deal` (devnet-owned slots survive a
 # same-pin restart); native gas is `anvil_setBalance`.
 #
-# Upstreams: both the node and the engine are reached through the Kubernetes API
-# server's Service proxy (`diorama-mirror-kube-proxy.service`, 127.0.0.1:31583,
-# path-filtered to the anvil JSON-RPC root, the engine's `/admin/deal` and
-# `/livez`). The API server resolves the Service's endpoints per request, so a
-# harness epoch that replaces the pods does not strand the faucet. A
-# `kubectl port-forward` is pinned to the pod it resolved at start; after the
-# 2026-11-26 epoch it kept listening and refused the first drip's ERC-20 deals.
+# Upstreams: each chain names only its in-cluster topology (`*_namespace`,
+# `*_service`, `*_port`). The host-specific base that makes it reachable — this
+# machine's Kubernetes API Service proxy, path-filtered to the anvil JSON-RPC
+# root, the engine's `/admin/deal` and `/livez` — lives in the gitignored
+# `config/faucet.local.toml` (`faucet.local.example.toml` is the template). The
+# API server resolves the Service's endpoints per request, so a harness epoch
+# that replaces the pods does not strand the faucet. A `kubectl port-forward`
+# is pinned to the pod it resolved at start; after the 2026-11-26 epoch it kept
+# listening and refused the first drip's ERC-20 deals.
 
 # One drip per address per cooldown; per-client and global caps bound address
 # spraying from one caller.
@@ -27,8 +29,12 @@ global_per_hour = 120             # drips across all callers per hour
 chain_id = 1
 evm_chain_id = 900000001   # what anvil-t answers (the mirror rule: 900_000_000 + 1)
 name = "Ethereum mirror"
-rpc = "http://127.0.0.1:31583/api/v1/namespaces/diorama-mainnet/services/anvil-t:8545/proxy/"   # raw anvil-t via the API Service proxy, never the public guard
-engine = "http://127.0.0.1:31583/api/v1/namespaces/diorama-mainnet/services/engine:8080/proxy"  # diorama-mainnet engine via the API Service proxy
+rpc_namespace = "diorama-mainnet"   # raw anvil-t via the API Service proxy, never the public guard
+rpc_service = "anvil-t"
+rpc_port = 8545
+engine_namespace = "diorama-mainnet" # diorama-mainnet engine via the API Service proxy
+engine_service = "engine"
+engine_port = 8080
 native = { symbol = "ETH", decimals = 18, amount = "1" }
 tokens = [
   { symbol = "USDC", address = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", decimals = 6, amount = "10000" },
@@ -42,8 +48,12 @@ tokens = [
 chain_id = 999
 evm_chain_id = 900000999   # what anvil-v answers (900_000_000 + 999)
 name = "HyperEVM mirror"
-rpc = "http://127.0.0.1:31583/api/v1/namespaces/diorama-venue/services/anvil-v:8545/proxy/"     # raw anvil-v via the API Service proxy
-engine = "http://127.0.0.1:31583/api/v1/namespaces/diorama-venue/services/engine:8080/proxy"    # diorama-venue engine via the API Service proxy
+rpc_namespace = "diorama-venue"     # raw anvil-v via the API Service proxy
+rpc_service = "anvil-v"
+rpc_port = 8545
+engine_namespace = "diorama-venue"  # diorama-venue engine via the API Service proxy
+engine_service = "engine"
+engine_port = 8080
 native = { symbol = "HYPE", decimals = 18, amount = "10" }
 tokens = [
   { symbol = "USDC", address = "0xb88339cb7199b77e23db6e890353e22632ba630f", decimals = 6, amount = "10000" },

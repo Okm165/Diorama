@@ -1,0 +1,10 @@
+# The faucet's host specialization: only the machine fact the tracked
+# `faucet.toml` must not carry. Copy next to it and edit:
+#
+#   cp config/faucet.local.example.toml config/faucet.local.toml
+#
+# `mirror-faucet.py` fails at startup when this file is missing, so a host can
+# never fall back to a guessed loopback port.
+[upstream]
+# The host's Kubernetes API Service-proxy base (`diorama-mirror-kube-proxy.service`).
+kube_proxy = "http://127.0.0.1:31583"

@@ -76,6 +76,27 @@ def now_iso() -> str:
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+class Upstream:
+    """The host's Kubernetes API Service-proxy base (a `faucet.local.toml` fact).
+
+    A chain names only its namespace, service and port; the base URL that makes
+    those reachable (loopback proxy port, an API server, a bastion) is the
+    machine fact the tracked TOML must not carry.
+    """
+
+    def __init__(self, base: str) -> None:
+        base = base.rstrip("/")
+        if not base.startswith(("http://", "https://")):
+            raise ValueError(f"upstream base {base!r} is not an http(s) URL")
+        self.base = base
+
+    def service(self, raw: dict[str, Any], kind: str) -> str:
+        namespace = str(raw[f"{kind}_namespace"])
+        service = str(raw[f"{kind}_service"])
+        port = int(raw[f"{kind}_port"])
+        return f"{self.base}/api/v1/namespaces/{namespace}/services/{service}:{port}/proxy"
+
+
 def _post(url: str, body: dict[str, Any], timeout: float) -> Any:
     request = urllib.request.Request(
         url, data=json.dumps(body).encode(), headers={"content-type": "application/json"}, method="POST"
@@ -85,7 +106,7 @@ def _post(url: str, body: dict[str, Any], timeout: float) -> Any:
 
 
 class Chain:
-    def __init__(self, raw: dict[str, Any], timeout: float) -> None:
+    def __init__(self, raw: dict[str, Any], timeout: float, upstream: "Upstream") -> None:
         # `chain_id` is the chain's protocol name (1, 999), the id the consumer
         # keys every fact on; `evm_chain_id` is what the mirror's node answers on
         # the wire (900_000_000 + chain_id, the mirror rule). Both are required.
@@ -97,8 +118,11 @@ class Chain:
                 f"({MIRROR_CHAIN_ID_OFFSET} + {self.chain_id})"
             )
         self.name = str(raw.get("name", f"chain {self.chain_id}"))
-        self.rpc = str(raw["rpc"])
-        self.engine = str(raw["engine"]).rstrip("/")
+        # Topology is protocol config (namespace/service/port); the host-specific
+        # part — the loopback kube-proxy base — is the `faucet.local.toml`
+        # specialization, so this file never names a host.
+        self.rpc = upstream.service(raw, "rpc")
+        self.engine = upstream.service(raw, "engine").rstrip("/")
         self.timeout = timeout
         native = raw["native"]
         self.native = {
@@ -503,7 +527,13 @@ def main() -> int:
     logging.basicConfig(level=getattr(logging, args.log_level.upper()), format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
     config = tomllib.loads(Path(args.config).read_text())
-    chains = [Chain(raw, args.upstream_timeout) for raw in config["chains"]]
+    # The specialization sits next to the generic file and carries only the
+    # machine facts (the kube-proxy base). Absent, the generic topology is still
+    # parseable but not reachable: refuse rather than guess a loopback port.
+    local_path = Path(args.config).with_name("faucet.local.toml")
+    local = tomllib.loads(local_path.read_text()) if local_path.is_file() else {}
+    upstream = Upstream(local.get("upstream", {}).get("kube_proxy", ""))
+    chains = [Chain(raw, args.upstream_timeout, upstream) for raw in config["chains"]]
     for chain in chains:
         try:
             chain.check_identity()
