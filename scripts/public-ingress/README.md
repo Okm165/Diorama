@@ -7,6 +7,7 @@ must not reach.
 |---|---|---|---|
 | chain 1 RPC (`mainnet-1`) | `127.0.0.1:31556` → `public-rpc-guard.py` → raw anvil-t `127.0.0.1:31546` | eth_* reads, `eth_sendRawTransaction`, net_*, web3_* | anvil_*, evm_*, hardhat_*, debug_*, `eth_accounts`, `eth_sendTransaction`, eth_sign* |
 | chain 999 RPC (`hyperliquid-1`) | `127.0.0.1:31555` → `public-rpc-guard.py` → raw anvil-v `127.0.0.1:31545` | same | same |
+| original mainnet reth (`reth`) | `127.0.0.1:31557` → `public-rpc-guard.py` → LAN reth `10.4.4.100:30645` | the same eth_*/net_*/web3_* reads and `eth_sendRawTransaction` as the mirrors, but against **real mainnet** (chain 1, reth v2.8.0) — the node the chain-1 mirror forks from | anvil_*, evm_*, hardhat_*, debug_*, `eth_accounts`, `eth_sendTransaction`, eth_sign* (the same guard as the mirrors) |
 | venue (`venue`) | `127.0.0.1:31090` → venue-sim info port 8090 | `/info`, `/exchange`, `/ws`, `/health` | the control port 8091 (`/control/*`, metrics) |
 | explorer (its own Funnel node, optional) | `127.0.0.1:31571` / `31572` → Otterscan (static) | the explorer page; its data comes from the chain's RPC row above, started with `--explorer` | anything the guard refuses |
 | faucet (`venue` `/faucet`) | `127.0.0.1:31560` → `mirror-faucet.py` | `GET /faucet`, `POST /faucet/drip`, `GET /faucet/health` | engine admin beyond `/admin/deal` and `/admin/deals`; any amount other than `config/faucet.toml` |
@@ -115,7 +116,7 @@ The consumer's gateway advertises the faucet URL as
 ```sh
 cp scripts/public-ingress/*.service ~/.config/systemd/user/
 systemctl --user daemon-reload
-systemctl --user enable --now diorama-public-rpc-mainnet diorama-public-rpc-venue \
+systemctl --user enable --now diorama-public-rpc-mainnet diorama-public-rpc-venue diorama-public-rpc-reth \
   diorama-mirror-kube-proxy diorama-mirror-faucet
 ```
 
