@@ -220,7 +220,9 @@ documented in its template):
   public archive on the read path;
 - `endpoints.*` and `services.engine.state_dir` / `source_sync.jwt_path` —
   the mainnet's in-cluster wiring;
-- the bridge's `endpoints.*`, `state_dir` and `relay_key`.
+- the bridge's `endpoints.*`, `state_dir` and `relay_key` (the relay key is
+  delivered as a Secret and rotated per `docs/relayer-key-rotation.md`; it is
+  never put in a ConfigMap generation).
 
 Two cluster facts are deliberately NOT in the specialization — they are
 Kubernetes objects, and both are create-time facts on an empty cluster:
