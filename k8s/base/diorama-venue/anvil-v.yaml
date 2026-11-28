@@ -431,7 +431,7 @@ spec:
         - name: state
           persistentVolumeClaim: { claimName: anvil-v-state }
         - name: instance
-          configMap: { name: venue-instance }
+          secret: { secretName: venue-instance, defaultMode: 288 }
 ---
 apiVersion: v1
 kind: Service

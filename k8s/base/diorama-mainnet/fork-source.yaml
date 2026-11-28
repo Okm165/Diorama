@@ -60,7 +60,7 @@ spec:
             limits: { memory: 128Mi }
       volumes:
         - name: instance
-          configMap: { name: mainnet-instance }
+          secret: { secretName: mainnet-instance, defaultMode: 288 }
 ---
 apiVersion: v1
 kind: Service

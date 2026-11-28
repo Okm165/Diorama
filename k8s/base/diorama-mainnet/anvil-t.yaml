@@ -358,7 +358,7 @@ spec:
         - name: state
           persistentVolumeClaim: { claimName: anvil-t-state }
         - name: instance
-          configMap: { name: mainnet-instance }
+          secret: { secretName: mainnet-instance, defaultMode: 288 }
 ---
 apiVersion: v1
 kind: Service

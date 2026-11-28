@@ -111,7 +111,7 @@ spec:
             limits: { memory: 2Gi }
       volumes:
         - name: instance
-          configMap: { name: venue-instance }
+          secret: { secretName: venue-instance, defaultMode: 288 }
         - name: state
           persistentVolumeClaim: { claimName: engine-state }
 ---

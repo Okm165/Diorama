@@ -86,8 +86,11 @@ if grep -rn "configMapKeyRef\|secretKeyRef" k8s/ --include="*.yaml" | grep -q .;
 fi
 while read -r ref; do
     [ -n "$ref" ] || continue
-    case "$ref" in *secretName:\ reth-jwt*) continue ;; esac
-    bad "a Secret volume other than the generated reth-jwt: $ref"
+    # The generated reth JWT and the per-instance Secret that carries the
+    # specialization (including the funded relay key) are the only allowed
+    # Secret volumes. Everything else stays a file-mounted ConfigMap.
+    case "$ref" in *secretName:\ reth-jwt* | *secretName:\ *-instance*) continue ;; esac
+    bad "a Secret volume other than the generated reth-jwt or *-instance: $ref"
 done < <(grep -rhoE 'secretName: [a-z0-9-]+' k8s/ --include="*.yaml" | sort -u)
 for f in k8s/overlays/*/wiring.env k8s/overlays/*/wiring.example.env \
          k8s/overlays/*/secrets.env k8s/overlays/*/secrets.example.env; do

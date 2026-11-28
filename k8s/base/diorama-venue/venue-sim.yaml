@@ -99,7 +99,7 @@ spec:
             limits: { memory: 1Gi }
       volumes:
         - name: instance
-          configMap: { name: venue-instance }
+          secret: { secretName: venue-instance, defaultMode: 288 }
         - name: scenario
           configMap: { name: venue-scenario }
         - name: state

@@ -116,7 +116,7 @@ spec:
             limits: { memory: 2Gi }
       volumes:
         - name: instance
-          configMap: { name: mainnet-instance }
+          secret: { secretName: mainnet-instance, defaultMode: 288 }
         - name: state
           persistentVolumeClaim: { claimName: engine-state }
 ---

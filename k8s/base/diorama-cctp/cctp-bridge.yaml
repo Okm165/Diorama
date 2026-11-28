@@ -39,8 +39,9 @@ spec:
           args: ["run", "--config", "/etc/mirror/instance.toml"]
           # No env: the configuration is the mounted specialization file
           # (/etc/mirror/specialization.toml beside the instance file), which
-          # carries the chain endpoints, the state root and the relay key
-          # (gitignored, so the key never enters a cluster Secret).
+          # carries the chain endpoints, the state root and the relay key. The
+          # instance unit is a Secret (not a ConfigMap) because it carries that
+          # funded key.
           ports:
             - { name: iris, containerPort: 8095 }
             - { name: control, containerPort: 8096 }
@@ -106,7 +107,7 @@ spec:
           # The bridge's own instance, not the venue's: one process = one
           # profile. A second bridge provider is a second configmap and
           # deployment with the same shape.
-          configMap: { name: cctp-instance }
+          secret: { secretName: cctp-instance, defaultMode: 288 }
         - name: state
           persistentVolumeClaim: { claimName: cctp-state }
 ---
