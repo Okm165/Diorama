@@ -20,7 +20,9 @@
 [endpoints.evm]
 chain_id = 1
 roles = ["bal", "traces", "historical", "batch"]
-http = ["http://10.4.4.100:30645"]
+# Replace with this host's reth/archive endpoint. The live value belongs in
+# the gitignored `specialization.toml`, never in this tracked template.
+http = ["http://SOURCE_RPC_HOST:8545"]
 
 # The engine reaches T through `anvil-t-engine`, which lists T while it is not
 # Ready: T's readiness fails on an old head, and the engine is what advances it
