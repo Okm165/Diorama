@@ -721,6 +721,9 @@ mod tests {
     /// One transaction can emit two burns. Iris must serve both, and a parked
     /// record must not be served (it may be a re-orged burn the bridge
     /// deliberately refused).
+    // One fixture transaction with two burns and a parked record; the three
+    // assertions share setup that splitting would duplicate.
+    #[allow(clippy::too_many_lines)]
     #[tokio::test]
     async fn messages_serves_every_burn_in_a_transaction_and_hides_parked_records() {
         let (state, store, dir) = iris_state("multi");
