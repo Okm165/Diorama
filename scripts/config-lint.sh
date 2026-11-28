@@ -270,6 +270,16 @@ for f in config/instances/*/specialization.example.toml; do
         bad "$live is tracked; it is deployment data - keyed endpoints and wallet keys never enter git"
     fi
 done
+# The faucet obeys the same pair rule: a tracked generic file, a tracked
+# template, and a gitignored live specialization.
+[ -f config/faucet.toml ] || bad "config/faucet.toml missing (the topology owner)"
+for f in config/faucet.local.example.toml; do
+    [ -f "$f" ] || bad "$f missing (the tracked template is the copy source)"
+    live="${f/.example./.}"
+    if git ls-files --error-unmatch "$live" >/dev/null 2>&1; then
+        bad "$live is tracked; it carries the host's kube-proxy base, not the repo's"
+    fi
+done
 for f in k8s/overlays/*/harness.example.env; do
     [ -f "$f" ] || continue
     live="${f/.example./.}"
