@@ -12,7 +12,10 @@
 set -euo pipefail
 MAINNET_NS="${MAINNET_NS:-diorama-mainnet}"
 VENUE_NS="${VENUE_NS:-diorama-venue}"
-CONSUMER_NS="${CONSUMER_NS:-consumer}"
+# The consumer is the DALOC stack, which lives in `daloc` on this host. The old
+# `consumer` default matched no namespace, so both the indexer health and the
+# seed-job probes silently no-opped.
+CONSUMER_NS="${CONSUMER_NS:-daloc}"
 CCTP_NS="${CCTP_NS:-diorama-cctp}"
 
 # The measured source state windows (blocks). The mainnet window is the reth
@@ -141,9 +144,22 @@ fi
 IDX=$(try kubectl -n "$CONSUMER_NS" exec deploy/indexer -- curl -s --max-time 5 http://127.0.0.1:8080/health)
 if [ -n "$IDX" ] && printf '%s' "$IDX" | jq -e . >/dev/null 2>&1; then
   printf '%s' "$IDX" | jq -r '.metrics | "  stale assets: \(.price_feed_stale_assets // "?"); oldest age: \(.price_feed_advisory_oldest_age_s // "?")s", "  venue account failures/10m: \(.venue_account_failures_10m // "?")"' 2>/dev/null || true
+  STALE_ASSETS=$(printf '%s' "$IDX" | jq -r '.metrics.price_feed_stale_assets // empty' 2>/dev/null)
   OLDEST=$(printf '%s' "$IDX" | jq -r '.metrics.price_feed_advisory_oldest_age_s // empty' 2>/dev/null)
-  if [ -n "${OLDEST:-}" ] && [ "$(num "$OLDEST")" -gt "$FEED_BOUND_S" ]; then
-    kv "feed freshness" "STALE (${OLDEST}s > ${FEED_BOUND_S}s)"
+  # The product's authority is the per-feed bound (`heartbeat + grace`), already
+  # applied by `price_feed_stale_assets`. The advisory oldest age is not a
+  # verdict: a healthy 6h/24h stablecoin feed is older than a flat 15-minute
+  # bound by construction. The flat bound is only a fallback for an indexer
+  # that predates the counted metric.
+  if [ -n "${STALE_ASSETS:-}" ]; then
+    if [ "$(num "$STALE_ASSETS")" -gt 0 ]; then
+      kv "feed freshness" "STALE (${STALE_ASSETS} asset(s) outside their feed bound; oldest advisory ${OLDEST:-?}s)"
+      stale
+    else
+      kv "feed freshness" "fresh (0 asset(s) outside their feed bound; oldest advisory ${OLDEST:-?}s)"
+    fi
+  elif [ -n "${OLDEST:-}" ] && [ "$(num "$OLDEST")" -gt "$FEED_BOUND_S" ]; then
+    kv "feed freshness" "STALE (${OLDEST}s > ${FEED_BOUND_S}s flat fallback; the indexer serves no counted metric)"
     stale
   fi
 fi
