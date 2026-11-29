@@ -27,6 +27,10 @@ spec:
         app.kubernetes.io/name: anvil-t
         app.kubernetes.io/part-of: diorama-mainnet
     spec:
+      # The instance Secret is mode 0440; the image runs as uid 1000.
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
       # Give anvil time to finish its exit dump on SIGTERM: a dump killed
       # mid-write is exactly how a torn state file is made (measured on V
       # 2026-11-22 at 180 s). T's dumps have reached 724 MB; 600 s is V's

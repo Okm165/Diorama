@@ -28,6 +28,10 @@ spec:
         app.kubernetes.io/name: anvil-v
         app.kubernetes.io/part-of: diorama-venue
     spec:
+      # The instance Secret is mode 0440; the image runs as uid 1000.
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
       # Give anvil time to shut down cleanly on SIGTERM.
       # A full state dump is ~430 MB; SIGKILL mid-write is exactly how a torn
       # state file is made, and a torn file used to mean a silent re-fork at the

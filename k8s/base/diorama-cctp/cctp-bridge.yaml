@@ -31,6 +31,10 @@ spec:
         app.kubernetes.io/name: cctp-bridge
         app.kubernetes.io/part-of: diorama-cctp
     spec:
+      # The instance Secret is mode 0440; the image runs as uid 1000.
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
       terminationGracePeriodSeconds: 30
       containers:
         - name: cctp-bridge

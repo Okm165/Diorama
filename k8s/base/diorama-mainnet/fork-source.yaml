@@ -36,6 +36,10 @@ spec:
         app.kubernetes.io/name: fork-source
         app.kubernetes.io/part-of: diorama-mainnet
     spec:
+      # The instance Secret is mode 0440; the image runs as uid 1000.
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
       terminationGracePeriodSeconds: 25
       containers:
         - name: fork-source
