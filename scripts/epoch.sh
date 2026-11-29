@@ -84,12 +84,19 @@ expect() { # expect <name> <measured> <test...>: the test decides ok/FAIL
 # ---- the files' own facts ---------------------------------------------------
 
 # The first quoted value of `key` inside `[section]` of a TOML file.
-toml_value() { # toml_value <file> <section> <key>
-  awk -v sec="[$2]" -v key="$3" '
-    $0 == sec { f = 1; next }
-    /^\[/ { f = 0 }
-    f && $0 ~ "^" key "[[:space:]]*=" { if (match($0, /"[^"]*"/)) { print substr($0, RSTART + 1, RLENGTH - 2); exit } }
-  ' "$1"
+# A live specialization is merged over its tracked template (the loader's rule):
+# a key the live file does not set is the template's.
+template_of() { printf '%s' "${1%.toml}.example.toml"; }
+toml_value() { # toml_value <file> <section> <key>: the live file's value, else the template's
+  local f v
+  for f in "$1" "$(template_of "$1")"; do
+    v=$(awk -v sec="[$2]" -v key="$3" '
+      $0 == sec { f = 1; next }
+      /^\[/ { f = 0 }
+      f && $0 ~ "^" key "[[:space:]]*=" { if (match($0, /"[^"]*"/)) { print substr($0, RSTART + 1, RLENGTH - 2); exit } }
+    ' "$f")
+    [ -n "$v" ] && { printf '%s\n' "$v"; return; }
+  done
 }
 spec_pin() { sed -n 's/^fork_pin[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' "$1" | head -n1 | tr -d '_'; }
 # The wire id an instance's anvil answers (`evm_chain_id` in its instance.toml,
@@ -122,7 +129,7 @@ T_SOURCE=$(toml_value "$T_SPEC" endpoints.evm http)
 V_SOURCE=$(toml_value "$V_SPEC" chains.venue fork_url)
 [ -n "$T_SOURCE" ] || die "$T_SPEC names no [endpoints.evm] http"
 [ -n "$V_SOURCE" ] || die "$V_SPEC names no [chains.venue] fork_url"
-TRANSMITTER=$(sed -n 's/^message_transmitter[[:space:]]*=[[:space:]]*"\(0x[0-9a-fA-F]*\)".*/\1/p' "$C_SPEC" | sort -u)
+TRANSMITTER=$(sed -n 's/^message_transmitter[[:space:]]*=[[:space:]]*"\(0x[0-9a-fA-F]*\)".*/\1/p' "$C_SPEC" "$(template_of "$C_SPEC")" | sort -u)
 [ "$(echo "$TRANSMITTER" | wc -l)" = 1 ] && [ -n "$TRANSMITTER" ] \
   || die "$C_SPEC must name one message_transmitter for both chains"
 
@@ -153,7 +160,8 @@ V_PIN_HASH=$(curl -s -m 20 -H 'content-type: application/json' \
 
 # Every fork source the venue names beside the primary must be there too: a
 # fallback that is gone is found here, not on the day the primary fails.
-V_FALLBACKS=$(awk '/^fork_fallback_urls[[:space:]]*=/{f=1} f{print} f && /\]/{exit}' "$V_SPEC" | grep -oE '"https?://[^"]*"' | tr -d '"' || true)
+fallbacks() { awk '/^fork_fallback_urls[[:space:]]*=/{f=1} f{print} f && /\]/{exit}' "$1" | grep -oE '"https?://[^"]*"' | tr -d '"' || true; }
+V_FALLBACKS=$(fallbacks "$V_SPEC"); [ -n "$V_FALLBACKS" ] || V_FALLBACKS=$(fallbacks "$(template_of "$V_SPEC")")
 for url in $V_FALLBACKS; do
   host=$(echo "$url" | sed -E 's#^https?://([^/?\#]*@)?([^/?\#]+).*#\2#')
   [ "$(rpc "$url" eth_chainId '[]')" = 0x3e7 ] || die "the chain-999 fork source $host does not answer chain id 999"
@@ -247,7 +255,8 @@ wipe "$C_NS" cctp-state
 # it came from. An older pin line (and this script's older note) is replaced.
 write_pin() { # write_pin <file> <section> <pin> <note>
   local file="$1" tmp
-  grep -qxF "[$2]" "$file" || die "$file has no [$2] section"
+  # A host-facts-only file may not have the section yet.
+  grep -qxF "[$2]" "$file" || printf '\n[%s]\n' "$2" >> "$file"
   tmp=$(mktemp "$file.XXXXXX")
   awk -v sec="[$2]" -v pin="$3" -v note="$4" '
     /^# make epoch: / { next }

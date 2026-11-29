@@ -277,7 +277,8 @@ else
   v_cast() { "$K" -n "$NS_VENUE" exec deploy/anvil-v -- cast "$@" --rpc-url http://localhost:8545 2>/dev/null </dev/null | tr -d '\r'; }
   covered=$("$K" -n "$NS_MAINNET" exec deploy/engine -- curl -sf localhost:8080/status 2>/dev/null \
     | json '" ".join(d.get("covered") or [])' | tr 'A-F' 'a-f')
-  watched=$("$K" -n "$NS_MAINNET" exec deploy/engine -- cat /etc/mirror/specialization.toml 2>/dev/null \
+  # The watch scope is the tracked template's; a live file may only carry host facts.
+  watched=$("$K" -n "$NS_MAINNET" exec deploy/engine -- cat /etc/mirror/specialization.example.toml /etc/mirror/specialization.toml 2>/dev/null \
     | awk '/^\[\[watchlist\]\]/ { f = 1; next } /^\[/ { f = 0 } f && /^address/ { gsub(/"/, "", $3); print tolower($3) }' | tr '\n' ' ')
   arbitrage=$("$K" -n "$NS_VENUE" exec deploy/venue-sim -- curl -sf -m 15 localhost:8091/control/arbitrage 2>/dev/null </dev/null || true)
   arbitrage_row() { # arbitrage_row <pool> -> "<asset> <market> <arbitrage> <state> <interval_ms>", or nothing
