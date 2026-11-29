@@ -63,7 +63,6 @@ capabilities = ["system_txs", "batch"]
 # failover. The keyed URL is hardcoded here — the specialization is
 # gitignored, so the key never enters git or a cluster Secret.
 http = [
-  "https://api.zan.top/node/v1/hyperliquid/mainnet/<YOUR_ZAN_KEY>",
   "https://api.hyperliquid.xyz",
 ]
 roles = ["market_rest"]
@@ -103,19 +102,18 @@ http = ["http://engine:8080"]
 # source below — the official endpoint serves `latest` only.
 [chains.venue]
 # fork_pin = 51273700
-# The fork source anvil V forks from: archive-deep, usually keyed. The
-# official endpoint is the keyless default; a keyed archive (e.g. ZAN's
-# .../node/v1/hyperliquid/mainnet/<KEY>/evm) is the pinned deployment's
-# choice. It is deliberately NOT a member of the `@evm` read pool (measured:
+# The fork source anvil V forks from: archive-deep. The default is a keyless
+# public archive (measured serving pinned state); a keyed archive (e.g. ZAN's
+# .../node/v1/hyperliquid/mainnet/<KEY>/evm) is a host's optional choice. It is deliberately NOT a member of the `@evm` read pool (measured:
 # the keyed planes refuse batched calls).
-fork_url = "https://rpc.hyperliquid.xyz/evm"
+fork_url = "https://rpc.hyperlend.finance/archive"
 # Further fork sources behind it, in preference order: the `fork-source`
 # forwarder anvil V forks through fails over to them when the primary does not
 # answer. Every one must serve pinned state - a read by block hash far below
 # its head returns that block's value. Measure it (two reads of a moving slot,
 # by hash, at the pin and well below) before listing an endpoint: a
 # latest-only endpoint answers the same calls and poisons a fork silently.
-# fork_fallback_urls = ["https://hyperliquid-rpc.publicnode.com", "https://rpc.sentio.xyz/hyperevm"]
+fork_fallback_urls = ["https://hyperliquid-rpc.publicnode.com", "https://rpc.sentio.xyz/hyperevm"]
 
 
 [services.engine]
@@ -210,7 +208,7 @@ state_dir = "/state"
 # consumer's OD-26-3 listing: a position or balance in a coin that is not in
 # these lists has no tracked context to be priced from.
 spot_markets = ["PURR/USDC", "@142", "@107", "@151", "@272", "@156", "@166", "@188", "@182", "@150", "@719"]
-markets = ["BTC", "ETH", "HYPE", "SOL", "XRP", "DOGE", "BNB", "ADA", "SUI", "LINK", "AAVE", "UNI", "NEAR", "ZEC", "ENA", "xyz:SP500", "xyz:XYZ100", "xyz:GOLD", "xyz:SILVER", "xyz:COPPER", "xyz:BRENTOIL", "xyz:CL", "xyz:NATGAS", "xyz:NVDA", "xyz:AAPL", "xyz:TSLA", "xyz:GOOGL", "xyz:META", "xyz:MSFT", "xyz:AMZN", "xyz:AMD", "xyz:MU", "xyz:COIN", "xyz:EUR", "xyz:SOXL", "xyz:PLTR", "xyz:ORCL", "xyz:NFLX", "xyz:COST", "xyz:LLY", "xyz:TSM", "xyz:INTC", "xyz:ARM", "xyz:ASML", "xyz:HOOD", "xyz:MSTR", "xyz:BABA", "xyz:GME", "xyz:PLATINUM", "xyz:PALLADIUM", "xyz:URNM", "xyz:XLE", "xyz:TLT", "xyz:JPY", "xyz:KR200", "xyz:ANT", "para:TREAD"]
+markets = ["AAVE", "ADA", "BNB", "BTC", "DOGE", "ENA", "ETH", "HYPE", "LINK", "LIT", "LTC", "NEAR", "PUMP", "SOL", "SUI", "TAO", "UNI", "VVV", "XMR", "XRP", "ZEC", "ZRO", "para:TREAD", "xyz:AAPL", "xyz:AMD", "xyz:AMZN", "xyz:ANT", "xyz:ARM", "xyz:ASML", "xyz:BABA", "xyz:BRENTOIL", "xyz:CL", "xyz:COIN", "xyz:COPPER", "xyz:COST", "xyz:CRCL", "xyz:CXMT", "xyz:DRAM", "xyz:EUR", "xyz:EWY", "xyz:EWZ", "xyz:GME", "xyz:GOLD", "xyz:GOOGL", "xyz:HOOD", "xyz:INTC", "xyz:JPY", "xyz:KIOXIA", "xyz:KORU", "xyz:KR200", "xyz:LLY", "xyz:META", "xyz:MSFT", "xyz:MSTR", "xyz:MU", "xyz:NATGAS", "xyz:NBIS", "xyz:NFLX", "xyz:NVDA", "xyz:ORCL", "xyz:PALLADIUM", "xyz:PLATINUM", "xyz:PLTR", "xyz:RKLB", "xyz:SILVER", "xyz:SKHX", "xyz:SKHY", "xyz:SMSN", "xyz:SNDK", "xyz:SNXX", "xyz:SOXL", "xyz:SOXS", "xyz:SP500", "xyz:SPCX", "xyz:TLT", "xyz:TSLA", "xyz:TSM", "xyz:UNITREE", "xyz:URNM", "xyz:XLE", "xyz:XYZ100", "xyz:ZHIPU", "0G", "2Z", "ACE", "AIXBT", "ALGO", "ALT", "ANIME", "APEX", "AR", "ASTER", "ATOM", "AVAX", "AVNT", "AXS", "AZTEC", "BABY", "BANANA", "BERA", "BIGTIME", "BLUR", "BRETT", "BSV", "CAKE", "CASHCAT", "CC", "CELO", "CHIP", "CRV", "DASH", "DOT", "DYDX", "DYM", "EIGEN", "ETC", "FARTCOIN", "FET", "FIL", "FOGO", "GAS", "GMT", "GOAT", "GRASS", "HBAR", "HEMI", "HMSTR", "HYPER", "ICP", "IMX", "INIT", "INJ", "IO", "IOTA", "KAITO", "KAS", "kBONK", "kNEIRO", "kPEPE", "LAYER", "LDO", "LINEA", "MANTA", "ME", "MEGA", "MEME", "MET", "MINA", "MON", "MOODENG", "MOVE", "NOT", "NXPC", "ONDO", "OP", "ORDI", "PAXG", "PENDLE", "PENGU", "PEOPLE", "PNUT", "POL", "POLYX", "PONS", "POPCAT", "PROVE", "PURR", "PYTH", "RESOLV", "REZ", "SAGA", "SAND", "SKR", "SKY", "SOPH", "STABLE", "STBL", "STRK", "SUPER", "SUSHI", "SYRUP", "TIA", "TNSR", "TRB", "TRUMP", "TRX", "TURBO", "UMA", "USELESS", "USUAL", "VIRTUAL", "W", "WCT", "WIF", "WLD", "WLFI", "XLM", "XPL", "XTEN", "xyz:AAOI", "xyz:BB", "xyz:BE", "xyz:BIRD", "xyz:BX", "xyz:CAMBRICON", "xyz:CBRS", "xyz:CRWD", "xyz:CRWV", "xyz:CVX", "xyz:DELL", "xyz:DKNG", "xyz:EWJ", "xyz:EWT", "xyz:GBP", "xyz:GEV", "xyz:HIMS", "xyz:HO", "xyz:HYUNDAI", "xyz:ICE", "xyz:JIO", "xyz:KSTR", "xyz:LITE", "xyz:LRCX", "xyz:NET", "xyz:NIFTY", "xyz:NOK", "xyz:OURA", "xyz:PANW", "xyz:PURRDAT", "xyz:QCOM", "xyz:QNT", "xyz:RDDT", "xyz:RIVN", "xyz:SHEIN", "xyz:SMH", "xyz:SOFTBANK", "xyz:TQQQ", "xyz:TWST", "xyz:USAR", "xyz:WDC", "xyz:XBI", "xyz:ZM", "YGG", "ZETA", "ZK", "ZORA"]
 
 # Keep the mirror's on-chain spot prints in step with the sim's own oracle.
 # A long-running sim walks its oracle; a print seeded once at deploy drifts out
@@ -227,14 +225,54 @@ markets = ["BTC", "ETH", "HYPE", "SOL", "XRP", "DOGE", "BNB", "ADA", "SUI", "LIN
 # once its round is that old, and only while the sim's oracle for the coin is
 # live, so a stalled market plane lets the print age into the consumer's
 # staleness rule. Nothing else may re-stamp these feeds.
-# [services.venue_sim.print_sync]
-# interval_ms = 15000
-# deadband_bps = 100
-# max_step_bps = 1500
-# heartbeat_secs = 300
-# feeds = [
-#   { coin = "xyz:SOXL", feed = "0x00000000000000000000000000000000000e2114" },
-# ]
+[services.venue_sim.print_sync]
+interval_ms = 15000
+deadband_bps = 100
+max_step_bps = 1500
+heartbeat_secs = 300
+feeds = [
+  { coin = "xyz:AAPL", feed = "0x00000000000000000000000000000000000e210a" },
+  { coin = "xyz:AMD", feed = "0x00000000000000000000000000000000000e2110" },
+  { coin = "xyz:AMZN", feed = "0x00000000000000000000000000000000000e210f" },
+  { coin = "xyz:ANT", feed = "0x00000000000000000000000000000000000e2129" },
+  { coin = "xyz:ARM", feed = "0x00000000000000000000000000000000000e211c" },
+  { coin = "xyz:ASML", feed = "0x00000000000000000000000000000000000e211d" },
+  { coin = "xyz:BABA", feed = "0x00000000000000000000000000000000000e2120" },
+  { coin = "xyz:BRENTOIL", feed = "0x00000000000000000000000000000000000e2107" },
+  { coin = "xyz:CL", feed = "0x00000000000000000000000000000000000e2108" },
+  { coin = "xyz:COIN", feed = "0x00000000000000000000000000000000000e2112" },
+  { coin = "xyz:COPPER", feed = "0x00000000000000000000000000000000000e2106" },
+  { coin = "xyz:COST", feed = "0x00000000000000000000000000000000000e2118" },
+  { coin = "xyz:EUR", feed = "0x00000000000000000000000000000000000e2113" },
+  { coin = "xyz:GME", feed = "0x00000000000000000000000000000000000e2121" },
+  { coin = "xyz:GOLD", feed = "0x00000000000000000000000000000000000e2101" },
+  { coin = "xyz:GOOGL", feed = "0x00000000000000000000000000000000000e210c" },
+  { coin = "xyz:HOOD", feed = "0x00000000000000000000000000000000000e211e" },
+  { coin = "xyz:INTC", feed = "0x00000000000000000000000000000000000e211b" },
+  { coin = "xyz:JPY", feed = "0x00000000000000000000000000000000000e2127" },
+  { coin = "xyz:KR200", feed = "0x00000000000000000000000000000000000e2128" },
+  { coin = "xyz:LLY", feed = "0x00000000000000000000000000000000000e2119" },
+  { coin = "xyz:META", feed = "0x00000000000000000000000000000000000e210d" },
+  { coin = "xyz:MSFT", feed = "0x00000000000000000000000000000000000e210e" },
+  { coin = "xyz:MSTR", feed = "0x00000000000000000000000000000000000e211f" },
+  { coin = "xyz:MU", feed = "0x00000000000000000000000000000000000e2111" },
+  { coin = "xyz:NATGAS", feed = "0x00000000000000000000000000000000000e2109" },
+  { coin = "xyz:NFLX", feed = "0x00000000000000000000000000000000000e2117" },
+  { coin = "xyz:NVDA", feed = "0x00000000000000000000000000000000000e2103" },
+  { coin = "xyz:ORCL", feed = "0x00000000000000000000000000000000000e2116" },
+  { coin = "xyz:PALLADIUM", feed = "0x00000000000000000000000000000000000e2123" },
+  { coin = "xyz:PLATINUM", feed = "0x00000000000000000000000000000000000e2122" },
+  { coin = "xyz:PLTR", feed = "0x00000000000000000000000000000000000e2115" },
+  { coin = "xyz:SILVER", feed = "0x00000000000000000000000000000000000e2102" },
+  { coin = "xyz:SOXL", feed = "0x00000000000000000000000000000000000e2114" },
+  { coin = "xyz:SP500", feed = "0x00000000000000000000000000000000000e2104" },
+  { coin = "xyz:TLT", feed = "0x00000000000000000000000000000000000e2126" },
+  { coin = "xyz:TSLA", feed = "0x00000000000000000000000000000000000e210b" },
+  { coin = "xyz:TSM", feed = "0x00000000000000000000000000000000000e211a" },
+  { coin = "xyz:URNM", feed = "0x00000000000000000000000000000000000e2124" },
+  { coin = "xyz:XLE", feed = "0x00000000000000000000000000000000000e2125" },
+  { coin = "xyz:XYZ100", feed = "0x00000000000000000000000000000000000e2105" },
+]
 
 # What an entry means on this chain: the follow reads the account's balance,
 # nonce and code every window and nothing of its storage. The source cannot

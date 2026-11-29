@@ -50,7 +50,10 @@
 #      the only k3s-specific literal in the tree is that class's provisioner;
 #      every `localhost/…` image is mapped in the registry component and every
 #      mapping is used; each overlay's namespace transform names the Namespace
-#      object it ships, and no rendered object carries another namespace.
+#      object it ships, and no rendered object carries another namespace;
+#   8. a live specialization differs from its template only in host facts
+#      (endpoints, fork pins/sources, the relay key), so a fresh clone that
+#      copies the template runs the same product.
 #
 # Exit: 0 clean, 1 with one line per violation.
 set -euo pipefail
@@ -389,6 +392,33 @@ PYEOF
 }
 for inst in "${instances[@]}"; do
     audit_check "config/instances/$inst/instance.toml" scripts/cluster-config-audit.txt || fail=1
+done
+
+# 8. A live specialization differs from its template only in host facts: the
+#    external endpoints, the fork pins and fork sources, the relay key. Any
+#    other difference is a product fact a fresh clone would silently lose
+#    (measured 2026-11-29: the venue market set and the whole print_sync block
+#    lived only in the gitignored file). Absent live file: nothing to compare.
+for inst in "${instances[@]}"; do
+    live="config/instances/$inst/specialization.toml"
+    [ -f "$live" ] || continue
+    python3 -I - "config/instances/$inst/specialization.example.toml" "$live" <<'PYEOF' || fail=1
+import sys, tomllib
+HOST = ("endpoints.", "chains.l1.fork_pin", "chains.venue.fork_pin", "chains.venue.fork_url",
+        "chains.venue.fork_fallback_urls", "services.cctp_bridge.relay_key")
+def flat(d, p=""):
+    out = {}
+    for k, v in d.items():
+        key = f"{p}.{k}" if p else k
+        out.update(flat(v, key) if isinstance(v, dict) else {key: v})
+    return out
+template, live = (flat(tomllib.load(open(p, "rb"))) for p in sys.argv[1:3])
+drift = [k for k in sorted(set(template) | set(live))
+         if template.get(k) != live.get(k) and not k.startswith(HOST)]
+for key in drift:
+    print(f"FAIL: {sys.argv[2]}: '{key}' differs from the template; a product fact belongs in {sys.argv[1]}", file=sys.stderr)
+sys.exit(1 if drift else 0)
+PYEOF
 done
 
 [ "$fail" -eq 0 ] && echo "config lint clean: no \${VAR} in any TOML, no config env/Secret in the manifests, the specialization build fails loudly when absent, mirrors symmetric, no machine literals, the live audit gates the merged shape"
