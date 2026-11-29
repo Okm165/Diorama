@@ -43,6 +43,7 @@ import re
 import sys
 import threading
 import time
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -675,10 +676,25 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
+def spec_upstream(path: str) -> str:
+    """The chain source a Diorama specialization names: `[endpoints.evm] http`, first entry.
+
+    The one home of an external source URL; a guard in front of it reads the
+    file instead of carrying a second copy of the address."""
+    with open(path, "rb") as handle:
+        http = tomllib.load(handle)["endpoints"]["evm"]["http"]
+    return http[0] if isinstance(http, list) else http
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Public method-allowlist JSON-RPC guard for the Diorama mirrors")
     parser.add_argument("--listen", default="127.0.0.1:18545", help="loopback HOST:PORT to bind")
-    parser.add_argument("--upstream", required=True, help="raw mirror RPC, e.g. http://127.0.0.1:31546")
+    upstream = parser.add_mutually_exclusive_group(required=True)
+    upstream.add_argument("--upstream", help="raw mirror RPC, e.g. http://127.0.0.1:31546")
+    upstream.add_argument(
+        "--upstream-spec",
+        help="a specialization.toml whose [endpoints.evm] http names the upstream (the external chain source)",
+    )
     parser.add_argument("--allow-chain-id", type=int, default=None, help="refuse to start if the upstream chain id differs")
     parser.add_argument("--max-body", type=int, default=1_048_576, help="maximum request body in bytes")
     parser.add_argument("--upstream-timeout", type=float, default=30.0)
@@ -699,6 +715,8 @@ def main() -> int:
     )
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     args = parser.parse_args()
+    if args.upstream_spec:
+        args.upstream = spec_upstream(args.upstream_spec)
 
     logging.basicConfig(
         level=getattr(logging, args.log_level),

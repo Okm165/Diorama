@@ -24,6 +24,24 @@ def req(method: str, params: object = None) -> dict:
     return {"jsonrpc": "2.0", "id": 1, "method": method, "params": params if params is not None else []}
 
 
+class SpecUpstreamTest(unittest.TestCase):
+    """The reth guard reads the chain-1 source from the specialization, its one home."""
+
+    def test_the_first_evm_http_entry_is_the_upstream(self):
+        import tempfile
+
+        with tempfile.NamedTemporaryFile("w", suffix=".toml", delete=False) as handle:
+            handle.write('[endpoints.evm]\nchain_id = 1\nhttp = ["http://source.example:8545", "http://second.example:8545"]\n')
+        try:
+            self.assertEqual(guard.spec_upstream(handle.name), "http://source.example:8545")
+        finally:
+            pathlib.Path(handle.name).unlink()
+
+    def test_the_tracked_template_names_its_placeholder(self):
+        template = pathlib.Path(__file__).resolve().parents[2] / "config/instances/diorama-mainnet/specialization.example.toml"
+        self.assertIn("SOURCE_RPC_HOST", guard.spec_upstream(str(template)))
+
+
 class AllowlistTest(unittest.TestCase):
     def test_cheatcodes_and_unlocked_accounts_are_refused(self) -> None:
         for method in (
