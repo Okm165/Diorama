@@ -39,7 +39,7 @@
 diorama-mainnet|endpoints.evm.http|live-read
 diorama-mainnet|endpoints.anvil.http|live-read
 diorama-mainnet|services.engine.state_dir|live-read
-diorama-mainnet|chains.l1.fork_pin|live-read
+diorama-mainnet|chains.l1.fork_pin|host-fact
 diorama-mainnet|chains.l1.fork_offset|live-read
 #
 # diorama-venue: the keyed market-REST mirror lives in the specialization
