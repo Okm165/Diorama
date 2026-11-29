@@ -15,3 +15,5 @@ secretGenerator:
       # `specialization.example.toml`). Both files land in the already-mounted
       # `/etc/mirror` directory, so no new volume is needed.
       - specialization.toml=specialization.toml
+      # The tracked project base the loader merges the live file over.
+      - specialization.example.toml=specialization.example.toml

@@ -88,10 +88,10 @@ NS_MANIFEST := $(OVERLAY)/namespace.yaml
 spec-present:
 	@if [ ! -f config/instances/$(INSTANCE)/specialization.toml ]; then \
 	  echo "config/instances/$(INSTANCE)/specialization.toml is missing." >&2; \
-	  echo "  copy the tracked template:" >&2; \
-	  echo "    cp config/instances/$(INSTANCE)/specialization.example.toml config/instances/$(INSTANCE)/specialization.toml" >&2; \
-	  echo "  then hardcode this deployment's values (endpoints, fork facts, state roots)" >&2; \
-	  echo "  - the file must carry no \$${VAR} references; it is the only config source." >&2; \
+	  echo "  create it with this host's facts only: the tracked specialization.example.toml" >&2; \
+	  echo "  is merged under it, so it names just what differs here (an external endpoint," >&2; \
+	  echo "  a key; \`make epoch\` writes the pin). An empty file takes every default." >&2; \
+	  echo "  - the file must carry no \$${VAR} references." >&2; \
 	  exit 1; \
 	fi
 

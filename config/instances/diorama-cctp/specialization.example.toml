@@ -1,12 +1,13 @@
-# Project specialization for the CCTP bridge — gitignored.
+# Project specialization: the tracked base, and the host's facts merged over it.
 #
-# This file is the deployment's ONLY config source beyond the shared
-# defaults: every value below is hardcoded here (endpoints, the state root,
-# the relay wallet's key), and no `${VAR}` reference may appear — the file is
-# mounted into the pod as a file. The relay key is secret material and is
-# safe here because the specialization is gitignored; a Secret would be a
-# second home for the same fact. `specialization.example.toml` is the tracked
-# template.
+# The generic `instance.toml` carries one deployment's identity, profile and
+# chain/cadence deltas. This file carries the project: the bridge's endpoint
+# groups, state root, chains and lanes. It is mounted beside the gitignored
+# `specialization.toml`, which the loader merges over it key by key (tables
+# merge, arrays and values replace). That file names only this host's facts,
+# here the relay wallet's key (`[services.cctp_bridge] relay_key`; DALOC's
+# daloc-secret-cctp holds the same key); a product fact belongs here. No
+# `${VAR}` reference may appear in either.
 
 # Endpoint capability claims are verified endpoint-by-endpoint at boot (the
 # capability audit, `crates/devnet/src/source.rs::audit_capabilities`); the

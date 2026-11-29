@@ -158,6 +158,12 @@ fn load_merged(
 /// `specialization.toml`). A named project that is missing is a boot error,
 /// never a silent fallback: the specialization carries addresses and
 /// watchlists the mirror must not invent.
+///
+/// The tracked `<name>.example.toml` beside it is the project's base: it holds
+/// the product scope (watch scope, fixtures, probes, closures, markets), and
+/// the live file is merged over it carrying only this host's facts (its
+/// external endpoints, keys and pins). A product fact then has one home, and
+/// a live file copied to another host cannot carry a stale one.
 fn load_project(
     instance_path: &Path,
     over: &toml::Value,
@@ -167,15 +173,35 @@ fn load_project(
         return Ok(None);
     };
     let path = project_path(instance_path, &raw);
-    let src = std::fs::read_to_string(&path).map_err(|source| ConfigError::Read {
-        path: path.clone(),
+    let mut value = parse_project(&path)?;
+    let template = example_of(&path);
+    if template != path && template.exists() {
+        let mut base = parse_project(&template)?;
+        merge(&mut base, value);
+        value = base;
+    }
+    Ok(Some(value))
+}
+
+fn parse_project(path: &Path) -> Result<toml::Value, ConfigError> {
+    let src = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
         source,
     })?;
-    let value: toml::Value = toml::from_str(&src).map_err(|source| ConfigError::Parse {
+    toml::from_str(&src).map_err(|source| ConfigError::Parse {
         what: path.display().to_string(),
         source,
-    })?;
-    Ok(Some(value))
+    })
+}
+
+/// The tracked template beside a project file: `<stem>.example.toml`.
+fn example_of(path: &Path) -> std::path::PathBuf {
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("project");
+    let stem = stem.strip_suffix(".example").unwrap_or(stem);
+    path.with_file_name(format!("{stem}.example.toml"))
 }
 
 /// The project reference: `DIORAMA_PROJECT_FILE` wins, else
@@ -217,12 +243,7 @@ fn project_path(instance_path: &Path, raw: &str) -> std::path::PathBuf {
     if path.exists() {
         return path;
     }
-    let example = path.with_file_name(format!(
-        "{}.example.toml",
-        path.file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("project")
-    ));
+    let example = example_of(&path);
     if example.exists() && !candidate.is_absolute() {
         tracing::warn!(
             project = %path.display(),
@@ -1416,5 +1437,53 @@ port = 8096
         is_normal::<BeaconSection>();
         is_normal::<HttpSection>();
         is_normal::<ConfigError>();
+    }
+
+    /// The tracked template is the project's base: a live file that carries
+    /// only this host's facts inherits the whole product scope from it, and
+    /// its host values win over the template's.
+    #[test]
+    fn a_host_facts_only_specialization_inherits_the_template() {
+        let instance_path = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config/instances/diorama-mainnet/instance.toml"
+        ));
+        let dir =
+            std::env::temp_dir().join(format!("diorama-config-host-facts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(instance_path, dir.join("instance.toml")).unwrap();
+        std::fs::copy(
+            instance_path.with_file_name("specialization.example.toml"),
+            dir.join("specialization.example.toml"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("specialization.toml"),
+            "[endpoints.evm]\nhttp = [\"http://source.example:8545\"]\n\n[chains.l1]\nfork_pin = 24000000\n",
+        )
+        .unwrap();
+        let (inst, _) = Instance::inspect(&dir.join("instance.toml")).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(
+            inst.watchlist.len(),
+            46,
+            "the watch scope comes from the template"
+        );
+        assert_eq!(
+            inst.get("endpoints.evm.http").unwrap(),
+            toml::Value::Array(vec![toml::Value::String(
+                "http://source.example:8545".into()
+            )]),
+            "the host's source wins over the template's placeholder"
+        );
+        assert_eq!(
+            inst.get("chains.l1.fork_pin").unwrap(),
+            toml::Value::Integer(24_000_000)
+        );
+        assert_eq!(
+            inst.get("endpoints.evm.chain_id").unwrap(),
+            toml::Value::Integer(1),
+            "a table the host touches keeps the template's other keys"
+        );
     }
 }

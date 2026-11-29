@@ -1,11 +1,13 @@
-# Project specialization — gitignored.
+# Project specialization: the tracked base, and the host's facts merged over it.
 #
 # The generic `instance.toml` carries one deployment's identity, profile and
-# chain/cadence deltas. This file carries the deployment's endpoint groups,
-# state root, watch scope, fixture ownership, probes and closures. Ports and
-# the journal ring are the shared defaults. `specialization.example.toml` is
-# the tracked, complete template; copy it to `specialization.toml` for a
-# deployment.
+# chain/cadence deltas. This file carries the project: the endpoint groups,
+# state root, watch scope, fixture ownership, probes and closures. It is
+# mounted beside the gitignored `specialization.toml`, which the loader merges
+# over it key by key (tables merge, arrays and values replace). That file
+# names only this host's facts, here the chain-1 source (`[endpoints.evm]
+# http`), and `make epoch` writes the fork pin there; a product fact belongs
+# here. No `${VAR}` reference may appear in either.
 
 # The chain-1 source: one Ethereum node, http only. It must serve the native
 # block-access-list rung (EIP-7928, `eth_getBlockAccessList`), the debug/trace

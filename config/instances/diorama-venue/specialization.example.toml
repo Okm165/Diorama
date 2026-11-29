@@ -1,12 +1,15 @@
-# Project specialization — gitignored.
+# Project specialization: the tracked base, and the host's facts merged over it.
 #
-# This file is the deployment's ONLY config source beyond the shared
-# defaults: every value below is hardcoded here (endpoints — keyed ones
-# included —, fork facts, state roots), and no `${VAR}` reference may appear
-# — the file is mounted into the pods as a file, and env indirection would
-# make it specific to one cluster's wiring. `specialization.example.toml` is
-# the tracked, complete template; copy it to `specialization.toml` for a
-# deployment and replace every value.
+# The generic `instance.toml` carries one deployment's identity, profile and
+# chain/cadence deltas. This file carries the project: the endpoint groups,
+# fork sources, state roots, watch scope, closures, oracle words, the
+# simulator's markets and its print sync. It is mounted beside the gitignored
+# `specialization.toml`, which the loader merges over it key by key (tables
+# merge, arrays and values replace). That file names only this host's facts,
+# here a keyed market-data provider, if it uses one
+# (`[endpoints.hyperliquid_info] http`), and `make epoch` writes the fork pin
+# there; a product fact belongs here. No `${VAR}` reference may appear in
+# either.
 
 # Endpoint capability claims are verified endpoint-by-endpoint at boot (the
 # capability audit, `crates/devnet/src/source.rs::audit_capabilities`); the
@@ -58,10 +61,9 @@ url = "https://hyperliquid.api.pocket.network"
 capabilities = ["system_txs", "batch"]
 
 [endpoints.hyperliquid_info]
-# The market REST plane. A keyed mirror (e.g. ZAN) slots in as the first
-# entry with `capabilities = ["market_rest"]`; the official API stays as
-# failover. The keyed URL is hardcoded here — the specialization is
-# gitignored, so the key never enters git or a cluster Secret.
+# The market REST plane. A host with a keyed provider (e.g. ZAN) sets this
+# list in its own specialization.toml, keyed URL first and the official API
+# after it as failover (the list replaces this one); the key never enters git.
 http = [
   "https://api.hyperliquid.xyz",
 ]

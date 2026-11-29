@@ -319,10 +319,11 @@ def merge(base, over):
             base[k] = v
 
 merged = load(Path("config/defaults.toml"))
-spec = d / "specialization.toml"
-if not spec.exists():
-    spec = d / "specialization.example.toml"
-merge(merged, load(spec))
+# The loader's layering: defaults <- the tracked template <- the live file (when
+# there is one) <- the instance.
+merge(merged, load(d / "specialization.example.toml"))
+if (d / "specialization.toml").exists():
+    merge(merged, load(d / "specialization.toml"))
 merge(merged, load(instance_path))
 
 def lookup(path):
@@ -394,11 +395,13 @@ for inst in "${instances[@]}"; do
     audit_check "config/instances/$inst/instance.toml" scripts/cluster-config-audit.txt || fail=1
 done
 
-# 8. A live specialization differs from its template only in host facts: the
-#    external endpoints, the fork pins and fork sources, the relay key. Any
-#    other difference is a product fact a fresh clone would silently lose
-#    (measured 2026-11-29: the venue market set and the whole print_sync block
-#    lived only in the gitignored file). Absent live file: nothing to compare.
+# 8. A live specialization is merged over its tracked template, and differs
+#    from it only in host facts: the external endpoints, the fork pins and fork
+#    sources, the relay key. Any other difference is a product fact a fresh
+#    clone would silently lose (measured 2026-11-29: the venue market set and the
+#    whole print_sync block lived only in the gitignored file). A product fact
+#    equal to the template's is redundant, not drift. Absent live file: nothing
+#    to compare.
 for inst in "${instances[@]}"; do
     live="config/instances/$inst/specialization.toml"
     [ -f "$live" ] || continue
@@ -413,10 +416,11 @@ def flat(d, p=""):
         out.update(flat(v, key) if isinstance(v, dict) else {key: v})
     return out
 template, live = (flat(tomllib.load(open(p, "rb"))) for p in sys.argv[1:3])
-drift = [k for k in sorted(set(template) | set(live))
-         if template.get(k) != live.get(k) and not k.startswith(HOST)]
+# A key the live file does not set is the template's (merged under it); drift is
+# a product key the live file sets to something else, or adds.
+drift = [k for k in sorted(live) if template.get(k) != live[k] and not k.startswith(HOST)]
 for key in drift:
-    print(f"FAIL: {sys.argv[2]}: '{key}' differs from the template; a product fact belongs in {sys.argv[1]}", file=sys.stderr)
+    print(f"FAIL: {sys.argv[2]}: '{key}' differs from the template; a product fact belongs in {sys.argv[1]} (delete it here: the template is merged under this file)", file=sys.stderr)
 sys.exit(1 if drift else 0)
 PYEOF
 done

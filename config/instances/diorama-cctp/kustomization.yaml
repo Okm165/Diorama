@@ -11,3 +11,5 @@ secretGenerator:
     files:
       - instance.toml=instance.toml
       - specialization.toml=specialization.toml
+      # The tracked project base the loader merges the live file over.
+      - specialization.example.toml=specialization.example.toml
