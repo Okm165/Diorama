@@ -57,7 +57,8 @@ IMAGE_TAG    := $(shell git log -1 --format=%h -- $(BUILD_INPUTS) 2>/dev/null)
 
 # The images a manifest of the selected instance pins (`localhost/…` are this
 # repo's builds, one binary per image, `--build-arg BIN=<binary>`).
-INSTANCE_MANIFESTS := k8s/base/$(INSTANCE) $(OVERLAY)
+INSTANCE_MANIFESTS := k8s/base/$(INSTANCE) $(OVERLAY) \
+  $(patsubst ../../components/%,k8s/components/%,$(shell sed -n 's|^ *- \(\.\./\.\./components/[^ ]*\).*|\1|p' $(OVERLAY)/kustomization.yaml 2>/dev/null))
 ENGINE_MANIFEST    := k8s/base/$(INSTANCE)/engine.yaml
 ENGINE_REF         := $(shell grep -ohE 'image: localhost/[^ ]+' $(ENGINE_MANIFEST) 2>/dev/null | head -1 | awk '{print $$2}')
 ENGINE_IMAGE       := $(word 1,$(subst :, ,$(ENGINE_REF)))

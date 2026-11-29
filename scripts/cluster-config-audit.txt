@@ -30,7 +30,7 @@
 #
 # The third-party chain nodes' own settings are manifest literals now, not
 # configuration (the lighthouse checkpoint-sync URL in
-# k8s/base/diorama-mainnet/lighthouse.yaml; the reth snapshot source is
+# k8s/components/local-reth/lighthouse.yaml; the reth snapshot source is
 # reth's own default) - they are audited by reading the manifests, not this
 # file.
 #
