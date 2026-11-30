@@ -38,7 +38,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: cctp-bridge
-          image: localhost/diorama-cctp-bridge:9e83c2e
+          image: localhost/diorama-cctp-bridge:f9e3b6a
           imagePullPolicy: IfNotPresent
           args: ["run", "--config", "/etc/mirror/instance.toml"]
           # No env: the configuration is the mounted specialization file
