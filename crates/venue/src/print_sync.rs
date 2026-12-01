@@ -115,14 +115,42 @@ pub(crate) fn spawn(sim_section: &diorama_config::VenueSimSection, feed: &Arc<Ma
             tracing::warn!("print_sync: anvil V client build failed — the print follow is disabled");
             return;
         };
-        let mut decimals: HashMap<Address, u32> = HashMap::new();
-        loop {
-            for (coin, address) in &feeds {
-                follow_one(&rpc, &feed, &http, &url, &mut decimals, coin, *address, policy).await;
-            }
-            tokio::time::sleep(interval).await;
-        }
+        follow_loop(rpc, feed, http, url, feeds, policy, interval).await;
     });
+}
+
+/// The follow loop: one pass over every configured feed, then the pinned-cadence sleep.
+///
+/// The lead the restate threshold subtracts is the **visit period**, not the configured
+/// sleep: a pass that overruns the sleep runs back-to-back, so each coin is revisited once
+/// per pass duration. Seeding the period with the configured interval keeps the first pass's
+/// lead honest to what the loop was asked to do; every later pass uses its measured period.
+#[allow(clippy::too_many_arguments)] // the loop's inputs, named; a struct would hide the call contract
+async fn follow_loop(rpc: Rpc, feed: Arc<MarketFeed>, http: reqwest::Client, url: String, feeds: Vec<(String, Address)>, policy: Policy, interval: Duration) {
+    let mut decimals: HashMap<Address, u32> = HashMap::new();
+    let mut period = interval;
+    loop {
+        let started = tokio::time::Instant::now();
+        let pass = Policy {
+            interval_secs: period.as_secs().max(1),
+            ..policy
+        };
+        for (coin, address) in &feeds {
+            follow_one(&rpc, &feed, &http, &url, &mut decimals, coin, *address, pass).await;
+        }
+        let elapsed = started.elapsed();
+        period = pass_period(elapsed, interval);
+        // Pin the **start-to-start** cadence. Sleeping the interval *after* the pass adds the
+        // pass's own work to every period: measured 2026-12-01, a ~55 s pass over the venue
+        // prints against a 15 s sleep made each coin's period ~55 s while the heartbeat lead
+        // subtracted 15 s, so the worst served round reached 355 s against the 300 s
+        // heartbeat — and the consumer's no-grace guard refused those coins mid-rotation.
+        // Submitting the elapsed time keeps the period at the declared interval whenever a
+        // pass fits inside it.
+        if elapsed < interval {
+            tokio::time::sleep(interval - elapsed).await;
+        }
+    }
 }
 
 /// The section's write policy (the pass's three numbers, named).
@@ -131,11 +159,21 @@ struct Policy {
     deadband_bps: u16,
     max_step_bps: u16,
     heartbeat_secs: Option<u64>,
-    /// The loop's own tick. The heartbeat is **due one tick early**: the loop
-    /// can only restate on a tick, so waiting for the round to reach the
-    /// declared heartbeat guarantees it crosses the consumer's bound before the
-    /// next pass. The lead is the loop's granularity, not a margin invented here.
+    /// The pass's **start-to-start period** (see [`pass_period`]). The heartbeat is due one
+    /// period early: the loop can only restate on a visit, so waiting for the round to reach
+    /// the declared heartbeat guarantees the next visit lands past the consumer's bound. The
+    /// lead is the real visit period — the sleep plus a pass's own work when the pass
+    /// overruns it — not a margin invented here.
     interval_secs: u64,
+}
+
+/// The print pass's **start-to-start period**: the cadence is pinned at `interval`, so a pass
+/// that finishes inside it yields `interval`; a pass that overruns it runs back-to-back and
+/// *is* the period. The heartbeat lead must subtract this, never the configured sleep alone:
+/// a sleep-after-pass loop's real period is `interval + pass`.
+#[must_use]
+pub(crate) fn pass_period(elapsed: Duration, interval: Duration) -> Duration {
+    elapsed.max(interval)
 }
 
 /// Whether an unmoved print is due its heartbeat: the round plus the loop's
@@ -298,6 +336,25 @@ mod tests {
     /// steps toward the oracle, and a step larger than the cap is clamped — the
     /// consumer's two bounds (1_500 bps divergence, 2_000 bps per round) hold by
     /// construction with the policy's defaults (100/1_500).
+    /// The lead is the pass's real period: a pass inside the interval keeps the pinned
+    /// cadence, a pass that overruns it (the measured 55 s print sweep over a 15 s sleep)
+    /// becomes the period, so the restate lands before the heartbeat rather than one sleep
+    /// after it.
+    #[test]
+    fn the_pass_period_is_the_pinned_cadence_or_the_pass_itself() {
+        use std::time::Duration;
+        assert_eq!(
+            super::pass_period(Duration::from_secs(5), Duration::from_secs(15)),
+            Duration::from_secs(15),
+            "a pass inside the interval keeps the declared cadence"
+        );
+        assert_eq!(
+            super::pass_period(Duration::from_secs(55), Duration::from_secs(15)),
+            Duration::from_secs(55),
+            "an overrunning pass is the period; the lead must name it"
+        );
+    }
+
     #[test]
     fn the_print_step_holds_the_deadband_and_clamps_the_cap() {
         // Inside the deadband: no write (a price's own dust must not churn rounds).
