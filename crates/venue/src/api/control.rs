@@ -6,6 +6,7 @@
 //! scenario's own accounting.
 use super::ApiState;
 use crate::error::{Error, Result};
+use crate::feed::hold::{Hold, JournalEntry, Posture, Scope};
 use crate::feed::PriceOverride;
 use crate::sim::account::Account;
 use crate::sim::seed::{control_view, AccountSeed};
@@ -111,6 +112,9 @@ pub struct DealRequest {
     pub(crate) class: DealClass,
     #[serde(default)]
     pub coin: Option<String>,
+    /// The perp dex a `perp` deal funds (absent = the default dex).
+    #[serde(default)]
+    pub dex: Option<String>,
     pub amount: Decimal,
 }
 
@@ -120,6 +124,7 @@ impl From<DealRequest> for crate::sim::Deal {
             address: req.address,
             class: req.class,
             coin: req.coin,
+            dex: req.dex,
             amount: req.amount,
         }
     }
@@ -199,6 +204,11 @@ pub(crate) struct OrderResponse {
     pub address: Address,
     #[serde(flatten)]
     pub fill: crate::sim::order::Fill,
+    /// Whether a remainder (or the whole order) rests in `openOrders`. Absent
+    /// on a pure take, present and `true` for an ALO/GTC placement — the
+    /// placement's own status, as the venue serves `filled`/`resting`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub resting: bool,
 }
 
 pub(crate) async fn order(
@@ -207,7 +217,25 @@ pub(crate) async fn order(
 ) -> Result<Json<OrderResponse>> {
     let address = req.address;
     let order: crate::sim::order::Order = req.into();
-    let fill = state.sim.order(&state.feed, address, &order)?;
+    // **The door's contract is the placement, not only the take.** The tif is
+    // advertised here (`ioc|gtc|alo`), but routing every request through the
+    // taker path made a non-crossing `alo`/`gtc` refuse "could not immediately
+    // match" instead of resting — the wire's own entry (`place`) is what
+    // honors the tif (ALO refuses a crossing order with the venue's bbo
+    // string; GTC rests its remainder). Measured 2026-11-23: an ALO one tick
+    // below the bid refused, and openOrders stayed empty.
+    let placed = state.sim.place(&state.feed, address, &order)?;
+    let resting = placed.resting.is_some();
+    // A resting-only outcome keeps the fill-shaped response (zero size, empty
+    // levels, the resting oid) so one consumer shape serves both statuses; a
+    // partial fill reports its own size and oid and `resting` names the
+    // remainder in `openOrders`, as the venue's `filled`/`resting` do.
+    let fill = placed.fill.unwrap_or(crate::sim::order::Fill {
+        total_sz: Decimal::ZERO,
+        avg_px: Decimal::ZERO,
+        consumed: Vec::new(),
+        oid: placed.resting.unwrap_or_default(),
+    });
     // The fill's provenance, so every fill is self-explaining: the levels it
     // walked (the consumed sizes — the COW analogue) and the served book's
     // own source — `live@<age>` proves the depth was the live venue's,
@@ -242,9 +270,47 @@ pub(crate) async fn order(
         consumed = fill.consumed.len(),
         levels = %levels.join(" "),
         book = %book,
-        "sim order filled"
+        resting,
+        "sim order placed"
     );
-    Ok(Json(OrderResponse { address, fill }))
+    Ok(Json(OrderResponse { address, fill, resting }))
+}
+
+// ---- cancel --------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CancelRequest {
+    pub address: Address,
+    pub coin: String,
+    pub oid: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct CancelResponse {
+    pub address: Address,
+    pub oid: u64,
+    pub canceled: bool,
+}
+
+/// One resting order, canceled by oid — the counterpart of a placement that
+/// rests. The door could place (and, since the tif fix, genuinely rest) an
+/// order but had no way to remove it: a drill's ALO was cleared from the wire
+/// path instead (measured 2026-11-23). The venue's own cancel semantics are
+/// the body (`Sim::cancel`, normal speed), so the two doors cannot disagree
+/// about what a cancel is.
+pub(crate) async fn cancel(
+    State(state): State<Arc<ApiState>>,
+    Json(req): Json<CancelRequest>,
+) -> Result<Json<CancelResponse>> {
+    state
+        .sim
+        .cancel(req.address, &req.coin, req.oid, crate::sim::order::CancelSpeed::of(false))?;
+    Ok(Json(CancelResponse {
+        address: req.address,
+        oid: req.oid,
+        canceled: true,
+    }))
 }
 
 // ---- advance -------------------------------------------------------------
@@ -272,6 +338,50 @@ pub(crate) struct LiquidationReport {
     pub positions_closed: Vec<String>,
     pub account_value: Decimal,
     pub maintenance: Decimal,
+}
+
+/// The scenario clock, on the control plane: the offset from wall time, the
+/// scenario instant it produces, and the wall clock it is measured against.
+#[derive(Debug, Serialize)]
+pub(crate) struct ClockView {
+    pub offset_ms: i64,
+    pub sim_ms: u64,
+    pub wall_ms: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClockRequest {
+    /// The scenario clock's offset from wall time, in milliseconds (signed).
+    pub offset_ms: i64,
+}
+
+fn clock_view(state: &ApiState, offset_ms: i64) -> Result<ClockView> {
+    let wall_ms = crate::now_ms();
+    Ok(ClockView {
+        offset_ms,
+        sim_ms: state.sim.clock(wall_ms)?,
+        wall_ms,
+    })
+}
+
+/// Read the scenario clock. Before this route the accumulated offset was
+/// invisible: a persisted jump silently moved every funding boundary and
+/// liquidation evaluation (measured 2026-11-22: +1,991,000 ms).
+pub(crate) async fn get_clock(State(state): State<Arc<ApiState>>) -> Result<Json<ClockView>> {
+    Ok(Json(clock_view(&state, state.sim.clock_offset()?)?))
+}
+
+/// Set the scenario clock's offset (signed, persisted). `0` returns the sim to
+/// wall time without touching accounts — the complement to `/control/reset`,
+/// which blanks the venue. A forward jump's crossed boundaries are charged by
+/// the next tick; a backward jump cannot re-charge.
+pub(crate) async fn set_clock(
+    State(state): State<Arc<ApiState>>,
+    Json(req): Json<ClockRequest>,
+) -> Result<Json<ClockView>> {
+    let offset = state.sim.set_clock_offset(req.offset_ms)?;
+    Ok(Json(clock_view(&state, offset)?))
 }
 
 pub(crate) async fn advance(
@@ -311,11 +421,19 @@ pub(crate) struct PriceMoveRequest {
 #[derive(Debug, Serialize)]
 pub(crate) struct PriceMoveResponse {
     pub coin: String,
+    /// Whether a scenario holds the coin's price after this write (in either
+    /// posture; `served_control_owned` says how it is served).
     pub owned: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mark: Option<Decimal>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oracle: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub posture: Option<Posture>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Scope>,
+    /// Whether the coin's served context now carries `controlOwned`.
+    pub served_control_owned: bool,
 }
 
 /// Which way the scenario's price move goes.
@@ -401,58 +519,215 @@ fn move_price(
     req: PriceMoveRequest,
     dir: PriceMove,
 ) -> Result<PriceMoveResponse> {
-    match req.pct {
-        None => {
-            feed.clear_price(&req.coin)?;
-            Ok(PriceMoveResponse {
-                coin: req.coin,
-                owned: false,
-                mark: None,
-                oracle: None,
-            })
-        }
-        Some(pct) => {
-            if pct <= Decimal::ZERO || pct >= Decimal::ONE_HUNDRED {
-                return Err(Error::bad_request(format!(
-                    "{} pct {pct} must be in (0, 100)",
-                    dir.verb()
-                )));
+    let Some(pct) = req.pct else {
+        return hand_back_price(feed, req.coin);
+    };
+    if pct <= Decimal::ZERO || pct >= Decimal::ONE_HUNDRED {
+        return Err(Error::bad_request(format!(
+            "{} pct {pct} must be in (0, 100)",
+            dir.verb()
+        )));
+    }
+    let mark = feed.mark(&req.coin).ok_or_else(|| Error::NoMarket {
+        coin: req.coin.clone(),
+    })?;
+    let hold = Hold::owned(format!("control/{}", dir.verb()));
+    own_price_at(feed, req.coin, mark, dir.apply(mark, pct), hold)
+}
+
+/// Hand the coin back to live updates: the price and the book it owned.
+fn hand_back_price(feed: &crate::feed::MarketFeed, coin: String) -> Result<PriceMoveResponse> {
+    feed.clear_price(&coin)?;
+    // The move owned the book with the price (the 2026-10-29 rally
+    // lesson); the hand-back releases both. Leaving the book scripted
+    // after a hand-back made every venue quote for the coin refuse
+    // with the scenario-owned error until a second control cleared it
+    // (measured 2026-11-20: the LIQ-01 crash handed back, the HYPE
+    // book stayed owned, and MX-09's create refused on it).
+    feed.clear_book(&coin)?;
+    let served_control_owned = feed.market_is_owned(&coin);
+    Ok(PriceMoveResponse {
+        coin,
+        owned: false,
+        mark: None,
+        oracle: None,
+        posture: None,
+        scope: None,
+        served_control_owned,
+    })
+}
+
+/// Hold the coin at `moved`: mark, oracle and the whole book, with the hold's
+/// provenance (its posture decides whether the coin is served
+/// `controlOwned`; its scope whether the pool and the chain print follow).
+fn own_price_at(
+    feed: &crate::feed::MarketFeed,
+    coin: String,
+    mark: Decimal,
+    moved: Decimal,
+    hold: Hold,
+) -> Result<PriceMoveResponse> {
+    let price = PriceOverride {
+        mark: moved,
+        oracle: moved,
+    };
+    let (posture, scope) = (hold.posture, hold.scope);
+    feed.hold_price(&coin, price, hold)?;
+    // A price move owns the **whole perp market**, not only the
+    // mark/oracle. The liquidation lane closes a position against the
+    // book, so leaving the book at the old price let a 55% rally
+    // liquidate a short at the pre-shock price: the account value was
+    // unchanged and the product saw a vanished hedge with intact cash
+    // (measured 2026-10-29, the `0xde2c` 55% rally). Shift every level
+    // by the same mark ratio, preserving the book's own basis to the
+    // mark; `basis-widen`/`basis-tighten` remain the book-only moves.
+    if let Some(mut book) = feed.book(&coin, crate::now_ms()) {
+        let ratio = moved / mark;
+        for side in &mut book.levels {
+            for level in side {
+                level.px *= ratio;
             }
-            let mark = feed.mark(&req.coin).ok_or_else(|| Error::NoMarket {
-                coin: req.coin.clone(),
-            })?;
-            let moved = dir.apply(mark, pct);
-            let price = PriceOverride {
-                mark: moved,
-                oracle: moved,
-            };
-            feed.own_price(&req.coin, price)?;
-            // A price move owns the **whole perp market**, not only the
-            // mark/oracle. The liquidation lane closes a position against the
-            // book, so leaving the book at the old price let a 55% rally
-            // liquidate a short at the pre-shock price: the account value was
-            // unchanged and the product saw a vanished hedge with intact cash
-            // (measured 2026-10-29, the `0xde2c` 55% rally). Shift every level
-            // by the same mark ratio, preserving the book's own basis to the
-            // mark; `basis-widen`/`basis-tighten` remain the book-only moves.
-            if let Some(mut book) = feed.book(&req.coin, crate::now_ms()) {
-                let ratio = moved / mark;
-                for side in &mut book.levels {
-                    for level in side {
-                        level.px *= ratio;
-                    }
-                }
-                book.time = crate::now_ms();
-                feed.own_book(&book)?;
-            }
-            tracing::warn!(coin = %req.coin, pct = %pct, mark = %moved, move = dir.verb(), "sim price move: mark, oracle and book owned");
-            Ok(PriceMoveResponse {
-                coin: req.coin,
-                owned: true,
-                mark: Some(moved),
-                oracle: Some(moved),
-            })
         }
+        book.time = crate::now_ms();
+        feed.own_move_book(&book)?;
+    }
+    let served_control_owned = feed.market_is_owned(&coin);
+    tracing::warn!(
+        coin = %coin,
+        mark = %moved,
+        posture = posture.as_str(),
+        scope = scope.as_str(),
+        served_control_owned,
+        "sim price move: mark, oracle and book held"
+    );
+    Ok(PriceMoveResponse {
+        coin,
+        owned: true,
+        mark: Some(moved),
+        oracle: Some(moved),
+        posture: Some(posture),
+        scope: Some(scope),
+        served_control_owned,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PriceSetRequest {
+    pub coin: String,
+    /// The price to own the coin at; absent = hand the coin back to live
+    /// updates.
+    #[serde(default)]
+    pub price: Option<Decimal>,
+    /// `owned` (the default: served `controlOwned`) or `market` (the
+    /// controlled-test posture: served as an ordinary market, journaled as a
+    /// scenario all the same).
+    #[serde(default)]
+    pub mode: Posture,
+    /// `asset` (the default: the pool and the chain print follow the price) or
+    /// `perp` (the basis move: only the venue's perp moves).
+    #[serde(default)]
+    pub scope: Scope,
+    /// Who asked (the scenario verb's command line); kept with the hold and in
+    /// the journal.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `/control/price` — own the coin's mark, oracle and book at one absolute
+/// price (`crash` and `rally` move by a percentage of whatever the mark is
+/// when the request lands; a scenario that must put the venue, a chain feed
+/// and a pool at the same number needs the number itself). Absent `price`
+/// hands the coin back, exactly as the percentage verbs do.
+pub(crate) async fn price(
+    State(state): State<Arc<ApiState>>,
+    Json(req): Json<PriceSetRequest>,
+) -> Result<Json<PriceMoveResponse>> {
+    let Some(price) = req.price else {
+        return hand_back_price(&state.feed, req.coin).map(Json);
+    };
+    if price <= Decimal::ZERO {
+        return Err(Error::bad_request(format!("price {price} must be positive")));
+    }
+    let mark = state.feed.mark(&req.coin).ok_or_else(|| Error::NoMarket {
+        coin: req.coin.clone(),
+    })?;
+    let hold = Hold {
+        posture: req.mode,
+        scope: req.scope,
+        since_ms: crate::now_ms(),
+        reason: req.reason.unwrap_or_else(|| "control/price".to_string()),
+        book: false,
+    };
+    own_price_at(&state.feed, req.coin, mark, price, hold).map(Json)
+}
+
+/// One held price as `GET /control/scenarios` serves it.
+#[derive(Debug, Serialize)]
+pub(crate) struct HeldPrice {
+    pub coin: String,
+    pub mark: Decimal,
+    pub oracle: Decimal,
+    pub posture: Posture,
+    pub scope: Scope,
+    /// Epoch ms of the hold's last write (0: a hold from a state file that
+    /// predates the provenance record).
+    pub since_ms: u64,
+    pub reason: String,
+    /// Whether the served context carries `controlOwned` (false for a
+    /// market-posture hold: the consumer reads it as a market).
+    pub served_control_owned: bool,
+    /// The live venue's own figures underneath the hold.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_mark: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_oracle: Option<Decimal>,
+}
+
+/// `GET /control/scenarios`: every scenario the market plane holds and the
+/// journal of price holds and releases.
+#[derive(Debug, Serialize)]
+pub(crate) struct ScenariosResponse {
+    pub held: Vec<HeldPrice>,
+    /// Coins whose book is scripted by `/control/set_book` (not a held price's
+    /// own book).
+    pub scripted_books: Vec<String>,
+    /// Coins whose funding rate a scenario owns (`/control/set_funding`).
+    pub funding: Vec<String>,
+    /// The staleness drill's deadline (0 = not stalled).
+    pub stalled_until_ms: u64,
+    pub journal: Vec<JournalEntry>,
+}
+
+/// `GET /control/scenarios` — the scenario record: what a reader of the
+/// market data alone cannot see once a hold is served as a market.
+pub(crate) async fn scenarios(State(state): State<Arc<ApiState>>) -> Json<ScenariosResponse> {
+    Json(scenarios_of(&state.feed))
+}
+
+fn scenarios_of(feed: &crate::feed::MarketFeed) -> ScenariosResponse {
+    let held = feed
+        .holds()
+        .into_iter()
+        .map(|(coin, price, hold)| HeldPrice {
+            served_control_owned: feed.market_is_owned(&coin),
+            live_mark: feed.live_mark(&coin),
+            live_oracle: feed.live_oracle(&coin),
+            mark: price.mark,
+            oracle: price.oracle,
+            posture: hold.posture,
+            scope: hold.scope,
+            since_ms: hold.since_ms,
+            reason: hold.reason,
+            coin,
+        })
+        .collect();
+    ScenariosResponse {
+        held,
+        scripted_books: feed.scripted_books(),
+        funding: feed.owned_funding(),
+        stalled_until_ms: feed.stalled_until(),
+        journal: feed.journal(),
     }
 }
 
@@ -686,11 +961,82 @@ pub(crate) async fn clear_fixture(
     }))
 }
 
+// ---- agent ----------------------------------------------------------------
+
+/// `POST /control/agent`'s body: the account plus the agent wallet to register
+/// on it. The fields are spelled out and unknown ones refused, like every
+/// control: a typo'd address must not silently register on the wrong account.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AgentRequest {
+    /// The account the agent operates (the unified margin agent's address).
+    pub address: Address,
+    /// The agent wallet (the key's derived address).
+    pub agent: Address,
+    /// The key name HyperCore carries (`trading valid_until …`). Empty means
+    /// the real venue's `approveAgent` default (no name).
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct AgentResponse {
+    pub address: Address,
+    pub agent: Address,
+    pub name: String,
+    /// The account's agents after the write, in the `extraAgents` shape —
+    /// the read-back the caller verifies.
+    pub agents: Vec<serde_json::Value>,
+}
+
+/// Register one agent wallet on one account — the operations door for the
+/// fresh-account CoreWriter race. A creation batch that funds a brand-new
+/// unified agent sends its `addApiWallet` in the account's first block, and
+/// HyperCore refuses a CoreWriter action from an account that did not exist
+/// before the block; the venue never learns the key and every signed order is
+/// refused. The real repair is the contract's permissionless
+/// `sendAgentRegistration` follow-up (the keeper retries it with an
+/// `extraAgents` read-back); on a deployment whose implementation predates that
+/// function, this control is the same effect CoreWriter would have accepted —
+/// one account, one agent, nothing else touched. It is the `note_agent` the
+/// bridge runs for action 9, named as a control so the repair is visible in the
+/// control log.
+pub(crate) async fn agent(
+    State(state): State<Arc<ApiState>>,
+    Json(req): Json<AgentRequest>,
+) -> Result<Json<AgentResponse>> {
+    if state.sim.account(req.address)?.is_none() {
+        return Err(Error::NotFound {
+            what: format!("{} is not a simulated account", req.address),
+        });
+    }
+    state.sim.note_agent(req.address, req.agent, &req.name)?;
+    let agents = state
+        .sim
+        .agents_of(req.address)
+        .into_iter()
+        .map(|(wallet, name)| {
+            serde_json::json!({
+                "address": format!("{wallet:#x}"),
+                "name": name,
+                "validUntil": 0u64,
+            })
+        })
+        .collect::<Vec<_>>();
+    tracing::info!(address = %req.address, agent = %req.agent, name = %req.name, agents = agents.len(), "sim agent registration");
+    Ok(Json(AgentResponse {
+        address: req.address,
+        agent: req.agent,
+        name: req.name,
+        agents,
+    }))
+}
+
 /// hl_mock's `POST /control/state/{address}`: the body is the state patch; the
 /// answer is the resolved **control view** (the fixture where the scenario owns
 /// it, the sim's derivation where it does not). `/info` keeps serving the live
 /// view — the two are deliberately different: the control read is "what the
-/// scenario set" (daloc's `resolved_equity` assertions read it), the info read
+/// scenario set" (the consumer's `resolved_equity` assertions read it), the info read
 /// is the venue's live report.
 pub(crate) async fn post_state(
     State(state): State<Arc<ApiState>>,
@@ -721,15 +1067,10 @@ fn control_state(state: &ApiState, address: Address) -> Result<AccountSeed> {
             mode: UserAbstraction::Disabled,
             ..Default::default()
         };
-        return control_view(None, &empty, &state.feed, state.feed.meta().as_ref());
+        return control_view(None, &empty, &state.feed);
     };
     let fixture = state.sim.control_fixture(address)?;
-    control_view(
-        fixture.as_ref(),
-        &account,
-        &state.feed,
-        state.feed.meta().as_ref(),
-    )
+    control_view(fixture.as_ref(), &account, &state.feed)
 }
 
 // ---- reset / epoch_new ---------------------------------------------------
@@ -894,5 +1235,150 @@ mod confirm_tests {
             dry_run: false,
         };
         assert!(require_confirm(&right, "reset").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::feed::MarketFeed;
+    use crate::wire::L2Book;
+
+    /// The crash/rally verb owns the mark, the oracle AND the book (the
+    /// 2026-10-29 rally lesson); its hand-back — the verb with no pct — must
+    /// release all three. The measured 2026-11-20 gap: the hand-back cleared
+    /// only the price, the HYPE book stayed scenario-owned, and every venue
+    /// quote for the coin refused until a second control cleared the book.
+    /// `/control/price` owns the market at the number itself — the figure a
+    /// scenario also writes to the chain feed and the pool — and its
+    /// hand-back is the percentage verbs' own.
+    #[test]
+    fn an_absolute_price_owns_the_market_at_exactly_that_number() {
+        let feed = MarketFeed::memory(vec!["HYPE".to_string()]);
+        let live = rust_decimal::Decimal::from(60);
+        let target: rust_decimal::Decimal = "52.10370000".parse().unwrap();
+        let out = own_price_at(&feed, "HYPE".to_string(), live, target, Hold::owned("price")).expect("owned");
+        assert!(out.owned);
+        assert_eq!(out.mark, Some(target));
+        assert_eq!(feed.mark("HYPE"), Some(target));
+        assert_eq!(feed.oracle("HYPE"), Some(target));
+        assert!(feed.market_is_owned("HYPE"));
+
+        let back = hand_back_price(&feed, "HYPE".to_string()).expect("handed back");
+        assert!(!back.owned);
+        assert!(!feed.market_is_owned("HYPE"));
+    }
+
+    #[test]
+    fn the_hand_back_releases_the_book_the_move_owned() {
+        let feed = MarketFeed::memory(vec!["HYPE".to_string()]);
+        // A memory feed has no live cache; the move's own mark is the scenario's
+        // synthetic value either way.
+        let mark = rust_decimal::Decimal::from(60);
+        feed.own_price("HYPE", PriceOverride { mark, oracle: mark }).expect("own the price");
+        feed.own_book(&L2Book {
+            coin: "HYPE".to_string(),
+            time: crate::now_ms(),
+            levels: [Vec::new(), Vec::new()],
+            spread: None,
+        })
+        .expect("own the book");
+        assert!(feed.market_is_owned("HYPE"), "precondition: the move owns the coin");
+
+        move_price(
+            &feed,
+            PriceMoveRequest {
+                coin: "HYPE".to_string(),
+                pct: None,
+            },
+            PriceMove::Crash,
+        )
+        .expect("the hand-back");
+
+        assert!(!feed.market_is_owned("HYPE"), "the hand-back must release the price AND the book");
+        assert!(!feed.scripted_book("HYPE"), "the book must not stay scripted after the hand-back");
+    }
+
+    fn hype_with_a_book() -> MarketFeed {
+        let feed = MarketFeed::memory(vec!["HYPE".to_string()]);
+        let meta: crate::wire::Meta =
+            serde_json::from_str(r#"{"universe":[{"name":"HYPE","szDecimals":2,"maxLeverage":10}]}"#).unwrap();
+        feed.put_meta(meta, 1_000);
+        feed.put_ctx("HYPE".into(), crate::wire::test_ctx("60", "60"), 1_000);
+        let level = |px: i64| Level {
+            px: Decimal::from(px),
+            sz: Decimal::from(10),
+            n: 1,
+        };
+        feed.put_book(
+            L2Book {
+                coin: "HYPE".to_string(),
+                time: 1_000,
+                levels: [vec![level(59)], vec![level(61)]],
+                spread: None,
+            },
+            1_000,
+        );
+        feed
+    }
+
+    /// `/control/price` with `mode: market`: the market (mark, oracle, the
+    /// whole book) moves exactly as the owned move does, the coin is served
+    /// without `controlOwned`, and the scenario record names it until — and
+    /// after — the hand-back.
+    #[test]
+    fn a_market_mode_price_moves_the_market_unowned_and_is_journaled() {
+        let feed = hype_with_a_book();
+        let req: PriceSetRequest = serde_json::from_str(
+            r#"{"coin":"HYPE","price":"54","mode":"market","reason":"make price ASSET=WHYPE PCT=-10 MODE=market"}"#,
+        )
+        .expect("the request shape");
+        assert_eq!((req.mode, req.scope), (Posture::Market, Scope::Asset));
+        let hold = Hold {
+            posture: req.mode,
+            scope: req.scope,
+            since_ms: crate::now_ms(),
+            reason: req.reason.clone().unwrap(),
+            book: false,
+        };
+        let out = own_price_at(&feed, "HYPE".into(), Decimal::from(60), Decimal::from(54), hold).expect("held");
+        assert!(out.owned, "a scenario holds the price");
+        assert!(!out.served_control_owned, "served as a market");
+        assert_eq!(out.posture, Some(Posture::Market));
+        let book = feed.book("HYPE", crate::now_ms()).expect("the book");
+        assert_eq!(book.levels[0][0].px, "53.1".parse::<Decimal>().unwrap(), "the book moved with the price");
+        assert!(!feed.market_is_owned("HYPE"), "the move's own book keeps the posture");
+
+        let record = scenarios_of(&feed);
+        assert_eq!(record.held.len(), 1);
+        let entry = &record.held[0];
+        assert_eq!((entry.posture, entry.scope, entry.served_control_owned), (Posture::Market, Scope::Asset, false));
+        assert_eq!(entry.live_oracle, Some(Decimal::from(60)), "the live market underneath is named");
+        assert_eq!(entry.reason, "make price ASSET=WHYPE PCT=-10 MODE=market");
+
+        hand_back_price(&feed, "HYPE".into()).expect("handed back");
+        assert!(!feed.scripted_book("HYPE"));
+        let record = scenarios_of(&feed);
+        assert!(record.held.is_empty());
+        assert_eq!(record.journal.len(), 2, "the hold and its release stay on the record");
+        assert_eq!(record.journal[1].posture, Some(Posture::Market));
+    }
+
+    /// The default is the owned posture, and a mode the route does not know
+    /// is refused rather than defaulted.
+    #[test]
+    fn the_price_route_defaults_to_owned_and_refuses_an_unknown_mode() {
+        let req: PriceSetRequest = serde_json::from_str(r#"{"coin":"HYPE","price":"54"}"#).unwrap();
+        assert_eq!((req.mode, req.scope), (Posture::Owned, Scope::Asset));
+        let basis: PriceSetRequest =
+            serde_json::from_str(r#"{"coin":"HYPE","price":"60.48","mode":"market","scope":"perp"}"#).unwrap();
+        assert_eq!((basis.mode, basis.scope), (Posture::Market, Scope::Perp));
+        assert!(serde_json::from_str::<PriceSetRequest>(r#"{"coin":"HYPE","price":"54","mode":"organic"}"#).is_err());
+        assert!(serde_json::from_str::<PriceSetRequest>(r#"{"coin":"HYPE","price":"54","scope":"spot"}"#).is_err());
+
+        let feed = hype_with_a_book();
+        let out = own_price_at(&feed, "HYPE".into(), Decimal::from(60), Decimal::from(54), Hold::owned("price"))
+            .expect("held");
+        assert!(out.served_control_owned, "the owned move is served controlOwned, as before");
     }
 }

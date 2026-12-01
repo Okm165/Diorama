@@ -1,0 +1,65 @@
+# The mirror's self-serve faucet (scripts/mirror-faucet.py): what one drip
+# deals to one address. Amounts are fixed per lifecycle: enough gas and test
+# assets for a borrower to open, manage and close one position of each product
+# on both mirrors, not a treasury. A drip tops a balance up to its target and
+# never lowers it, so a second drip after the cooldown refills what was spent.
+#
+# Tokens are the consumer's registered collateral and settlement assets (its
+# `GET /v1/config` `pairs` with `supported = true`). ERC-20s are dealt through
+# each mirror engine's `POST /admin/deal` (devnet-owned slots survive a
+# same-pin restart); native gas is `anvil_setBalance`.
+#
+# Upstreams: each chain names only its in-cluster topology (`*_namespace`,
+# `*_service`, `*_port`). The host-specific base that makes it reachable — this
+# machine's Kubernetes API Service proxy, path-filtered to the anvil JSON-RPC
+# root, the engine's `/admin/deal` and `/livez` — lives in the gitignored
+# `config/faucet.local.toml` (`faucet.local.example.toml` is the template). The
+# API server resolves the Service's endpoints per request, so a harness epoch
+# that replaces the pods does not strand the faucet. A `kubectl port-forward`
+# is pinned to the pod it resolved at start; after the 2026-11-26 epoch it kept
+# listening and refused the first drip's ERC-20 deals.
+
+# One drip per address per cooldown; per-client and global caps bound address
+# spraying from one caller.
+cooldown_seconds = 21600          # 6 h per address
+per_client_per_hour = 6           # drips per forwarded client address per hour
+global_per_hour = 120             # drips across all callers per hour
+
+[[chains]]
+chain_id = 1
+evm_chain_id = 900000001   # what anvil-t answers (the mirror rule: 900_000_000 + 1)
+name = "Ethereum mirror"
+rpc_namespace = "diorama-mainnet"   # raw anvil-t via the API Service proxy, never the public guard
+rpc_service = "anvil-t"
+rpc_port = 8545
+engine_namespace = "diorama-mainnet" # diorama-mainnet engine via the API Service proxy
+engine_service = "engine"
+engine_port = 8080
+native = { symbol = "ETH", decimals = 18, amount = "1" }
+tokens = [
+  { symbol = "USDC", address = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48", decimals = 6, amount = "10000" },
+  { symbol = "USDT", address = "0xdac17f958d2ee523a2206206994597c13d831ec7", decimals = 6, amount = "10000" },
+  { symbol = "WETH", address = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2", decimals = 18, amount = "5" },
+  { symbol = "wstETH", address = "0x7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0", decimals = 18, amount = "5" },
+  { symbol = "WBTC", address = "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599", decimals = 8, amount = "0.2" },
+]
+
+[[chains]]
+chain_id = 999
+evm_chain_id = 900000999   # what anvil-v answers (900_000_000 + 999)
+name = "HyperEVM mirror"
+rpc_namespace = "diorama-venue"     # raw anvil-v via the API Service proxy
+rpc_service = "anvil-v"
+rpc_port = 8545
+engine_namespace = "diorama-venue"  # diorama-venue engine via the API Service proxy
+engine_service = "engine"
+engine_port = 8080
+native = { symbol = "HYPE", decimals = 18, amount = "10" }
+tokens = [
+  { symbol = "USDC", address = "0xb88339cb7199b77e23db6e890353e22632ba630f", decimals = 6, amount = "10000" },
+  # USDT0 (on-chain symbol USD₮0), the consumer's USDT collateral on this chain
+  # and the asset of the pool config/scenario.toml [asset.USDT] names. The same
+  # amount as the other stable rows.
+  { symbol = "USDT", address = "0xb8ce59fc3717ada4c02eadf9682a9e934f625ebb", decimals = 6, amount = "10000" },
+  { symbol = "WHYPE", address = "0x5555555555555555555555555555555555555555", decimals = 18, amount = "200" },
+]

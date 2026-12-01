@@ -12,6 +12,7 @@
 pub(crate) const CURSOR_ARTIFACT: &str = "cursor state";
 
 pub mod admin;
+pub mod adopt;
 pub mod bal;
 pub mod closure;
 pub mod cow;
@@ -21,9 +22,12 @@ pub mod engine;
 pub mod epoch;
 pub mod error;
 pub mod facts;
+pub mod feeds;
+pub mod fork_source;
 pub mod handlers;
 pub mod journal;
 pub mod metrics;
+pub mod named_feeds;
 pub mod pin;
 pub mod plane;
 pub mod probes;

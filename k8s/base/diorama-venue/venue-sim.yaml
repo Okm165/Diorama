@@ -1,6 +1,6 @@
 # venue-sim - the simulator: the live market plane (REST snapshots + WS pushes
 # from the venue's public API) and the COW account plane, served as the
-# daloc-facing info API (8090, the `hl_mock`-compatible surface) beside the
+# client-facing info API (8090, the `hl_mock`-compatible surface) beside the
 # control API (8091: deal/advance/crash/set_account/reset/epoch_new).
 #
 # State (sim.json + feed.json) lives on the venue-sim-state PVC: a restart
@@ -28,23 +28,30 @@ spec:
         app.kubernetes.io/name: venue-sim
         app.kubernetes.io/part-of: diorama-venue
     spec:
+      # The instance Secret is mode 0440; the image runs as uid 1000.
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
       terminationGracePeriodSeconds: 30
       containers:
         - name: venue-sim
-          image: localhost/diorama-venue-sim:v19
+          image: localhost/diorama-venue-sim:f9e3b6a
           imagePullPolicy: IfNotPresent
           args: ["run", "--config", "/etc/mirror/instance.toml"]
-          # The same `envFrom` mechanism as the engines: the ConfigMap carries
-          # every key (SIM_STATE_DIR, ANVIL_V_URL, ENGINE_ADMIN_URL, and the
-          # ${HL_RPC_URL} the instance's source_url names), the pod reads the
-          # ones its instance resolves, and a new wiring var needs no edit here.
-          envFrom:
-            - configMapRef: { name: diorama-config }
+          # No env: the configuration is the mounted specialization file
+          # (/etc/mirror/specialization.toml beside the instance file). The
+          # keyed market-REST mirror lives in the specialization's
+          # [endpoints.hyperliquid_info] - gitignored, so the key never
+          # enters a cluster Secret.
           ports:
             - { name: info, containerPort: 8090 }
             - { name: control, containerPort: 8091 }
           volumeMounts:
             - { name: instance, mountPath: /etc/mirror, readOnly: true }
+            # The scenario table (config/scenario.toml): the chain-999 pools
+            # this pod's arbitrageur keeps, and the account and stock it
+            # trades them with (`services.venue_sim.scenario_file`).
+            - { name: scenario, mountPath: /etc/scenario, readOnly: true }
             - { name: state, mountPath: /state }
           # /readyz is the market-plane freshness gate (meta present + every
           # configured market fresher than the staleness window); it answers
@@ -55,18 +62,39 @@ spec:
           # never kills a booting container (measured: exit 137 at ~2 minutes
           # when a dependency restarted under a rolling engine). Readiness
           # stays the market-plane freshness gate.
+          # The 3 s timeouts on startup and readiness date from 2026-11-21, when
+          # the default 1 s reported `context deadline exceeded` on a healthy
+          # pod. The cause was not a busy scrape: a runtime worker waited on an
+          # fsync of the sim's state file and nothing polled the listener
+          # meanwhile (measured 2026-11-26: `/healthz` and `/readyz` in up to
+          # 7.5 s, one thread in disk wait for the whole of every stall; with
+          # no thread in disk wait, every answer within 30 ms). 3 s did not
+          # cover it (27 readiness and 10 liveness misses in 4.4 h). The write
+          # now runs off the workers (`diorama_config::boot::off_worker`).
           startupProbe:
             httpGet: { path: /healthz, port: 8090 }
             periodSeconds: 10
+            timeoutSeconds: 3
             failureThreshold: 30
           readinessProbe:
             httpGet: { path: /readyz, port: 8090 }
             initialDelaySeconds: 5
             periodSeconds: 10
+            timeoutSeconds: 3
           livenessProbe:
+            # `/healthz` answers 503 once the sim's state lock is poisoned (a
+            # panic mid-update): the one state a restart repairs, by reloading
+            # the last saved state. Otherwise liveness asks "is it dead", and a
+            # restart drops every tester's venue connection: the timeout is the
+            # whole period, so a probe fails only when the process gave no
+            # answer at all before the next probe was due (or answered 503),
+            # and three such periods in a row (90 s) restart it. A slow answer
+            # is an answer.
             httpGet: { path: /healthz, port: 8090 }
             initialDelaySeconds: 30
             periodSeconds: 30
+            timeoutSeconds: 30
+            failureThreshold: 3
           resources:
             # No CPU limit. Measured 2026-10-31 (60 s sample): ~4m CPU,
             # 23-24 MiB RSS. The request tracks the measured steady state; the
@@ -75,17 +103,11 @@ spec:
             limits: { memory: 1Gi }
       volumes:
         - name: instance
-          configMap: { name: venue-instance }
+          secret: { secretName: venue-instance, defaultMode: 288 }
+        - name: scenario
+          configMap: { name: venue-scenario }
         - name: state
           persistentVolumeClaim: { claimName: venue-sim-state }
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: venue-sim
-  labels: { app.kubernetes.io/name: venue-sim, app.kubernetes.io/part-of: diorama-venue }
-spec:
-  selector: { app.kubernetes.io/name: venue-sim }
-  ports:
-    - { name: info, port: 8090, targetPort: 8090 }
-    - { name: control, port: 8091, targetPort: 8091 }
+# The Services (ClusterIP + the two stable NodePorts) live in
+# `venue-sim-services.yaml`: they are apply-safe standalone, this workload is
+# not (it mounts the overlay's hash-suffixed instance ConfigMap).

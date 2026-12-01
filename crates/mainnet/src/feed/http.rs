@@ -4,13 +4,15 @@
 //! them beside the shared table.
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
-use crate::feed::{FeedBridge, FeedOwner, FeedStatus};
+use crate::feed::FeedBridge;
 use axum::{
     extract::State,
     routing::{get, post},
     Json, Router,
 };
-use serde::Serialize;
+use diorama_devnet::named_feeds::{
+    FeedAck, FeedNameRequest, FeedOverrideRequest, FeedOwner, FeedStatus,
+};
 use std::sync::Arc;
 
 /// The feed bridge's routes need both the context (override publishes a tx)
@@ -35,17 +37,6 @@ pub(crate) fn admin_routes(ctx: Arc<Ctx>, bridge: Option<Arc<FeedBridge>>) -> Ro
 async fn feed_list(State(state): State<FeedState>) -> Result<Json<Vec<FeedStatus>>> {
     let bridge = state.bridge.as_ref().ok_or(Error::FeedBridgeUnconfigured)?;
     Ok(Json(bridge.list()))
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct FeedNameRequest {
-    name: String,
-}
-
-#[derive(Debug, Serialize)]
-struct FeedAck {
-    name: String,
-    owner: FeedOwner,
 }
 
 /// `/admin/feed/pause` — the scenario takes the value (the bridge stops
@@ -76,13 +67,6 @@ async fn feed_resume(
     }))
 }
 
-#[derive(Debug, serde::Deserialize)]
-struct FeedOverrideRequest {
-    name: String,
-    /// The raw aggregator answer (the feed's own decimals).
-    answer: i128,
-}
-
 /// `/admin/feed/override` — publish a scripted value now and pause the feed
 /// (the same net effect as a scenario's crash write, driven explicitly).
 async fn feed_override(
@@ -91,7 +75,7 @@ async fn feed_override(
 ) -> Result<Json<FeedAck>> {
     let bridge = state.bridge.as_ref().ok_or(Error::FeedBridgeUnconfigured)?;
     bridge
-        .override_answer(&state.ctx.anvil_t, &req.name, req.answer)
+        .override_answer(&state.ctx, &req.name, req.answer)
         .await?;
     Ok(Json(FeedAck {
         name: req.name,

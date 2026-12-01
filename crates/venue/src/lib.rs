@@ -21,7 +21,7 @@
 //! - the driver (this crate): boot asserts, reset detection, the epoch rule,
 //!   probes-at-pin, the steady-state scan, and the source follow.
 //!
-//! The simulator (market/account planes), the daloc-facing API and the
+//! The simulator (market/account planes), the consumer-facing API and the
 //! bridges are the venue's own half and land on top of this driver; the
 //! mainnet project is never compiled here (the closure matrix enforces it).
 //! Clocks: `block` = the **V height** (HyperEVM blocks; the venue profile has
@@ -33,14 +33,17 @@
 //! label; `age_ms` = the served book's staleness age (wall ms since the last
 //! live context update — the freshness gate's figure, not a clock).
 mod api;
+mod arbitrage;
 mod bridge;
 mod ctx;
 mod driver;
 mod error;
 mod feed;
+mod feeds;
 mod follow;
 mod http;
 mod metrics;
+mod print_sync;
 mod profile;
 mod reset;
 mod selftest;
@@ -92,6 +95,8 @@ mod design_assertions {
         is_normal::<crate::sim::account::Position>();
         is_normal::<crate::sim::account::Liquidation>();
         is_normal::<crate::api::ApiState>();
+        is_normal::<crate::arbitrage::Arbitrageur>();
+        is_normal::<crate::arbitrage::Fault>();
         is_normal::<crate::bridge::Bridge>();
         is_normal::<crate::bridge::metrics::BridgeMetrics>();
         is_normal::<crate::wire::InfoRequest>();

@@ -11,7 +11,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Replace `path` atomically with `bytes`, creating its parent directory.
+///
+/// The caller waits until the bytes are durable; the runtime does not. The two
+/// `fsync`s wait on the disk for as long as the disk takes, and a runtime
+/// worker that waits with them stops the service's HTTP surface for the same
+/// time (see [`diorama_config::boot::off_worker`]).
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    diorama_config::boot::off_worker(|| replace_durably(path, bytes))
+}
+
+fn replace_durably(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let name = path

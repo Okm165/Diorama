@@ -1,0 +1,77 @@
+# fork-source - the forwarder anvil-v forks through.
+#
+# A fork-mode anvil reads every address it has not touched yet from its fork
+# source, and it treats one unanswered request as final: it waits `--timeout`,
+# does not retry (it retries HTTP 429/503 only), fails the caller with an
+# internal error, and serves nothing meanwhile. Measured 2026-11-25 on chain
+# 999: two 45 s waits in a row, a consumer's deployment aborted on the first,
+# no block in either window (crates/devnet/src/fork_source.rs has the detail).
+#
+# This forwarder gives each request several bounded attempts over
+# `[chains.venue] fork_url` and its `fork_fallback_urls` (three archive sources here, so its attempts fail over),
+# and answers 503 - which anvil does retry - when none answered.
+#
+# It is the engine binary's `fork-source` subcommand: no state, no volume,
+# two replicas behind the Service and a rolling update, so an image roll or a
+# crashed replica never leaves anvil-v without a fork source.
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: fork-source
+  labels:
+    app.kubernetes.io/name: fork-source
+    app.kubernetes.io/part-of: diorama-venue
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxUnavailable: 0, maxSurge: 1 }
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: fork-source
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: fork-source
+        app.kubernetes.io/part-of: diorama-venue
+    spec:
+      # The instance Secret is mode 0440; the image runs as uid 1000.
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      terminationGracePeriodSeconds: 25
+      containers:
+        - name: fork-source
+          image: localhost/diorama-venue-engine:f9e3b6a
+          imagePullPolicy: IfNotPresent
+          args: ["fork-source", "--config", "/etc/mirror/instance.toml"]
+          ports:
+            - { name: rpc, containerPort: 8544 }
+          volumeMounts:
+            - { name: instance, mountPath: /etc/mirror, readOnly: true }
+          readinessProbe:
+            httpGet: { path: /healthz, port: 8544 }
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: { path: /healthz, port: 8544 }
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 3
+          resources:
+            requests: { cpu: "5m", memory: 16Mi }
+            limits: { memory: 128Mi }
+      volumes:
+        - name: instance
+          secret: { secretName: venue-instance, defaultMode: 288 }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: fork-source
+  labels: { app.kubernetes.io/name: fork-source, app.kubernetes.io/part-of: diorama-venue }
+spec:
+  selector: { app.kubernetes.io/name: fork-source }
+  ports:
+    - { name: rpc, port: 8544, targetPort: 8544 }

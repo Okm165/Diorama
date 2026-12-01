@@ -19,8 +19,16 @@
 //! directly — an engine offset nobody re-aligns would be a no-op route.
 use crate::ctx::Ctx;
 use crate::error::{Error, Result};
-use axum::{http::StatusCode, Router};
+use axum::{
+    extract::State,
+    http::StatusCode,
+    routing::{get, post},
+    Json, Router,
+};
 use diorama_devnet::engine::SharedStatus;
+use diorama_devnet::named_feeds::{
+    FeedAck, FeedNameRequest, FeedOverrideRequest, FeedOwner, FeedStatus,
+};
 use serde::Serialize;
 use std::sync::Arc;
 
@@ -48,7 +56,7 @@ pub struct StatusResponse {
 /// this engine's own state.
 pub(crate) async fn status_doc(ctx: &Ctx) -> Result<StatusResponse> {
     let shared =
-        SharedStatus::gather(ctx.anvil_v.as_ref(), &ctx.plane, ctx.mirror.as_ref()).await?;
+        SharedStatus::gather(ctx.target_rpc.as_ref(), &ctx.plane, ctx.mirror.as_ref()).await?;
     Ok(StatusResponse {
         fork_pin: diorama_devnet::pin::resolved_pin(&ctx.pin),
         epoch_pin: ctx.plane.state.epoch_pin()?,
@@ -67,6 +75,9 @@ diorama_devnet::http_status_map!(Error, "request failed" {
     Error::BadRequest { .. } => StatusCode::BAD_REQUEST,
     Error::NotFound { .. } | Error::NoMarket { .. } => StatusCode::NOT_FOUND,
     Error::NotConfigured { .. } => StatusCode::CONFLICT,
+    // A pool move the arbitrageur could not make: the request was understood
+    // and the chain's (or the inventory's) state refuses it.
+    Error::Arbitrage(_) => StatusCode::CONFLICT,
     // The upstream boundaries (anvil, the venue API): a transport fault is a
     // bad gateway, not this service's fault.
     Error::Rpc(_) | Error::ApiStatus { .. } | Error::ApiExhausted { .. } | Error::Http(_) => StatusCode::BAD_GATEWAY,
@@ -79,7 +90,55 @@ diorama_devnet::http_status_map!(Error, "request failed" {
 /// routes added beside it (the exact routes this process serves — the table
 /// the control-plane docs list).
 pub(crate) fn app(ctx: Arc<Ctx>) -> Router {
-    diorama_devnet::handlers::shared_routes::<Ctx>().with_state(ctx)
+    diorama_devnet::handlers::shared_routes::<Ctx>()
+        // The named-feed contract (`diorama_devnet::named_feeds`): the same
+        // four routes and shapes the mainnet engine serves for its bridge.
+        .route("/admin/feed", get(feed_list))
+        .route("/admin/feed/override", post(feed_override))
+        .route("/admin/feed/pause", post(feed_pause))
+        .route("/admin/feed/resume", post(feed_resume))
+        .with_state(ctx)
+}
+
+/// `GET /admin/feed` — chain 999's named feeds and the round each serves.
+async fn feed_list(State(ctx): State<Arc<Ctx>>) -> Json<Vec<FeedStatus>> {
+    Json(ctx.feeds.list(&ctx).await)
+}
+
+/// `POST /admin/feed/override` — hold a feed at a scripted answer.
+async fn feed_override(
+    State(ctx): State<Arc<Ctx>>,
+    Json(req): Json<FeedOverrideRequest>,
+) -> Result<Json<FeedAck>> {
+    ctx.feeds.override_answer(&ctx, &req.name, req.answer).await?;
+    Ok(Json(FeedAck {
+        name: req.name,
+        owner: FeedOwner::Scenario,
+    }))
+}
+
+/// `POST /admin/feed/pause` — the outage: the feed's round ages.
+async fn feed_pause(
+    State(ctx): State<Arc<Ctx>>,
+    Json(req): Json<FeedNameRequest>,
+) -> Result<Json<FeedAck>> {
+    ctx.feeds.pause(&ctx, &req.name)?;
+    Ok(Json(FeedAck {
+        name: req.name,
+        owner: FeedOwner::Scenario,
+    }))
+}
+
+/// `POST /admin/feed/resume` — the feed follows its source again.
+async fn feed_resume(
+    State(ctx): State<Arc<Ctx>>,
+    Json(req): Json<FeedNameRequest>,
+) -> Result<Json<FeedAck>> {
+    ctx.feeds.resume(&ctx, &req.name).await?;
+    Ok(Json(FeedAck {
+        name: req.name,
+        owner: FeedOwner::Bridge,
+    }))
 }
 
 #[cfg(test)]
@@ -146,5 +205,12 @@ mod tests {
             }),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+        // A pool move the arbitrageur could not make is the state's refusal,
+        // with the fault's own words as the body.
+        let silent = crate::arbitrage::Fault::NoReference {
+            asset: "WHYPE".into(),
+            market: "HYPE".into(),
+        };
+        assert_eq!(status(silent.into()), StatusCode::CONFLICT);
     }
 }

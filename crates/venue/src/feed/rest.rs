@@ -46,6 +46,10 @@ fn venue_method_refusal(status: reqwest::StatusCode) -> bool {
 pub struct RestClient {
     http: reqwest::Client,
     pool: EndpointPool,
+    /// The capabilities the deployment declared for this plane (the primary
+    /// endpoint's roles): every admission requires them, so a member that
+    /// did not claim the plane is routed around, not asked.
+    roles: Vec<String>,
 }
 
 impl RestClient {
@@ -79,7 +83,8 @@ impl RestClient {
 
     fn from_pool(pool: EndpointPool, timeout: Duration) -> Result<Self> {
         let http = reqwest::Client::builder().timeout(timeout).build()?;
-        Ok(Self { http, pool })
+        let roles = pool.primary_roles().to_vec();
+        Ok(Self { http, pool, roles })
     }
 
     /// The shared health/rotation pool, for `/metrics` and diagnostics.
@@ -97,7 +102,14 @@ impl RestClient {
             req,
             marker: std::marker::PhantomData,
         };
-        match self.pool.execute(&attempt, &[]).await {
+        match self
+            .pool
+            .execute(
+                &attempt,
+                &self.roles.iter().map(String::as_str).collect::<Vec<_>>(),
+            )
+            .await
+        {
             // A method-level refusal is returned by the attempt as `Served`:
             // it is the venue's answer, not an endpoint to fail over.
             Ok(served) => served.value,
@@ -121,7 +133,14 @@ impl RestClient {
             api: self,
             body: &body,
         };
-        match self.pool.execute(&attempt, &[]).await {
+        match self
+            .pool
+            .execute(
+                &attempt,
+                &self.roles.iter().map(String::as_str).collect::<Vec<_>>(),
+            )
+            .await
+        {
             Ok(served) => Ok(served.value),
             Err(PoolError::Exhausted { attempts, last }) => Err(Error::ApiExhausted {
                 attempts,
@@ -254,16 +273,36 @@ impl Poller {
         }
     }
 
-    /// One pass: meta+ctxs, spot meta, the configured books, allMids;
-    /// failures are logged and counted, never fatal (the WS lane may be
-    /// carrying the data).
+    /// One pass: perpDexs, meta+ctxs, spot meta, the configured books,
+    /// allMids; failures are logged and counted, never fatal (the WS lane may
+    /// be carrying the data).
     async fn pass(&self) {
+        self.perp_dexs().await;
         self.meta_and_ctxs().await;
         self.spot_meta().await;
         self.books().await;
         self.mids().await;
         self.oi_caps().await;
+        self.dex_oi_caps().await;
         self.feed.publish_metrics(crate::now_ms());
+    }
+
+    /// `perpDexs`: the venue's dex list in its own order (`[0]` is the
+    /// default dex, `null`). It is the **only** source of the HIP-3 asset
+    /// index's dex positions — the configured markets name their dex, but the
+    /// index `a` encodes the upstream list position, not the config's order.
+    async fn perp_dexs(&self) {
+        if !self.gated(crate::feed::budget::weight::LIGHT) {
+            return;
+        }
+        match self
+            .api
+            .info::<Vec<Option<crate::wire::PerpDex>>>(&InfoRequest::PerpDexs)
+            .await
+        {
+            Ok(dexs) => self.feed.put_perp_dexs(dexs),
+            Err(e) => self.rest_fault("perpDexs", &e),
+        }
     }
 
     /// `perpsAtOpenInterestCap`: the venue's cap list (light weight; the
@@ -279,6 +318,35 @@ impl Poller {
         {
             Ok(caps) => self.feed.put_oi_caps(caps),
             Err(e) => self.rest_fault("perpsAtOpenInterestCap", &e),
+        }
+    }
+
+    /// The builder dexes' cap lists: the `perpsAtOpenInterestCap` read takes
+    /// one dex at a time (an unlisted dex and `ALL_DEXS` answer 500), so each
+    /// dex is asked its own question. The default dex is the poll above.
+    /// Configured dexes refresh every poll; every other advertised dex is
+    /// cold-loaded once (the same breadth rule as `dex_metas`: an order on a
+    /// market of an unconfigured dex must not be refused for missing caps —
+    /// measured 2026-11-21: `para:SMH` answered "open-interest caps are not
+    /// known yet" with its meta loaded and its book served).
+    async fn dex_oi_caps(&self) {
+        for (dex, configured) in self.feed.dex_poll_targets() {
+            if !configured && self.feed.oi_caps_known(&dex) {
+                continue;
+            }
+            if !self.gated(crate::feed::budget::weight::LIGHT) {
+                return;
+            }
+            match self
+                .api
+                .info::<Vec<String>>(&InfoRequest::PerpsAtOpenInterestCap {
+                    dex: Some(dex.clone()),
+                })
+                .await
+            {
+                Ok(caps) => self.feed.put_oi_caps_of(&dex, caps),
+                Err(e) => self.rest_fault("perpsAtOpenInterestCap(dex)", &e),
+            }
         }
     }
 
@@ -311,16 +379,76 @@ impl Poller {
                 for (asset, ctx) in meta.universe.iter().zip(ctxs) {
                     self.feed.put_ctx(asset.name.clone(), ctx, now);
                 }
+                // The account plane needs the dex's markets too: fold every
+                // configured HIP-3 dex in after the default one (the served
+                // `meta` response stays the default dex).
+                self.dex_metas(&meta).await;
                 self.feed.put_meta(meta, now);
             }
             Err(e) => self.rest_fault("metaAndAssetCtxs", &e),
         }
     }
 
+    /// One `metaAndAssetCtxs` per perp dex: the configured HIP-3 dexes (the
+    /// `xyz:*` markets, refreshed every poll) plus every other dex the
+    /// relayed `perpDexs` advertises, loaded once when its meta is missing.
+    /// The venue serves and trades the whole advertised dex list; a coin of
+    /// an unconfigured dex must resolve as listed (its books then fetch on
+    /// demand), never as the unknown-coin shape. Cold-only for the
+    /// unconfigured dexes: their metadata is static enough that a boot load
+    /// is honest, and nine extra heavy polls would starve the book lane.
+    async fn dex_metas(&self, core: &crate::wire::Meta) {
+        for (dex, configured) in self.feed.dex_poll_targets() {
+            if configured {
+                // A configured dex whose every configured market resolves in
+                // the default meta needs no call (the names are unambiguous).
+                let mut covered = true;
+                for coin in self
+                    .feed
+                    .markets
+                    .iter()
+                    .filter(|coin| dex_of(coin).is_some_and(|d| d == dex))
+                {
+                    if core.asset(coin).is_none() {
+                        covered = false;
+                        break;
+                    }
+                }
+                if covered {
+                    continue;
+                }
+            } else if self.feed.dex_meta(&dex).is_some() {
+                continue;
+            }
+            if !self.gated(crate::feed::budget::weight::HEAVY) {
+                return;
+            }
+            let req = InfoRequest::MetaAndAssetCtxs {
+                dex: Some(dex.clone()),
+            };
+            match self.api.info::<MetaAndAssetCtxs>(&req).await {
+                Ok(MetaAndAssetCtxs(meta, ctxs)) => {
+                    self.feed
+                        .put_dex_ctxs(&dex, meta, ctxs, crate::now_ms());
+                }
+                Err(e) => self.rest_fault("metaAndAssetCtxs(dex)", &e),
+            }
+        }
+    }
+
     async fn books(&self) {
         let now = crate::now_ms();
         let window = u64::try_from(self.interval.as_millis()).unwrap_or(u64::MAX);
-        for coin in &self.feed.markets {
+        // The configured set is always served; the relay's wanted coins (a
+        // held position, a resting order, a downstream subscription) join it
+        // so a coin outside the config never idles stale while it is used.
+        let mut coins: Vec<String> = self.feed.book_coins().cloned().collect();
+        for coin in self.feed.wanted_coins(now) {
+            if !coins.contains(&coin) {
+                coins.push(coin);
+            }
+        }
+        for coin in &coins {
             // WSS primary, REST gap reconciliation: a book the socket updated
             // within one poll interval is not re-read. A scripted book owns the
             // coin and is never polled; a warming or stale one is.
@@ -379,11 +507,23 @@ impl Poller {
     }
 }
 
+/// The dex a perp coin belongs to: `xyz:NVDA` → `xyz`, a core coin
+/// (`BTC`) → `None`. The prefix is the wire's own dex name (the
+/// `metaAndAssetCtxs` `dex` field), so no registry is needed.
+fn dex_of(coin: &str) -> Option<&str> {
+    coin.split_once(':')
+        .map(|(dex, _)| dex)
+        .filter(|dex| !dex.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::venue_method_refusal;
     use reqwest::StatusCode;
 
+    /// The configured market list names its dexes; the poller must fetch each
+    /// one's meta once, in first-seen order (a HIP-3 market's maintenance
+    /// tier is not in the default dex's meta).
     /// A bad request is the venue's answer; an endpoint wall is a failover.
     /// This is the boundary the old `raw_info` collapsed: it retried every
     /// non-2xx and then returned the last body as `Ok`, so an outage could

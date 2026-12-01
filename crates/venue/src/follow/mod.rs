@@ -135,6 +135,7 @@ async fn next_window_block(ctx: &Ctx, followed: u64) -> Result<NextWindowBlock> 
 /// not journaled (a rewind restores devnet writes, never source history), and
 /// a key the devnet owns is skipped until it is handed back.
 pub(crate) async fn step(ctx: &Ctx) -> Result<Option<FollowOutcome>> {
+    let _turn = ctx.source_turn.lock().await;
     let Some(followed) = ctx.plane.state.source_last_block()? else {
         // Not anchored yet (reconcile anchors at the pin); nothing to do.
         return Ok(None);
@@ -184,18 +185,29 @@ pub(crate) async fn step(ctx: &Ctx) -> Result<Option<FollowOutcome>> {
     let applied = apply_window(ctx, &plan).await?;
     let (sampled, sampled_ok) = parity::parity_step(ctx, &plan.bal).await?;
     advance_source_cursor(ctx, to).await?;
-    let stats = FollowOutcome {
+    let stats = outcome(&plan, applied, (sampled, sampled_ok), started);
+    report_applied(ctx, followed, to, source_head, &stats);
+    Ok(Some(stats))
+}
+
+/// The pass's reported numbers (the fact and the per-window log read the
+/// same shape).
+fn outcome(
+    plan: &diorama_devnet::bal::WindowPlan,
+    applied: usize,
+    sampled: (usize, usize),
+    started: Instant,
+) -> FollowOutcome {
+    FollowOutcome {
         source: plan.kind.as_str(),
         writes: plan.total,
         applied,
         filtered: plan.writes.len(),
         skipped_shadowed: plan.filter.skipped_shadowed,
-        sampled,
-        sampled_ok,
+        sampled: sampled.0,
+        sampled_ok: sampled.1,
         duration_ms: started.elapsed().as_millis() as u64,
-    };
-    report_applied(ctx, followed, to, source_head, &stats);
-    Ok(Some(stats))
+    }
 }
 
 /// The compose's landing guard: scan V's chain up to its *current* head, so
@@ -208,7 +220,7 @@ pub(crate) async fn step(ctx: &Ctx) -> Result<Option<FollowOutcome>> {
 /// landing past an unscanned block is the exact COW failure the registry
 /// exists to prevent.
 async fn pre_land_scan(ctx: &Ctx) -> Result<()> {
-    let head = ctx.anvil_v.block_number().await?;
+    let head = ctx.target_rpc.block_number().await?;
     let first = ctx
         .plane
         .state
@@ -218,7 +230,7 @@ async fn pre_land_scan(ctx: &Ctx) -> Result<()> {
         .unwrap_or(head);
     let walk = diorama_devnet::scan::scan_to(
         &ctx.plane,
-        &ctx.anvil_v,
+        &ctx.target_rpc,
         diorama_devnet::pin::resolved_pin(&ctx.pin).unwrap_or(0),
         head,
         first,
@@ -382,13 +394,17 @@ async fn plan_window(ctx: &Ctx, from: u64, to: u64) -> Result<diorama_devnet::ba
 }
 
 /// The window's second phase, the applier's `write_and_mine` slot: land the
-/// planned writes on V (chunked), counted.
+/// planned writes on V (chunked), counted. The floor the plan's reads raised
+/// is saved first — whatever the window wrote, and even when it wrote nothing:
+/// the next process's reads must not start below a head this one already read
+/// (a crash between the plan and the cursor save would otherwise lose it).
 async fn apply_window(ctx: &Ctx, plan: &diorama_devnet::bal::WindowPlan) -> Result<usize> {
+    ctx.plane.save_state()?;
     if plan.writes.is_empty() {
         return Ok(0);
     }
     Ok(
-        diorama_anvil::apply_writes(&ctx.anvil_v, &plan.writes, ctx.engine.loops.chunk_size)
+        diorama_anvil::apply_writes(&ctx.target_rpc, &plan.writes, ctx.engine.loops.chunk_size)
             .await?,
     )
 }

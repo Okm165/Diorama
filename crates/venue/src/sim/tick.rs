@@ -7,8 +7,9 @@
 //! account.rs).
 use super::account::{self, Liquidation};
 use super::funding;
+use super::ledger::{FillRecord, Liquidity};
 use super::Sim;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::feed::{MarketFeed, Prices};
 use alloy_primitives::Address;
 use rust_decimal::Decimal;
@@ -21,25 +22,39 @@ impl Sim {
     /// open orders are cancelled and every position is closed at the served
     /// oracle — the docs' settlement price is the 1 h TWAP spot oracle, a
     /// named simplification; no fee is charged (a settlement is not a trade).
+    ///
+    /// Every dex's delisted coins settle (a builder dex's `xyz:TSLA` as much
+    /// as the default dex's).
     fn settle_delisted(&self, feed: &MarketFeed) -> Result<()> {
-        let Some(meta) = feed.meta() else {
-            return Ok(());
-        };
-        for coin in feed.markets.clone() {
-            let delisted = meta
-                .asset(&coin)
-                .and_then(|a| a.is_delisted)
-                .unwrap_or(false);
-            if !delisted {
-                continue;
-            }
+        for coin in feed.delisted_coins() {
             let Some(oracle) = feed.oracle(&coin) else {
                 continue;
             };
+            // The meta lists every delisted coin of its dex; the lookup only
+            // fails if the registry changed under us (skip the coin).
+            let Some(meta) = feed.meta_for_coin(&coin) else {
+                continue;
+            };
+            if !self.has_market_state(&coin)? {
+                continue;
+            }
             self.cancel_market_orders(&coin)?;
             self.settle_market_positions(feed, &coin, oracle, &meta)?;
         }
         Ok(())
+    }
+
+    /// Whether any resting order or account position references `coin`: a
+    /// delisted coin nobody touches costs the tick one lookup, not a state
+    /// copy per coin (a venue lists hundreds of delisted coins).
+    fn has_market_state(&self, coin: &str) -> Result<bool> {
+        self.with_state(|st| {
+            Ok(st.resting.values().any(|r| r.coin == coin)
+                || st
+                    .accounts
+                    .values()
+                    .any(|a| a.positions.get(coin).is_some_and(|p| !p.szi.is_zero())))
+        })
     }
 
     /// The delisting's first clause: "open orders are cancelled".
@@ -88,9 +103,21 @@ impl Sim {
                 oracle,
                 position.leverage_value.max(1),
             );
-            self.with_account_now(address, feed, |account| {
+            let effect = self.with_account_now(address, feed, |account| {
                 account::apply_fill(account, &facts, Some(meta))
             })?;
+            self.record_fill(
+                address,
+                &FillRecord {
+                    liquidation: None,
+                    facts: &facts,
+                    effect,
+                    oid: 0,
+                    cloid: None,
+                    liquidity: Liquidity::Taker,
+                    fee_token: &feed.fee_token_of_coin(coin),
+                },
+            )?;
             tracing::info!(account = %address, coin = %coin, %size, %oracle, "delisted position settled at the oracle");
         }
         Ok(())
@@ -100,7 +127,7 @@ impl Sim {
     /// account-scoped read: accrue funding to now, settle delistings, run the
     /// resting book's passes, check every account against its maintenance
     /// requirement (the waterfall), record the marks and persist if anything
-    /// moved — so daloc's set-and-read tests see live liquidation behavior
+    /// moved — so the consumer's set-and-read tests see live liquidation behavior
     /// without ever calling `advance` (funding steps at the hour). A warming
     /// market plane (no meta yet) is a no-op, not a fault storm.
     pub fn evaluate(&self, feed: &MarketFeed) -> Result<Vec<Liquidation>> {
@@ -121,7 +148,7 @@ impl Sim {
     /// armed triggers whose mark crossed execute, and resting orders the live
     /// book has crossed fill at their own price (they are the maker; the live
     /// levels they take are consumed — the impact lane).
-    fn run_resting(&self, feed: &MarketFeed, now_ms: u64) -> Result<()> {
+    pub(crate) fn run_resting(&self, feed: &MarketFeed, now_ms: u64) -> Result<()> {
         self.fire_scheduled_cancels(now_ms)?;
         self.fire_triggers(feed)?;
         self.passive_fills(feed, now_ms)
@@ -187,12 +214,7 @@ impl Sim {
             if !fires {
                 continue;
             }
-            let _ = self.cancel(
-                r.account,
-                &r.coin,
-                r.oid,
-                crate::sim::order::CancelSpeed::Normal,
-            );
+            let _ = self.mark_triggered(r.account, &r.coin, r.oid);
             let order = crate::sim::order::Order {
                 coin: r.coin.clone(),
                 is_buy: r.side.is_buy(),
@@ -203,7 +225,7 @@ impl Sim {
                 cloid: r.cloid,
                 trigger: None,
             };
-            match self.place(feed, r.account, &order) {
+            match self.place_with_builder(feed, r.account, &order, r.builder) {
                 Ok(placed) => {
                     self.metrics
                         .triggers_fired_total
@@ -219,7 +241,15 @@ impl Sim {
     }
 
     /// (c) Passive fills: a resting order the live book has crossed fills at
-    /// its own price (the maker side), consuming the crossed live levels.
+    /// its own price (the maker side). The maker *provides* the liquidity, so
+    /// it consumes no live level: the fill's book effect is the resting
+    /// order's remaining size shrinking, and that size is part of the served
+    /// book (`with_resting` — the venue's `l2Book` shows every participant's
+    /// resting orders). The old consumption here was a display proxy from
+    /// when the sim's resting book was invisible: eating a live level "showed"
+    /// the fill. With the maker's order displayed, that proxy double-counted
+    /// (−2·take of displayed liquidity for one trade) and destroyed liquidity
+    /// nobody took.
     fn passive_fills(&self, feed: &MarketFeed, now_ms: u64) -> Result<()> {
         for r in self.resting_orders(None)? {
             if r.trigger.is_some() {
@@ -239,8 +269,44 @@ impl Sim {
             if !crossed {
                 continue;
             }
-            let take = r.sz.min(best.sz);
+            // The queue ahead on the maker's **own** side: a displayed level at
+            // its price was there before it rested, so the flow that reaches
+            // that price must consume it first (measured 2026-11-22: a maker
+            // behind a 0.9755 ask filled from a 0.1 taker buy while the level
+            // stayed untouched). The crossing size is the opposite touch's
+            // size; only the part above the queue ahead can reach the maker.
+            // `book_index` is the side a taker of the maker's side consumes
+            // (a buy maker consumes the asks); the queue ahead is on the maker's
+            // **own** side.
+            let own = 1 - r.side.book_index();
+            let ahead = book.levels[own]
+                .iter()
+                .filter(|level| level.px == r.px)
+                .map(|level| level.sz)
+                .max()
+                .unwrap_or(Decimal::ZERO);
+            let reachable = best.sz - ahead;
+            let take = r.sz.min(reachable.max(Decimal::ZERO));
             if take <= Decimal::ZERO {
+                continue;
+            }
+            // A reduce-only maker can only ever fill against the position it
+            // names: the size is capped to it, and an order whose position is
+            // gone (closed while it rested) or flipped is canceled — the
+            // venue does not keep an order that can never reduce anything.
+            let Some(take) = self.reduce_only_take(&r, take)? else {
+                continue;
+            };
+            // A spot resting order reserves tokens, not margin: the hold *is*
+            // the cover, so no perp re-margin runs and the fill moves the spot
+            // ledger. (Before this branch the perp re-margin looked the pair up
+            // in the perp meta and refused every spot cross — a per-second WARN
+            // and a maker that could never be filled by the live book, measured
+            // 2026-11-21.)
+            if feed.spot_pair(&r.coin).is_some() {
+                if let Err(e) = self.passive_spot_fill(&r, take, feed) {
+                    tracing::warn!(account = %r.account, coin = %r.coin, oid = r.oid, error = %e, "passive spot fill refused");
+                }
                 continue;
             }
             // The same re-margin rule as the taker path: a maker that cannot
@@ -249,10 +315,106 @@ impl Sim {
                 tracing::warn!(account = %r.account, oid = r.oid, error = %e, "passive re-margin check failed");
                 continue;
             }
-            if let Err(e) = self.passive_fill(&r, take, best.px, feed) {
+            if let Err(e) = self.passive_fill(&r, take, feed) {
                 tracing::warn!(account = %r.account, coin = %r.coin, oid = r.oid, error = %e, "passive fill refused");
             }
         }
+        Ok(())
+    }
+
+    /// A reduce-only maker's fill size against its own position: capped to
+    /// the position it names, or `None` (the order canceled) when that
+    /// position is gone or flipped — never a per-tick refusal of an order
+    /// that can never reduce anything.
+    fn reduce_only_take(
+        &self,
+        r: &crate::sim::order::RestingOrder,
+        take: Decimal,
+    ) -> Result<Option<Decimal>> {
+        if r.reduce != crate::sim::order::Reduce::Only {
+            return Ok(Some(take));
+        }
+        let held = self.position_szi(r.account, &r.coin)?;
+        if crate::sim::account::same_direction(held, r.side.sign() * r.sz) {
+            let _ = self.cancel(
+                r.account,
+                &r.coin,
+                r.oid,
+                crate::sim::order::CancelSpeed::Normal,
+            );
+            return Ok(None);
+        }
+        Ok(Some(take.min(held.abs())))
+    }
+
+    /// One spot passive fill: the maker's token legs settle against the
+    /// order's own hold (a buy spends reserved quote and receives the base net
+    /// of the maker fee; a sell the reverse) and the resting size shrinks. No
+    /// live-level consumption — the maker provides the liquidity (see
+    /// `passive_fills`). Mirrors the perp path's maker economics — the same
+    /// ledger record — with tokens instead of a position.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one spot maker settlement: tokens, ledger, level, shrink — read top to bottom"
+    )]
+    fn passive_spot_fill(
+        &self,
+        r: &crate::sim::order::RestingOrder,
+        take: Decimal,
+        feed: &MarketFeed,
+    ) -> Result<()> {
+        let pair = feed.spot_pair(&r.coin).ok_or(Error::Warming)?;
+        let base = feed.spot_token(pair.tokens[0]).ok_or(Error::Warming)?;
+        let quote = feed.spot_token(pair.tokens[1]).ok_or(Error::Warming)?;
+        let notional = account::mul(take, r.px, "spot maker notional")?;
+        let fee = account::mul(notional, Self::spot_maker_fee(), "spot maker fee")?;
+        let fee_recorded = account::spot_fee_in_received(fee, r.px, r.side)?;
+        let builder = r.builder.map(|b| b.charge(notional)).transpose()?;
+        let effect = self.with_account_now(r.account, feed, |account| {
+            account::settle_spot_maker(
+                account,
+                r.side,
+                r.spot_hold,
+                r.px,
+                notional,
+                take,
+                fee,
+                crate::sim::TokenRef { index: base.index, coin: &base.name },
+                crate::sim::TokenRef { index: quote.index, coin: &quote.name },
+            )
+        })?;
+        let facts = account::FillFacts {
+            coin: r.coin.clone(),
+            side: r.side,
+            size: take,
+            px: r.px,
+            leverage: 1,
+            mode: crate::wire::LeverageType::Cross,
+            reduce: r.reduce,
+            fee: fee_recorded,
+            builder,
+        };
+        self.record_fill(
+            r.account,
+            &FillRecord {
+                liquidation: None,
+                facts: &facts,
+                effect,
+                oid: r.oid,
+                cloid: r.cloid,
+                liquidity: Liquidity::Maker,
+                fee_token: if r.side == crate::sim::order::Side::Buy {
+                    &base.name
+                } else {
+                    &quote.name
+                },
+            },
+        )?;
+        self.credit_builder(builder, crate::feed::dex::dex_of_coin(&r.coin))?;
+        self.fill_resting_pub(r.oid, take, r.px)?;
+        self.metrics.orders_filled_total.fetch_add(1, Ordering::Relaxed);
+        self.metrics.fees_charged_total.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(account = %r.account, coin = %r.coin, oid = r.oid, sz = %take, px = %r.px, "resting spot order filled passively");
         Ok(())
     }
 
@@ -268,34 +430,49 @@ impl Sim {
     }
 
     /// One passive fill: the maker's account update (their price, the maker
-    /// fee) plus the live level's consumption and the resting size's reduce.
+    /// fee) plus the resting size's reduce. No live-level consumption — the
+    /// maker provides the liquidity (see `passive_fills`).
     fn passive_fill(
         &self,
         r: &crate::sim::order::RestingOrder,
         take: Decimal,
-        level_px: Decimal,
         feed: &MarketFeed,
     ) -> Result<()> {
-        let leverage = self.leverage_for(r.account, &r.coin, feed.meta().as_ref())?;
+        let meta = feed.meta_for_lookup(&r.coin);
+        let setting = self.leverage_setting_for(r.account, &r.coin, meta.as_ref())?;
         let notional = crate::sim::account::mul(take, r.px, "maker notional")?;
         let facts = crate::sim::account::FillFacts {
             coin: r.coin.clone(),
             side: r.side,
             size: take,
             px: r.px,
-            leverage,
+            leverage: setting.leverage,
+            mode: setting.mode,
             reduce: r.reduce,
-            fee: crate::sim::account::mul(notional, crate::sim::order::maker_fee(), "maker fee")?,
+            fee: crate::sim::account::mul(
+                notional,
+                crate::sim::order::maker_fee()
+                    * crate::sim::order::dex_fee_multiplier(meta.as_ref(), &r.coin),
+                "maker fee",
+            )?,
+            builder: r.builder.map(|b| b.charge(notional)).transpose()?,
         };
-        self.with_account_now(r.account, feed, |account| {
-            crate::sim::account::apply_fill(account, &facts, feed.meta().as_ref())
+        let effect = self.with_account_now(r.account, feed, |account| {
+            crate::sim::account::apply_fill(account, &facts, meta.as_ref())
         })?;
-        feed.consume(crate::feed::Consumption {
-            coin: r.coin.clone(),
-            side: r.side.book_index() as u8,
-            price: level_px,
-            size: take,
-        })?;
+        self.credit_builder(facts.builder, crate::feed::dex::dex_of_coin(&r.coin))?;
+        self.record_fill(
+            r.account,
+            &FillRecord {
+                liquidation: None,
+                facts: &facts,
+                effect,
+                oid: r.oid,
+                cloid: r.cloid,
+                liquidity: Liquidity::Maker,
+                fee_token: &feed.fee_token_of_coin(&r.coin),
+            },
+        )?;
         self.fill_resting_pub(r.oid, take, r.px)?;
         tracing::info!(account = %r.account, coin = %r.coin, oid = r.oid, sz = %take, px = %r.px, "resting order filled passively");
         Ok(())
@@ -323,7 +500,9 @@ impl Sim {
     /// Record the marks the ADL step reads as "the previous mark".
     pub(super) fn record_marks(&self, feed: &MarketFeed) -> Result<()> {
         self.with_state(|st| {
-            for coin in feed.markets.clone() {
+            // Every dex's coins: a builder dex's ADL close prices from the
+            // same previous mark.
+            for coin in feed.all_coins() {
                 if let Some(mark) = feed.mark(&coin) {
                     st.prev_marks.insert(coin, mark);
                 }

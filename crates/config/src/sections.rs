@@ -40,13 +40,11 @@ pub enum RelayerMode {
 pub struct CctpSection {
     /// Bridge state root (`cctp.json`: watched messages + lifecycle).
     pub state_dir: PathBuf,
-    /// The legacy two-chain spelling: T's RPC (Ethereum, CCTP domain 0).
-    /// Absent when `[[services.cctp_bridge.chains]]` carries the topology.
-    #[serde(default)]
-    pub t_url: Option<String>,
-    /// The legacy two-chain spelling: V's RPC (HyperEVM, CCTP domain 19).
-    #[serde(default)]
-    pub v_url: Option<String>,
+    /// The legacy two-chain spelling: T's RPC (Ethereum, CCTP domain 0) and
+    /// V's RPC (HyperEVM, CCTP domain 19). Absent when
+    /// `[[services.cctp_bridge.chains]]` carries the topology.
+    #[serde(flatten)]
+    pub legacy: CctpLegacy,
     /// The composable topology: one entry per chain the bridge speaks to.
     /// Empty falls back to the legacy `t_url`/`v_url` pair.
     #[serde(default)]
@@ -56,21 +54,14 @@ pub struct CctpSection {
     /// directions (the old per-chain watcher behaviour).
     #[serde(default)]
     pub lanes: Vec<CctpLane>,
-    /// The daloc-facing Iris API (8095).
-    pub iris: HttpSection,
+    /// The client-facing Iris API (8095) and the fast-burn allowance it serves.
+    #[serde(flatten)]
+    pub iris: CctpIris,
     /// The bridge's control API (8096).
     pub control: HttpSection,
-    /// The relay wallet's 32-byte hex key: signs `receiveMessage` and the
-    /// control transfers, and pays gas on both chains. A `${VAR}` reference
-    /// keeps the secret out of the file; never a path.
-    pub relay_key: String,
-    /// The devnet attester's deterministic seed (a 32-byte hex key is used
-    /// verbatim; any other string is hashed, §15.3).
-    pub attester_seed: String,
-    /// The Iris fast-burn allowance served for a configured source domain
-    /// (USDC). Circle's live service publishes a rolling figure; a deployment
-    /// pins its own (the default is the measured 2026-10-31 value).
-    pub fast_burn_allowance: f64,
+    /// The relay wallet's key and the devnet attester's seed.
+    #[serde(flatten)]
+    pub signer: CctpSigner,
     /// One watcher pass per interval.
     pub poll_interval_ms: u64,
     /// The JSON-RPC request budget for the bridge's chain clients.
@@ -100,13 +91,62 @@ pub struct CctpSection {
     /// `POST /control/relay` (`manual`) — the deterministic mode for
     /// expiry/reattest tests.
     pub relayer: RelayerMode,
-    /// Gas alerts (daloc's defaults: 0.1 ETH low / 0.01 ETH critical, wei).
-    pub balance_low_wei: U256,
-    pub balance_critical_wei: U256,
+    /// Gas alerts (the deployment defaults: 0.1 ETH low / 0.01 ETH critical, wei).
+    #[serde(flatten)]
+    pub gas: CctpGas,
     /// First block the watcher scans on T / V. Absent = 0 (genesis: correct
     /// but thousands of chunked calls on a deep fork — pin the deployment
     /// block). The composable form puts the start block on each chain.
+    #[serde(flatten)]
+    pub start: CctpStart,
+}
+
+/// The legacy two-chain spelling of the bridge's endpoints.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
+pub struct CctpLegacy {
+    #[serde(default)]
+    pub t_url: Option<String>,
+    #[serde(default)]
+    pub v_url: Option<String>,
+}
+
+/// The Iris plane: its HTTP section and the fast-burn allowance.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct CctpIris {
+    /// The client-facing Iris API (8095).
+    pub iris: HttpSection,
+    /// The Iris fast-burn allowance served for a configured source domain
+    /// (USDC). Circle's live service publishes a rolling figure; a deployment
+    /// pins its own (the default is the measured 2026-10-31 value).
+    pub fast_burn_allowance: f64,
+}
+
+/// The bridge's signing facts: the relay wallet's key and the devnet
+/// attester's seed.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CctpSigner {
+    /// The relay wallet's 32-byte hex key: signs `receiveMessage` and the
+    /// control transfers, and pays gas on both chains. A `${VAR}` reference
+    /// keeps the secret out of the file; never a path.
+    pub relay_key: String,
+    /// The devnet attester's deterministic seed (a 32-byte hex key is used
+    /// verbatim; any other string is hashed, §15.3).
+    pub attester_seed: String,
+}
+
+/// The relay key's gas-alert thresholds (wei).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CctpGas {
+    pub balance_low_wei: U256,
+    pub balance_critical_wei: U256,
+}
+
+/// The legacy first-block pins for T and V.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
+pub struct CctpStart {
+    #[serde(default)]
     pub t_start_block: Option<u64>,
+    #[serde(default)]
     pub v_start_block: Option<u64>,
 }
 
@@ -189,6 +229,14 @@ pub struct VenueSimSection {
     /// the generic mirror; a project specialization supplies its set.
     #[serde(default)]
     pub markets: Vec<String>,
+    /// The mirrored **spot** pairs (`PURR/USDC`, `@1`, ...): the pairs whose
+    /// books are kept warm and whose marks gate readiness, as `markets` is for
+    /// perps. It is not the list of what can be traded or what `spotMeta`
+    /// serves: every pair the venue lists is both (its book is read on demand,
+    /// its orders use asset id `10000 + pair.index`). Empty = no spot book is
+    /// kept warm.
+    #[serde(default)]
+    pub spot_markets: Vec<String>,
     /// REST cache cadence (WS pushes are the primary freshness source; the
     /// budget meter gates this poller).
     pub poll_interval_ms: u64,
@@ -203,7 +251,7 @@ pub struct VenueSimSection {
     pub rpc_timeout_secs: u64,
     /// HTTP timeout for the engine's admin call (`/admin/epoch`).
     pub admin_timeout_secs: u64,
-    /// The daloc-facing info API (8090).
+    /// The client-facing info API (8090).
     pub info: HttpSection,
     /// The control API (8091).
     pub control: HttpSection,
@@ -214,6 +262,60 @@ pub struct VenueSimSection {
     /// Core↔EVM boundary (system-address transfers, CoreWriter actions).
     /// Absent disables the bridge (the sim still serves reads).
     pub anvil_url: Option<String>,
+    /// The on-chain print sync: keep each mirrored spot feed's answer in step
+    /// with this sim's own oracle, inside the consuming indexer's two
+    /// ingestion bounds (a single round may not diverge >1500 bps from the
+    /// venue oracle nor move >2000 bps from the previous served answer).
+    /// Absent disables the sync (the prints then hold their seeded value while
+    /// the sim walks — the measured 2026-11-21 drift).
+    #[serde(default)]
+    pub print_sync: Option<PrintSyncSection>,
+    /// The scenario table (`config/scenario.toml`, mounted): the chain-999
+    /// pools, the venue market each is held to, and the arbitrageur that
+    /// keeps them there. Absent = no arbitrageur and no pool route on the
+    /// control API (a simulator run without a devnet chain's pools).
+    #[serde(default)]
+    pub scenario_file: Option<PathBuf>,
+}
+
+/// `[services.venue_sim.print_sync]`: the mirror's on-chain print follow.
+///
+/// A venue-sim mirror seeds each `MirrorPriceFeed` once at deploy; only a
+/// scenario moves it. A long-running sim walks its own oracle, so the seeded
+/// print drifts out of the consumer's ingestion bound and the asset becomes
+/// unpricable (measured: xSOXL at 29 % divergence, refused every round).
+/// This loop reads the sim's `oracle_px`, reads the feed's current answer, and
+/// steps the print toward the oracle — clamped, with a deadband, through the
+/// same journaled control the admin route uses.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PrintSyncSection {
+    /// One pass per interval.
+    pub interval_ms: u64,
+    /// Do not write while the drift is at or below this (keeps a quiet feed quiet).
+    pub deadband_bps: u16,
+    /// The largest single write, as bps of the current answer. Must stay under
+    /// the consumer's 2000 bps single-round bound with margin.
+    pub max_step_bps: u16,
+    /// Restate an unmoved print once its round is this old, while the sim's
+    /// oracle for the coin is live: the deadband is the feed's deviation
+    /// threshold, this is its heartbeat, and with both the loop is the feed's
+    /// only writer. Absent = no heartbeat (a quiet print ages).
+    #[serde(default)]
+    pub heartbeat_secs: Option<u64>,
+    /// The feeds to follow: the sim coin and the mirror aggregator address.
+    pub feeds: Vec<PrintSyncFeed>,
+}
+
+/// One followed feed: `coin` is the sim's market (`xyz:SOXL`), `feed` the
+/// mirror aggregator whose answer is kept in step with it.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PrintSyncFeed {
+    pub coin: String,
+    /// `0x`-prefixed 20-byte address; parsed by the consumer (the config crate
+    /// stays address-crate-free so every profile reads this section).
+    pub feed: String,
 }
 
 /// `[services.engine]`: the mirror engine — one section for both profiles.
@@ -234,7 +336,7 @@ pub struct EngineSection {
     /// constant.
     pub drift_rotate_bytes: u64,
     pub anvil: EngineAnvil,
-    pub reth: EngineReth,
+    pub source: EngineSource,
     pub loops: LoopsSection,
     pub verifier: VerifierSection,
     pub source_sync: SourceSyncSection,
@@ -244,8 +346,18 @@ pub struct EngineSection {
     /// Optional: the feed bridge (absent = the devnet's own price writers own
     /// the mocks, the pre-mirror arrangement).
     pub feed_bridge: Option<FeedBridgeSection>,
+    /// How often an engine restates a feed's scripted answer while a scenario
+    /// holds it (`/admin/feed/override`): the scripted round's own heartbeat,
+    /// one number for both engines, inside every consumer's staleness bound.
+    pub scripted_feed_heartbeat_secs: u64,
+    /// The venue profile's mirrored oracle words, named: the feeds
+    /// `/admin/feed` lists beside the simulator's prints. Empty = none.
+    #[serde(default)]
+    pub oracle_words: Vec<OracleWord>,
+    /// The `fork-source` forwarder the instance's anvil forks through.
+    pub fork_source: ForkSourceSection,
     /// Canonical addresses the devnet's fixture deploy replaces via
-    /// `anvil_setCode` (daloc's mock tokens and seeded aTokens): whole-account
+    /// `anvil_setCode` (the consumer's mock tokens and seeded aTokens): whole-account
     /// owned, so the parent diffs never clobber them. The list is
     /// exactly what the deploy mutates — only watched addresses can be
     /// clobbered, and these are the watched ones it replaces.
@@ -257,31 +369,57 @@ pub struct EngineSection {
     pub closures: ClosuresSection,
 }
 
-/// `[services.engine.feed_bridge]`: live parent-chain feed answers →
-/// `updateAnswer` on the devnet's mock aggregators.
+/// `[services.engine.fork_source]`: the forwarder between an anvil and its
+/// fork source (the engine binary's `fork-source` subcommand, its own
+/// Deployment). anvil waits `--timeout` for a fork request and never retries
+/// a timeout, so one request the source does not answer becomes an internal
+/// error in whoever touched a cold address — and the node serves nothing
+/// while it waits. The forwarder gives each request several bounded attempts
+/// and fails over between the instance's fork sources.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ForkSourceSection {
+    pub addr: String,
+    pub port: u16,
+    /// The attempts one point read gets (a balance, a nonce, code, a storage
+    /// word, a proof, a block or receipt by id), as per-attempt budgets in
+    /// milliseconds. Each attempt after the first goes to the next source.
+    pub point_read_timeouts_ms: Vec<u64>,
+    /// The same for every other request (a log range, a trace, a batch):
+    /// they can be slow and right, so their attempts are fewer and longer.
+    pub other_timeouts_ms: Vec<u64>,
+}
+
+/// One named oracle word of a RedStone multi-feed adapter: the packed
+/// `(value, blockTimestamp, dataTimestamp)` word the follow mirrors from the
+/// source through a fixed closure, and the `/admin/feed` routes script by
+/// name. `feed` is the aggregator address a consumer reads the word through.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct OracleWord {
+    pub name: String,
+    pub adapter: Address,
+    pub slot: U256,
+    pub feed: Address,
+}
+
+/// `[services.engine.feed_bridge]`: the parent chain's feed rounds → the
+/// devnet's mirror aggregators. The bridge installs its targets and writes
+/// them silently, so the section names no writer account and no confirmation
+/// window: there is no transaction to sign or to wait for.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FeedBridgeSection {
-    /// Poll cadence for the source aggregators.
+    /// The reconciliation cadence (the primary cadence is the applied block).
     pub poll_interval_ms: u64,
-    /// How long a published answer may stay unconfirmed before the bridge
-    /// re-publishes it (the outcome-unknown reconciliation: an anvil pool is
-    /// not durable and a same-nonce sender can displace ours — measured: a
-    /// deploy sharing the writer account wedged a feed in `pending` forever).
-    /// The deployment declares the window: it must exceed the parent block
-    /// cadence and the pool wait, and the re-send is idempotent.
-    pub confirm_window_ms: u64,
-    /// The account that submits `updateAnswer` on T (auto-impersonate makes
-    /// any address usable; the mock's own access control decides who may).
-    /// Give it a *dedicated* account: sharing one with a concurrent sender
-    /// (e.g. daloc's deployer, which is anvil account 0) races nonces.
-    pub writer: Address,
-    /// The feeds to bridge (one row per mock aggregator).
+    /// The feeds to bridge (one row per mirror aggregator).
     pub feeds: Vec<FeedSection>,
 }
 
-/// One bridged feed: the parent chain's aggregator is the source, the
-/// devnet's mock aggregator the write target.
+/// One bridged feed: the parent chain's aggregator is the source; the target
+/// is the devnet address the bridge installs the mirror aggregator at (the
+/// canonical aggregator address, listed in `fixture_addresses` so the parent's
+/// diffs never write into it).
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct FeedSection {
@@ -303,7 +441,11 @@ pub struct EngineAnvil {
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-pub struct EngineReth {
+/// `[services.engine.source]`: the follow source's request budget. The name
+/// is the plane, not a client brand: the section is read by both profiles and
+/// the mainnet's local node and the venue's public pool are interchangeable
+/// implementations of the same source plane.
+pub struct EngineSource {
     pub request_timeout_secs: u64,
 }
 

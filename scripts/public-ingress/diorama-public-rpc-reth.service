@@ -1,0 +1,11 @@
+[Unit]
+Description=Public method-allowlist RPC for the chain-1 source the mirror forks from (127.0.0.1:31557 -> the mainnet specialization's [endpoints.evm] http)
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 -I %h/workshop/daloc/Diorama/scripts/public-rpc-guard.py --listen 127.0.0.1:31557 --upstream-spec %h/workshop/daloc/Diorama/config/instances/diorama-mainnet/specialization.toml --allow-chain-id 1
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

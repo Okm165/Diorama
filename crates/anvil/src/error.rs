@@ -58,20 +58,26 @@ pub enum Error {
     /// hand-built client cannot smuggle a non-HTTP scheme into an HTTP pool
     /// (or a non-WS scheme into the venue's websocket pool).
     #[error("{endpoint:?} is not a valid endpoint for this transport")]
-    InvalidEndpoint { endpoint: String },
+    InvalidEndpoint { endpoint: crate::EndpointLabel },
 
     /// One endpoint attribute is unusable (a zero weight would make weighted
     /// admission undefined; a zero log-range cap would make every chunk
     /// empty). Refused at pool construction, where the config's typo is
     /// still attributable to one URL.
     #[error("{endpoint}: invalid endpoint attribute: {detail}")]
-    InvalidEndpointAttribute { endpoint: String, detail: String },
+    InvalidEndpointAttribute {
+        endpoint: crate::EndpointLabel,
+        detail: String,
+    },
 
     /// The same URL was declared twice with different attributes. Keeping
     /// the first silently would make the deployment's actual chain/weight
     /// depend on list order; the config is ambiguous, so the pool refuses it.
     #[error("{endpoint}: duplicate URL with conflicting attributes: {detail}")]
-    ConflictingEndpointAttributes { endpoint: String, detail: String },
+    ConflictingEndpointAttributes {
+        endpoint: crate::EndpointLabel,
+        detail: String,
+    },
 
     /// An `eth_getLogs` range exceeds the endpoint's declared cap. The client
     /// refuses it locally instead of forwarding a request the provider will
@@ -94,7 +100,7 @@ pub enum Error {
     /// the boot assert names it and refuses the pool.
     #[error("{endpoint} is chain {got}, expected {want}")]
     WrongChain {
-        endpoint: String,
+        endpoint: crate::EndpointLabel,
         got: u64,
         want: u64,
     },
@@ -104,7 +110,7 @@ pub enum Error {
     /// caller sees this only when every round is exhausted.
     #[error("{endpoint}: {method}: endpoint fault: {detail}")]
     EndpointFault {
-        endpoint: String,
+        endpoint: crate::EndpointLabel,
         method: String,
         detail: String,
     },
@@ -134,7 +140,7 @@ pub enum Error {
 
     #[error("{endpoint}: {method}: transport")]
     Transport {
-        endpoint: String,
+        endpoint: crate::EndpointLabel,
         method: String,
         #[source]
         source: reqwest::Error,
@@ -157,7 +163,7 @@ pub enum Error {
     /// protocol. A JSON-RPC error on a non-2xx status is [`Error::Rpc`].
     #[error("{endpoint}: {method}: HTTP {status}: {body}")]
     Status {
-        endpoint: String,
+        endpoint: crate::EndpointLabel,
         method: String,
         status: u16,
         body: String,
@@ -170,14 +176,14 @@ pub enum Error {
     /// and `data` verbatim.
     #[error("{endpoint}: {method}: {payload}")]
     Rpc {
-        endpoint: String,
+        endpoint: crate::EndpointLabel,
         method: String,
         payload: RpcError,
     },
 
     #[error("{endpoint}: {method}: decoding the answer")]
     Decode {
-        endpoint: String,
+        endpoint: crate::EndpointLabel,
         method: String,
         #[source]
         source: serde_json::Error,
@@ -207,7 +213,7 @@ pub enum Error {
     /// correlation can be reconstructed from the error alone.
     #[error("{endpoint}: batch response did not parse (request was {request})")]
     BatchDecode {
-        endpoint: String,
+        endpoint: crate::EndpointLabel,
         request: String,
         #[source]
         source: serde_json::Error,
@@ -220,7 +226,27 @@ pub enum Error {
 
     /// The node does not have the block: a fact the caller gates on, named.
     #[error("{endpoint}: block {n} is not available")]
-    BlockMissing { endpoint: String, n: u64 },
+    BlockMissing {
+        endpoint: crate::EndpointLabel,
+        n: u64,
+    },
+
+    /// A submitted write mined and REVERTED (receipt status 0x0).
+    /// `eth_sendTransaction` answering a hash proves admission, not
+    /// execution: the receipt's status is the only on-chain verdict, and a
+    /// revert that is read as success turns the caller's retry policy into
+    /// an infinite silent loop (measured 2026-11-12: the feed bridge
+    /// re-published every round for hours with `last_error: null` because
+    /// its `updateAnswer` reverted each time and the hash was taken as the
+    /// answer).
+    #[error("{tx}: the write mined as a revert")]
+    WriteReverted { tx: String },
+
+    /// A submitted write never mined inside the wait bound: the pool
+    /// displaced it (a same-nonce sender), or the node stalled. The caller
+    /// may retry; the state it assumed is not on chain.
+    #[error("{tx}: the write did not mine within {timeout_ms} ms")]
+    WriteUnmined { tx: String, timeout_ms: u64 },
 }
 
 impl Error {
@@ -239,6 +265,19 @@ impl Error {
         matches!(self, Error::Rpc { payload, .. } if payload.code == -32008)
     }
 
+    /// A **transient server-side execution timeout** (measured live: the
+    /// public HyperEVM RPC answers `-32000 execution aborted (timeout = 5s)`
+    /// under load). It is not the method's answer: another endpoint may serve
+    /// the same request, and the same endpoint may serve a narrower
+    /// `eth_getLogs` range. The pool fails over on it; the composer halves the
+    /// range. A deterministic `-32000` (a revert, an unsupported block) is
+    /// deliberately not matched.
+    pub fn is_execution_timeout(&self) -> bool {
+        matches!(self, Error::Rpc { payload, .. }
+            if payload.code == -32000
+                && payload.message.to_ascii_lowercase().contains("timeout"))
+    }
+
     /// Anvil's history-pruned refusals — two measured shapes for the same
     /// `--prune-history` window: a `debug_traceTransaction` answers `-32000`
     /// "historical state needed to replay block N is not available", while a
@@ -246,11 +285,30 @@ impl Error {
     /// block height is H but requested was R". A block older than the window
     /// can never be replayed: the caller names it and moves on, never retries.
     pub fn is_history_unavailable(&self) -> bool {
-        matches!(self, Error::Rpc { payload, .. }
-            if (payload.code == -32000
-                && payload.message.contains("historical state needed to replay"))
-                || (payload.code == -32602
-                    && payload.message.contains("BlockOutOfRangeError")))
+        match self {
+            Error::Rpc { payload, .. } => {
+                (payload.code == -32000
+                    && payload
+                        .message
+                        .contains("historical state needed to replay"))
+                    || (payload.code == -32602 && payload.message.contains("BlockOutOfRangeError"))
+            }
+            // The pool classifies a capability refusal ("this endpoint cannot
+            // serve that block") as an endpoint fault and fails over — but a
+            // single-endpoint client (the devnet target the shadow scan
+            // traces on) has nowhere to fail over, so the scan would see a
+            // fault that is neither presence nor absence and retry forever.
+            // Measured 2026-11-12: anvil-t's `--prune-history 32` answered a
+            // re-fork recovery scan exactly this way and the mirror froze.
+            // The body is the answer; the endpoint-name wrapper is not.
+            Error::EndpointFault { detail, .. } => {
+                detail.contains("historical state")
+                    || detail.contains("pruned history")
+                    || detail.contains("missing trie node")
+                    || detail.contains("BlockOutOfRangeError")
+            }
+            _ => false,
+        }
     }
 
     /// The node does not have the requested block yet: its head moved past the
@@ -260,6 +318,9 @@ impl Error {
     pub fn is_block_unavailable(&self) -> bool {
         match self {
             Error::BlockMissing { .. } => true,
+            // A write that did not land is a wait-and-retry, never a pass
+            // failure the caller should escalate.
+            Error::WriteUnmined { .. } => true,
             Error::Rpc { payload, .. } => {
                 (payload.code == -32001
                     && (payload.message.contains("block not found")
@@ -306,7 +367,9 @@ impl Error {
             | Error::EndpointsExhausted { .. }
             | Error::PoolCooling { .. }
             | Error::PooledWrite
-            | Error::LogRangeTooWide { .. } => "<local>",
+            | Error::LogRangeTooWide { .. }
+            | Error::WriteReverted { .. }
+            | Error::WriteUnmined { .. } => "<local>",
             Error::NotReady { what, .. } => what,
             Error::Transport { endpoint, .. }
             | Error::EndpointFault { endpoint, .. }
@@ -314,7 +377,7 @@ impl Error {
             | Error::Rpc { endpoint, .. }
             | Error::Decode { endpoint, .. }
             | Error::BatchDecode { endpoint, .. }
-            | Error::BlockMissing { endpoint, .. } => endpoint,
+            | Error::BlockMissing { endpoint, .. } => endpoint.as_str(),
         }
     }
 }
@@ -395,6 +458,22 @@ mod tests {
         )
         .is_history_unavailable());
         assert!(!rpc(-32000, "some other node fault").is_history_unavailable());
+        // The same answer wrapped in an endpoint fault (a single-endpoint
+        // client has no failover): the body is still the answer.
+        assert!(Error::EndpointFault {
+            endpoint: "http://anvil-t:8545".into(),
+            method: "debug_traceTransaction".into(),
+            detail: "HTTP 200: {\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32000,                     \"message\":\"historical state needed to replay block 26401441 is not \
+                     available\"}}'"
+                .into(),
+        }
+        .is_history_unavailable());
+        assert!(!Error::EndpointFault {
+            endpoint: "http://x".into(),
+            method: "debug_traceTransaction".into(),
+            detail: "HTTP 200: {\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32000,                     \"message\":\"revert: nope\"}}".into(),
+        }
+        .is_history_unavailable());
     }
 
     /// Every measured source-lag shape classifies as a wait; an unrelated
@@ -417,6 +496,28 @@ mod tests {
         assert!(
             !rpc(-32602, "invalid argument 0: hex string has odd length").is_block_unavailable()
         );
+    }
+
+    /// The public HyperEVM RPC's transient server timeout is an endpoint
+    /// fault, not the method's answer: the pool may fail over and the
+    /// composer may narrow the range. A deterministic `-32000` stays an
+    /// answer.
+    #[test]
+    fn execution_timeout_is_a_transient_fault() {
+        let rpc = |code: i64, message: &'static str| Error::Rpc {
+            endpoint: "https://rpc.hyperliquid.xyz/evm".into(),
+            method: "eth_getLogs".into(),
+            payload: RpcError {
+                code,
+                message: message.into(),
+                data: None,
+            },
+        };
+        assert!(rpc(-32000, "execution aborted (timeout = 5s)").is_execution_timeout());
+        assert!(rpc(-32000, "request timeout").is_execution_timeout());
+        assert!(!rpc(-32000, "execution reverted").is_execution_timeout());
+        assert!(!rpc(-32603, "internal error").is_execution_timeout());
+        assert!(!rpc(-32005, "rate limited").is_execution_timeout());
     }
 
     /// This error is wrapped by the engine's, which must stay under clippy's

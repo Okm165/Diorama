@@ -1,16 +1,19 @@
 # The instance unit: the file (mounted at /etc/mirror/instance.toml by every
-# pod of this instance) and its ConfigMap generator. One dir per instance -
+# pod of this instance) and its Secret generator. The specialization carries
+# per-deployment credentials, so the mount is a Secret. One dir per instance -
 # an overlay includes only its own, so neither namespace carries the other's
 # instance file. The generated name's hash suffix rolls the instance's pods
 # when the file changes.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
-configMapGenerator:
+secretGenerator:
   - name: mainnet-instance
     files:
       - instance.toml=instance.toml
-      # The DALOC project specialization (gitignored; the tracked template is
-      # `daloc.example.toml`). Both files land in the already-mounted
+      # The project specialization (gitignored; the tracked template is
+      # `specialization.example.toml`). Both files land in the already-mounted
       # `/etc/mirror` directory, so no new volume is needed.
-      - daloc.toml=daloc.toml
+      - specialization.toml=specialization.toml
+      # The tracked project base the loader merges the live file over.
+      - specialization.example.toml=specialization.example.toml

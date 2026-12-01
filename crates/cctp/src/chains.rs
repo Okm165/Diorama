@@ -37,11 +37,15 @@ impl std::fmt::Display for Domain {
 pub const DOMAIN_ETHEREUM: Domain = Domain(0);
 /// HyperEVM's CCTP domain (`MT.localDomain()` = 19 on V, measured).
 pub const DOMAIN_HYPER_EVM: Domain = Domain(19);
-/// T forks Ethereum mainnet: chain id 1 (the measured numeric pin; the
-/// official `ChainId` wraps it at the struct boundary).
-pub(crate) const CHAIN_ID_ETHEREUM: u64 = 1;
-/// V forks HyperEVM: chain id 999.
-pub(crate) const CHAIN_ID_HYPER_EVM: u64 = 999;
+/// T forks Ethereum mainnet (chain 1) and answers the mirror id 900000001 on
+/// the wire (the mirror rule, `diorama_config::mirror_chain_id`): the id the
+/// legacy pair's boot assert pins. The official `ChainId` wraps it at the
+/// struct boundary.
+pub(crate) const CHAIN_ID_ETHEREUM: u64 =
+    diorama_config::mirror_chain_id(diorama_config::CHAIN_ID_ETHEREUM);
+/// V forks HyperEVM (chain 999) and answers the mirror id 900000999.
+pub(crate) const CHAIN_ID_HYPER_EVM: u64 =
+    diorama_config::mirror_chain_id(diorama_config::CHAIN_ID_HYPER_EVM);
 
 /// `TOKEN_MESSENGER_MIN_FINALITY_THRESHOLD` (FinalityThresholds.sol): the
 /// messenger accepts the unfinalized path only at ≥ 500. The bridge's own lane
@@ -103,9 +107,12 @@ pub struct Chain {
     pub(crate) message_transmitter: Address,
     /// The chain's TokenMinterV2, when the deployment exposes one.
     pub(crate) token_minter: Option<Address>,
-    /// First block the watcher scans on this chain (0 = genesis; a deep fork
-    /// should pin the deployment block).
-    pub start_block: u64,
+    /// First block the watcher scans on this chain. `None` — the mirror
+    /// deployment's spelling — means "the chain's fork pin": the watcher clamps
+    /// to the pin without a warning, because an omitted start on a pinned chain
+    /// is a statement ("begin at the base"), not a stale number to correct.
+    /// `Some(0)` = genesis, correct but slow on a deep fork.
+    pub start_block: Option<u64>,
 }
 
 impl std::fmt::Debug for Chain {
@@ -132,7 +139,7 @@ impl Chain {
             token_messenger: TOKEN_MESSENGER_V2,
             message_transmitter: MESSAGE_TRANSMITTER_V2,
             token_minter: Some(TOKEN_MINTER_V2),
-            start_block: 0,
+            start_block: None,
         })
     }
 
@@ -148,7 +155,7 @@ impl Chain {
             token_messenger: TOKEN_MESSENGER_V2,
             message_transmitter: MESSAGE_TRANSMITTER_V2,
             token_minter: Some(TOKEN_MINTER_V2),
-            start_block: 0,
+            start_block: None,
         })
     }
 
@@ -182,7 +189,7 @@ impl Chain {
             token_messenger: chain.token_messenger,
             message_transmitter: chain.message_transmitter,
             token_minter: chain.token_minter,
-            start_block: chain.start_block.unwrap_or(0),
+            start_block: chain.start_block,
         })
     }
 
@@ -340,7 +347,7 @@ impl Chain {
     }
 
     /// A devnet stipend: write the native balance directly
-    /// (`anvil_setBalance` — the same substitution daloc's harness makes; T's
+    /// (`anvil_setBalance` — the same substitution the consumer harness makes; T's
     /// engine already runs on cheatcodes). The deployment's block producer
     /// mines nothing here; the balance is chain state, not a transaction.
     pub async fn fund_native(&self, who: Address, amount: U256) -> Result<()> {
@@ -379,8 +386,8 @@ mod tests {
     fn domains_and_addresses_are_the_measured_ones() {
         assert_eq!(DOMAIN_ETHEREUM, Domain(0));
         assert_eq!(DOMAIN_HYPER_EVM, Domain(19));
-        assert_eq!(CHAIN_ID_ETHEREUM, 1);
-        assert_eq!(CHAIN_ID_HYPER_EVM, 999);
+        assert_eq!(CHAIN_ID_ETHEREUM, 900_000_001);
+        assert_eq!(CHAIN_ID_HYPER_EVM, 900_000_999);
         assert_eq!(FINALITY_THRESHOLD_MIN, 500);
         assert_eq!(FINALITY_THRESHOLD_CONFIRMED, 1000);
         assert_eq!(FINALITY_THRESHOLD_FINALIZED, 2000);
@@ -425,7 +432,7 @@ mod tests {
                 token_messenger: TOKEN_MESSENGER_V2,
                 message_transmitter: MESSAGE_TRANSMITTER_V2,
                 token_minter: Some(TOKEN_MINTER_V2),
-                start_block: 0,
+                start_block: None,
             },
             Chain {
                 name: "hyper_evm",
@@ -437,7 +444,7 @@ mod tests {
                 token_messenger: TOKEN_MESSENGER_V2,
                 message_transmitter: MESSAGE_TRANSMITTER_V2,
                 token_minter: Some(TOKEN_MINTER_V2),
-                start_block: 0,
+                start_block: None,
             },
         ];
         assert_eq!(by_domain(&chains, Domain(0)).unwrap().name, "ethereum");

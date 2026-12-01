@@ -1,5 +1,5 @@
-//! `diorama-config`: check | get | export-env (`--section client`
-//! renders the client-facing endpoint block).
+//! `diorama-config`: check | scenario | get | export-env (`--section client`
+//! renders the consumer-facing endpoint block).
 //!
 //! The single owner of config semantics: the layered loader lives in this
 //! package's library; this binary is the scripting surface for it.
@@ -24,6 +24,12 @@ enum Cmd {
         /// Path to config/instances/<name>.toml.
         instance: PathBuf,
     },
+    /// Validate the scenario table (`config/scenario.toml`): the asset rows,
+    /// the chain-999 pools and their declared writer.
+    Scenario {
+        /// Path to config/scenario.toml.
+        table: PathBuf,
+    },
     /// Print one value by dotted path (e.g. `chains.l1.fork_offset`).
     Get {
         /// Path to config/instances/<name>.toml.
@@ -35,7 +41,7 @@ enum Cmd {
     ExportEnv {
         /// Path to config/instances/<name>.toml.
         instance: PathBuf,
-        /// Section name (known: anvil, daloc).
+        /// Section name (known: anvil, client).
         #[arg(long, alias = "for", default_value = "anvil")]
         section: String,
     },
@@ -68,6 +74,19 @@ fn run() -> Result<(), diorama_config::ConfigError> {
                 for var in unresolved {
                     println!("  ${{{var}}}");
                 }
+            }
+        }
+        Cmd::Scenario { table } => {
+            let scenario = diorama_config::ScenarioTable::load(&table)?;
+            println!("{}: ok", table.display());
+            for pool in scenario.pools() {
+                println!(
+                    "  pool {} ({}): held to the venue's {}, arbitrage {}",
+                    pool.pool,
+                    pool.asset,
+                    pool.reference,
+                    if pool.arbitrage { "on" } else { "off" }
+                );
             }
         }
         Cmd::Get { instance, path } => {

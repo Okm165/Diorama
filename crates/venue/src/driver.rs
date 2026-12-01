@@ -1,6 +1,6 @@
 //! The fork driver: V's lifecycle from boot to epoch to steady state.
 //!
-//! V is a fork-mode anvil (chain id 999). The driver's jobs:
+//! V is a fork-mode anvil of chain 999 answering its own wire id (the mirror rule's 900000999). The driver's jobs:
 //!
 //! - **boot asserts**: V answers, is the venue chain, and automine is off;
 //! - **reset detection**: the mirror bundle's detector — V's chain-instance
@@ -32,8 +32,10 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// HyperEVM's chain id on mainnet (998 on testnet). A code fact.
-const VENUE_CHAIN_ID: u64 = 999;
+/// HyperEVM's chain id on mainnet (998 on testnet): the chain V forks and the
+/// source pool must serve. A code fact. V itself answers
+/// `[chains.venue] evm_chain_id` (`Ctx::evm_chain_id`).
+const VENUE_CHAIN_ID: u64 = diorama_config::CHAIN_ID_HYPER_EVM;
 
 /// V's name in every fault it raises (one spelling; the mainnet's is
 /// `anvil-t`).
@@ -46,7 +48,10 @@ pub(crate) async fn boot(ctx: &Ctx) -> Result<()> {
     diorama_devnet::engine::boot_prefix(
         ctx,
         ANVIL,
-        VENUE_CHAIN_ID,
+        diorama_devnet::engine::ChainIds {
+            target: ctx.evm_chain_id,
+            source: VENUE_CHAIN_ID,
+        },
         Duration::from_secs(ctx.engine.boot_timeout_secs),
         "hl public api",
     )
@@ -156,7 +161,7 @@ async fn recover_from_reset(ctx: &Ctx) {
     if let Err(e) = diorama_devnet::engine::assert_chain(
         ctx,
         ANVIL,
-        VENUE_CHAIN_ID,
+        ctx.evm_chain_id,
         Duration::from_secs(ctx.engine.boot_timeout_secs),
     )
     .await
@@ -181,13 +186,13 @@ enum Pass {
 }
 
 async fn pass(ctx: &Ctx) -> Result<Pass> {
-    let head = ctx.anvil_v.block_number().await?;
+    let head = ctx.target_rpc.block_number().await?;
     ctx.venue_metrics.set(&ctx.venue_metrics.head, head);
 
     // Reset detection: the bundle's detector (the pin canary — see
     // `crate::reset`): anything but Steady runs the epoch rule.
     if !matches!(
-        ctx.mirror.reset().detect(&ctx.anvil_v).await?,
+        ctx.mirror.reset().detect(&ctx.target_rpc).await?,
         ResetSignal::Steady
     ) {
         return Ok(Pass::Reset);
@@ -196,6 +201,20 @@ async fn pass(ctx: &Ctx) -> Result<Pass> {
     let cursor = ctx.plane.state.cursor()?;
     record_cursor_metrics(&ctx.venue_metrics, cursor.as_ref(), head);
     scan_and_advance(ctx, cursor.as_ref(), head).await?;
+    // The read precompiles are `anvil_setCode` installs: the tx scanner cannot
+    // see them, so capture their code once installed and let a same-pin re-fork
+    // restore them with their storage.
+    match ctx.plane.capture_fixtures_if_due(&ctx.target_rpc, 60).await {
+        Ok(0) => {}
+        Ok(captured) => {
+            tracing::info!(
+                captured,
+                "fixture runtime code captured for re-fork restore"
+            );
+            ctx.plane.save_shadow()?;
+        }
+        Err(e) => tracing::warn!(error = %e, "fixture code capture failed; will retry"),
+    }
 
     // Follow the source: compose the window since the last composed source
     // block and land the changed keys on V (COW). After the scan, so the
@@ -250,7 +269,7 @@ async fn scan_and_advance(ctx: &Ctx, cursor: Option<&ChainCursor>, head: u64) ->
     let first = cursor.map(|c| c.block).unwrap_or(head);
     let walk = scan::scan_to(
         &ctx.plane,
-        &ctx.anvil_v,
+        &ctx.target_rpc,
         diorama_devnet::pin::resolved_pin(&ctx.pin).unwrap_or(0),
         head,
         first,
@@ -267,7 +286,7 @@ async fn scan_and_advance(ctx: &Ctx, cursor: Option<&ChainCursor>, head: u64) ->
     // pruned; the venue's journal holds its own writes — the deal).
     ctx.plane.journal.prune(head);
     let block = ctx
-        .anvil_v
+        .target_rpc
         .block_by_number(head, diorama_anvil::Txs::Hashes)
         .await?;
     diorama_devnet::state::advance_cursor(&ctx.plane.state, &block, head)?;
@@ -291,7 +310,7 @@ async fn mine_pending(ctx: &Ctx) -> Result<()> {
     if ctx.mirror.policies().mine != MinePolicy::PoolDrain {
         return Ok(());
     }
-    let diorama_anvil::Mined::Block { pending } = ctx.anvil_v.mine_pending().await? else {
+    let diorama_anvil::Mined::Block { pending } = ctx.target_rpc.mine_pending().await? else {
         return Ok(());
     };
     ctx.venue_metrics.inc(&ctx.venue_metrics.mined_blocks_total);
@@ -308,7 +327,7 @@ async fn reconcile(ctx: &Ctx) -> Result<Option<u64>> {
     // The canary tells whether this is still the chain instance the registry
     // was built against (see CANARY_ADDRESS): present and equal to the pin
     // means steady, nothing to reconcile.
-    if read_canary(&ctx.anvil_v).await? == pin {
+    if read_canary(&ctx.target_rpc).await? == pin {
         return Ok(pin);
     }
     // The witness comes first (the cause, then the effect), through the same
@@ -332,7 +351,7 @@ async fn reconcile(ctx: &Ctx) -> Result<Option<u64>> {
 /// without it the epoch decision would default to "same pin" and re-apply
 /// writes across a pin change.
 async fn pin_read(ctx: &Ctx) -> Result<Option<u64>> {
-    let pin = ctx.anvil_v.fork_block().await?;
+    let pin = ctx.target_rpc.fork_block().await?;
     ctx.venue_metrics
         .set(&ctx.venue_metrics.fork_pin, pin.unwrap_or(0));
     if let Some(p) = pin {
@@ -371,7 +390,7 @@ async fn run_epoch_rule(ctx: &Ctx, pin: Option<u64>) -> Result<()> {
 async fn anchor_cursor(ctx: &Ctx, pin: Option<u64>) -> Result<()> {
     let watermark = if let Some(p) = pin {
         let block = ctx
-            .anvil_v
+            .target_rpc
             .block_by_number(p, diorama_anvil::Txs::Hashes)
             .await?;
         // Not the shared advance step: a new epoch's `first_block` *is* the
@@ -388,17 +407,21 @@ async fn anchor_cursor(ctx: &Ctx, pin: Option<u64>) -> Result<()> {
         ctx.plane
             .state
             .set_source_last(p, source_block.header.hash)?;
+        // And so does the follow's read floor: nothing on V was read from
+        // the source above the pin (an earlier epoch's reads are gone with
+        // its base).
+        ctx.plane.state.set_source_state_block(p)?;
         p
     } else {
         tracing::warn!("anvil-v has no fork pin: epoch decisions are pin-based and cannot run");
-        ctx.anvil_v.block_number().await?
+        ctx.target_rpc.block_number().await?
     };
     ctx.plane
         .shadow_scanned_upto
         .store(watermark, Ordering::Relaxed);
     ctx.plane.save_state()?;
     if let Some(p) = pin {
-        write_canary(&ctx.anvil_v, p).await?;
+        write_canary(&ctx.target_rpc, p).await?;
     }
     Ok(())
 }
@@ -406,7 +429,7 @@ async fn anchor_cursor(ctx: &Ctx, pin: Option<u64>) -> Result<()> {
 /// Run the at-pin probes now (the admin route's entry: boot and re-pin run
 /// them automatically; this is the on-demand trigger, e.g. after a hand-back).
 pub(crate) async fn probes_now(ctx: &Ctx) -> Result<ProbeOutcome> {
-    let pin = ctx.anvil_v.fork_block().await?;
+    let pin = ctx.target_rpc.fork_block().await?;
     probes_at_pin(ctx, pin).await
 }
 

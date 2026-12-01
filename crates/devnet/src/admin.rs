@@ -7,6 +7,7 @@
 //! a profile runs one devnet chain, so the venue profile reuses it for V).
 use crate::deal;
 use crate::error::{Error, Result};
+use crate::feeds;
 use crate::journal::JournalSink;
 use crate::metrics::Registry;
 use crate::plane::{Plane, ReapplyRange};
@@ -42,6 +43,25 @@ impl AdminSurface<'_> {
         deal::deal(self, journal, req).await
     }
 
+    /// `POST /admin/deals` — several deals with one registry save and one
+    /// journal write ([`deal::deal_batch`]).
+    pub async fn deals(&self, reqs: &[deal::DealRequest]) -> Result<Vec<deal::DealOutcome>> {
+        let journal = self.journal_sink().await?;
+        deal::deal_batch(self, journal, reqs).await
+    }
+
+    /// `POST /admin/feed` — the on-chain oracle control (the spot-plane twin
+    /// of the venue sim's `/control/crash`): one scenario answer on a
+    /// MirrorPriceFeed, fresh timestamp, strictly increasing round, journaled
+    /// and marked devnet-owned.
+    pub async fn feed_control(
+        &self,
+        req: &feeds::FeedControlRequest,
+    ) -> Result<feeds::FeedControlOutcome> {
+        let journal = self.journal_sink().await?;
+        feeds::feed_control(self, journal, req).await
+    }
+
     /// Force the shadow scan up to the chain head — the hand-back's pre-step.
     /// A devnet write mined moments ago may not be marked yet, and clearing
     /// before it is marked would let the scanner re-mark the key *with the
@@ -71,13 +91,16 @@ impl AdminSurface<'_> {
         if let Err(e) = target.anvil_reset_fork_latest(source_url).await {
             confirm_reset(target, before, e).await?;
         }
+        // The source is named by its label, in the log and in the answer (the
+        // simulator logs the answer and hands it on): the URL can carry a key.
+        let source = diorama_anvil::endpoint_label(source_url);
         tracing::warn!(
-            source = %source_url,
+            source = %source,
             "the devnet chain was re-pinned to the source's latest block; the engine reconciles on its next pass"
         );
         Ok(EpochResponse {
             reset: true,
-            source: source_url.to_string(),
+            source,
         })
     }
 
@@ -469,7 +492,7 @@ impl AdminSurface<'_> {
         // Persist it: the offset is part of the devnet's state contract (its
         // blocks carry it), so a restart must keep it.
         self.plane.state.set_time_offset_seconds(seconds)?;
-        self.plane.state.lock()?.save()?;
+        self.plane.state.save()?;
         // Informational: the offset is already set and persisted; a head gauge
         // that cannot be read degrades the report, it must not fail the write.
         let head = self.target.block_number().await.unwrap_or(0);
@@ -525,7 +548,7 @@ async fn confirm_reset(target: &Rpc, before: Option<u64>, e: diorama_anvil::Erro
 }
 
 /// `/admin/epoch`'s wire shape (both engines): the re-pin applied, and the
-/// source it re-pinned to. Built by [`AdminSurface::epoch_repin`], so the two
+/// label (`scheme://host[:port]`, never the URL) of the source it re-pinned to. Built by [`AdminSurface::epoch_repin`], so the two
 /// engines' handlers serve one shared type — nothing per-crate to drift — and
 /// the sim's `epoch_new` reads it back as the same type (the channel is ours
 /// on both ends).

@@ -1,28 +1,26 @@
 #!/usr/bin/env bash
 # Shared helpers for the venue-family scripts that run in both modes — the
-# epoch scenario, the capability proof, the order-lane proof — and for the cctp
-# family (through `lib-cctp.sh`, which sources this one for the venue-shaped
-# gates). Source it, never run it:
+# order-lane proof — and for any future venue-shaped gate. Source it, never
+# run it:
 #   source "$(dirname "${BASH_SOURCE[0]}")/lib-venue.sh"
 #
 # One transport per mode, chosen once (the same convention in every venue
 # script that supports it):
-#   direct  (ENGINE_URL set): the scratch stack's URLs — ENGINE_URL, V_URL,
-#           SIM_INFO, SIM_CTRL — no kubectl;
+#   direct  (SIM_INFO set): a locally booted simulator — SIM_INFO (the info
+#           API, 8090-shaped), SIM_CTRL (the control API, 8091-shaped); the
+#           proof script boots its own with scripts/venue-sim-stack.sh;
 #   cluster (default): the diorama-venue namespace, every call exec'd from the
-#           venue engine pod (cluster-internal service names — the same
+#           venue-sim pod (cluster-internal service names — the same
 #           transport the engine itself uses).
 #
-# What lives here: the engine + simulator doors, and the venue-shaped client
-# gates every family shares — `sim_account`, `sim_spot`, `identity_ok` (the served-identity
-# check daloc gates on) and `flatten_coin` (a proof's rerunnable start).
+# What lives here: the simulator doors and the venue-shaped client gates
+# every venue-family script shares — `sim_account`, `sim_spot`, `identity_ok`
+# (the served-identity check daloc gates on) and `flatten_coin` (a proof's
+# rerunnable start).
 #
-# Conventions (measured): V reads/writes go through eth_call /
-# eth_sendTransaction; the engine's admin reads are /status + /admin/*; the
-# simulator's info plane (8090) serves daloc's shapes and its control plane
-# (8091) the /control/* verbs.
+# Conventions (measured): the info plane serves daloc's shapes (8090) and the
+# control plane the /control/* verbs plus /metrics (8091).
 NS="${NS:-diorama-venue}"
-CAST="${CAST:-cast}"
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib-common.sh"
 
@@ -79,33 +77,19 @@ flatten_coin() { # flatten_coin <account> <coin>
   return 1
 }
 
-if [ -n "${ENGINE_URL:-}" ]; then
-  eget()   { curl -s --fail-with-body -m 60 "$ENGINE_URL$1"; }
-  epost()  { curl -s --fail-with-body -m 60 -X POST "$ENGINE_URL$1" -H 'Content-Type: application/json' -d "$2"; }
-  rpcv()   { curl -s --fail-with-body -m 30 -X POST "$V_URL" -H 'Content-Type: application/json' -d "$1"; }
+if [ -n "${SIM_INFO:-}" ]; then
   sget()   { curl -s --fail-with-body -m 30 "$SIM_INFO$1"; }
   sipost() { curl -s --fail-with-body -m 30 -X POST "$SIM_INFO$1" -H 'Content-Type: application/json' -d "$2"; }
   spost()  { curl -s --fail-with-body -m 30 -X POST "$SIM_CTRL$1" -H 'Content-Type: application/json' -d "$2"; }
   smetrics() { curl -s --fail-with-body -m 30 "$SIM_CTRL/metrics"; }
   sreadyz() { # the sim's readiness code: 200 live, 503 on the stalled plane
     curl -s -m 5 -o /dev/null -w '%{http_code}' "$SIM_INFO/readyz"; }
-  balance() { # balance <token> <address> -> decimal units
-    "$CAST" call "$1" 'balanceOf(address)(uint256)' "$2" --rpc-url "$V_URL" 2>/dev/null | awk '{print $1}'
-  }
 else
-  exec_pod() { kubectl -n "$NS" exec -i deploy/engine -- "$@"; }
-  eget()   { exec_pod curl -s --fail-with-body -m 60 "localhost:8080$1"; }
-  epost()  { exec_pod curl -s --fail-with-body -m 60 -X POST "localhost:8080$1" -H 'Content-Type: application/json' -d "$2"; }
-  rpcv()   { exec_pod curl -s --fail-with-body -m 30 -X POST http://anvil-v:8545 -H 'Content-Type: application/json' -d "$1"; }
-  sget()   { exec_pod curl -s --fail-with-body -m 30 "http://venue-sim:8090$1"; }
-  sipost() { exec_pod curl -s --fail-with-body -m 30 -X POST "http://venue-sim:8090$1" -H 'Content-Type: application/json' -d "$2"; }
-  spost()  { exec_pod curl -s --fail-with-body -m 30 -X POST "http://venue-sim:8091$1" -H 'Content-Type: application/json' -d "$2"; }
-  smetrics() { exec_pod curl -s --fail-with-body -m 30 "http://venue-sim:8091/metrics"; }
+  exec_pod() { kubectl -n "$NS" exec -i deploy/venue-sim -- "$@"; }
+  sget()   { exec_pod curl -s --fail-with-body -m 30 "http://localhost:8090$1"; }
+  sipost() { exec_pod curl -s --fail-with-body -m 30 -X POST "http://localhost:8090$1" -H 'Content-Type: application/json' -d "$2"; }
+  spost()  { exec_pod curl -s --fail-with-body -m 30 -X POST "http://localhost:8091$1" -H 'Content-Type: application/json' -d "$2"; }
+  smetrics() { exec_pod curl -s --fail-with-body -m 30 "http://localhost:8091/metrics"; }
   sreadyz() { # the sim's readiness code: 200 live, 503 on the stalled plane
-    exec_pod curl -s -m 5 -o /dev/null -w '%{http_code}' "http://venue-sim:8090/readyz" | tr -d '\r'; }
-  balance() { # balance <token> <address> -> decimal units
-    exec_pod curl -s --fail-with-body -m 30 -X POST http://anvil-v:8545 -H 'Content-Type: application/json' \
-      -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_call\",\"params\":[{\"to\":\"$1\",\"data\":\"0x70a08231000000000000000000000000${2:2}\"},\"latest\"]}" \
-      | python3 -c "import json,sys; r=json.load(sys.stdin).get('result','0x0'); print(int(r,16))"
-  }
+    exec_pod curl -s -m 5 -o /dev/null -w '%{http_code}' "http://localhost:8090/readyz" | tr -d '\r'; }
 fi

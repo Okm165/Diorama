@@ -1,4 +1,5 @@
-# anvil-v - the Venue Mirror's devnet chain (V, chain-id 999).
+# anvil-v - the Venue Mirror's devnet chain (V: forks chain 999 and answers
+# the mirror id 900000999, read from the mounted instance.toml).
 #
 # A fork-mode anvil over the public HyperEVM RPC. There is no follow machinery
 # and no fork offset (unlike T): the source is archive-deep (measured: >=5M
@@ -27,8 +28,17 @@ spec:
         app.kubernetes.io/name: anvil-v
         app.kubernetes.io/part-of: diorama-venue
     spec:
+      # The instance Secret is mode 0440; the image runs as uid 1000.
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
       # Give anvil time to shut down cleanly on SIGTERM.
-      terminationGracePeriodSeconds: 90
+      # A full state dump is ~430 MB; SIGKILL mid-write is exactly how a torn
+      # state file is made, and a torn file used to mean a silent re-fork at the
+      # pin (a 329 k-block history replacement measured 2026-11-19 21:53Z).
+      # 600 s: a 1.6 GB state dump takes minutes. At 180 s a dump was killed
+      # mid-write on 2026-11-22 (measured), and the torn file parked.
+      terminationGracePeriodSeconds: 600
       initContainers:
         # Resolve a *fresh* pin on every start, like T: the source serves
         # `latest` at archive depth, so a restart re-forks at a current block
@@ -39,18 +49,26 @@ spec:
           args:
             - |
               set -eu
-              # One URL list is the single source; anvil takes one fork URL,
-              # so the first entry is the primary the pool also declares.
-              HL_RPC_URL="${HL_RPC_URLS%%,*}"
+              # The fork source is the specialization's [chains.venue]
+              # fork_url — a read of the mounted file, never an env. It is
+              # deliberately not a member of the read pool (the measured
+              # archive plane refuses the pool's batched calls).
+              # ...read through the instance's fork-source forwarder (bounded
+              # attempts over fork_url and its fallbacks; fork-source.yaml says
+              # why anvil must not talk to a source directly).
+              EVM_FORK_URL=http://fork-source:8544
               # An explicit pin preserves the epoch across a source change. A
               # re-pin to the source's current head is a *new base*: the driver
               # clears the shadow registry (measured 2026-11-01, a restart moved
               # 50,042,205 -> 50,086,498 and cleared 1,974 slots / 109 accounts).
-              # A deployment that must keep its writes pins the block here.
-              if [ -n "${ANVIL_FORK_PIN:-}" ]; then
-                PIN="$ANVIL_FORK_PIN"
+              # A deployment that must keep its writes pins the block in the
+              # specialization TOML; the instance file is the fallback.
+              FORK_PIN=$(sed -n 's/^fork_pin[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' \
+                /etc/mirror/specialization.toml /etc/mirror/instance.toml 2>/dev/null | head -n1 | tr -d '_')
+              if [ -n "$FORK_PIN" ]; then
+                PIN="$FORK_PIN"
                 echo "$PIN" > /state/pin
-                echo "using explicit fork pin=$PIN (source head not re-resolved)"
+                echo "using configured fork pin=$PIN (source head not re-resolved)"
                 chmod 0777 /state 2>/dev/null || true
                 chmod 0666 /state/pin 2>/dev/null || true
                 exit 0
@@ -61,11 +79,11 @@ spec:
               while [ -z "$HEAD" ] && [ "$i" -lt 240 ]; do
                 HEAD=$(wget -qO- --header='Content-Type: application/json' \
                   --post-data='{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' \
-                  "$HL_RPC_URL" 2>/dev/null \
+                  "$EVM_FORK_URL" 2>/dev/null \
                   | sed -n 's/.*"result":"\(0x[0-9a-fA-F]*\)".*/\1/p')
                 [ -n "$HEAD" ] || { i=$((i+1)); sleep 5; }
               done
-              [ -n "$HEAD" ] || { echo "ERROR: fork source unreachable at $HL_RPC_URL"; exit 1; }
+              [ -n "$HEAD" ] || { echo "ERROR: fork source unreachable at $EVM_FORK_URL"; exit 1; }
               PIN=$((HEAD))
               echo "$PIN" > /state/pin
               # The container runs unprivileged and re-resolves the pin on every
@@ -75,15 +93,17 @@ spec:
               chmod 0777 /state 2>/dev/null || true
               chmod 0666 /state/pin 2>/dev/null || true
               echo "resolved pin=$PIN (source head=$HEAD)"
-          env:
-            - name: HL_RPC_URLS
-              valueFrom: { configMapKeyRef: { name: diorama-config, key: HL_RPC_URLS } }
-            # Optional explicit epoch pin. Empty = resolve the source head as
-            # before. A deployment that changes its fork source sets this to the
-            # persisted /state/pin so the epoch (and the shadow registry) is kept.
-            - { name: ANVIL_FORK_PIN, value: "" }
+          # No env: the fork source comes from the mounted specialization
+          # file, read above.
           volumeMounts:
             - { name: state, mountPath: /state }
+            - { name: instance, mountPath: /etc/mirror, readOnly: true }
+          # The init is a short `wget`/shell loop. Without an explicit request, a
+          # limit (live: 24Gi) defaults the request to the same value and is the
+          # node-overcommit driver. Keep it tiny and bounded.
+          resources:
+            requests: {cpu: 5m, memory: 16Mi}
+            limits: {memory: 64Mi}
       containers:
         - name: anvil
           image: ghcr.io/foundry-rs/foundry:v1.8.6@sha256:4a16a86f41d30418fbdca47ce2868121bbb0aeaa0a34bde2dd1e2911c4be2464
@@ -92,17 +112,29 @@ spec:
           command: ["/bin/sh", "-c"]
           args:
             - |
-              # The primary is the first entry of the one URL list.
-              HL_RPC_URL="${HL_RPC_URLS%%,*}"
+              # The fork source is the specialization's [chains.venue]
+              # fork_url — a read of the mounted file, never an env.
+              # ...read through the instance's fork-source forwarder (bounded
+              # attempts over fork_url and its fallbacks; fork-source.yaml says
+              # why anvil must not talk to a source directly).
+              EVM_FORK_URL=http://fork-source:8544
+              # The wire id (`[chains.venue] evm_chain_id`, the mirror rule's
+              # 900000999): a read of the mounted instance file. No default: an
+              # anvil that answered chain 999 would make every transaction and
+              # signature on it valid on HyperEVM.
+              EVM_CHAIN_ID=$(sed -n 's/^evm_chain_id[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' /etc/mirror/instance.toml | head -n1 | tr -d '_')
+              [ -n "$EVM_CHAIN_ID" ] || { echo "ERROR: evm_chain_id missing from /etc/mirror/instance.toml [chains.venue]"; exit 1; }
               # An explicit pin keeps the epoch across a source change. Without
               # it, re-resolve on *every container start* (k8s restarts only the
               # container on OOM): a fresh base is an epoch, and the driver
               # reconciles it from the shadow registry (same base -> restore,
               # new base -> clear). `cast` is in the image.
-              if [ -n "${ANVIL_FORK_PIN:-}" ]; then
-                PIN="$ANVIL_FORK_PIN"
+              FORK_PIN=$(sed -n 's/^fork_pin[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' \
+                /etc/mirror/specialization.toml /etc/mirror/instance.toml 2>/dev/null | head -n1 | tr -d '_')
+              if [ -n "$FORK_PIN" ]; then
+                PIN="$FORK_PIN"
               else
-                PIN=$(cast block-number --rpc-url "$HL_RPC_URL" 2>/dev/null || echo 0)
+                PIN=$(cast block-number --rpc-url "$EVM_FORK_URL" 2>/dev/null || echo 0)
                 if [ "${PIN:-0}" -gt 0 ]; then
                   echo "$PIN" > /state/pin
                 else
@@ -110,90 +142,300 @@ spec:
                   echo "fork source unreachable; keeping persisted pin $PIN" >&2
                 fi
               fi
-              echo "anvil-v: fork-url=$HL_RPC_URL pin=$PIN"
+              echo "anvil-v: fork-url=$EVM_FORK_URL pin=$PIN chain-id=$EVM_CHAIN_ID"
+              # The forwarder first: anvil reads the fork block from it at start
+              # and exits if it is not there yet (both come up together on an
+              # apply), which would be a restart for no reason.
+              i=0
+              until cast chain-id --rpc-url "$EVM_FORK_URL" >/dev/null 2>&1; do
+                i=$((i+1)); [ "$i" -lt 150 ] || { echo "anvil-v: the fork source at $EVM_FORK_URL did not answer in 5 minutes" >&2; exit 1; }
+                sleep 2
+              done
               # Why these flags (the parity list):
-              #   --no-mining          the engine owns block production; without
-              #                        it every cheatcode write automines and the
-              #                        driver's mine(1) yields empty blocks (the
-              #                        2026-10 automine-reset incident, T).
+              #   --block-time 1       V's declared block producer: one block a
+              #                        second, HyperEVM's own small-block
+              #                        cadence. The engine drains a non-empty
+              #                        pool at once and its source windows are
+              #                        cheatcode writes, so on its own an idle V
+              #                        mines nothing and its clock stands still;
+              #                        the blocks used to come from a pod of the
+              #                        consumer's deployment calling anvil_mine
+              #                        every second, so V had no producer
+              #                        whenever that pod was down. Interval
+              #                        mining is not automine: a submitted tx
+              #                        waits for the engine's drain or the next
+              #                        tick, and a cheatcode write mines nothing.
               #   --auto-impersonate   the bridge completes Core->EVM transfers
               #                        by sending the ERC20 *from* the system
               #                        address.
               #   --hardfork cancun    the real chain is Cancun-without-blobs;
               #                        pinning it is the faithful choice.
-              #   --gas-limit 1e8      their HyperEVM arg.
+              #   --gas-limit 3e8      pre-launch mirror override: unoptimized
+              #                        creation code needs ~106.4M gas for the
+              #                        largest deploy, above HyperEVM's 1e8
+              #                        block limit. Restore 1e8 with the
+              #                        optimized release build.
               #   --code-size-limit    their entrypoint's deliberate 99999: an
               #                        oversize deploy must not surface at run
               #                        time.
-              #   --prune-history 10000  the state window the proof path needs:
-              #                        the indexer/operator can lag a service
-              #                        restart by minutes, and a witness proof
-              #                        reads `eth_getStorageAt` at the indexed
-              #                        pin. 32 blocks (32 s at the mirror's
-              #                        1 s cadence) is shorter than a normal
-              #                        restart; 10 000 (~2.8 h) covers it.
-              #   --transaction-block-keeper 10000  the forensic tx window.
-              #                        The old 1e6 kept every tx/block forever
-              #                        and was the measured OOM source: the
-              #                        container hit its 16 GiB ceiling in ~1 h
-              #                        (2026-11-02 02:19Z). 10 000 blocks is
-              #                        ~2.8 h of the mirror's own history, which
-              #                        is what the driver's failing-run reads need.
+              #   --prune-history 500  the state window the proof path needs:
+              #                        a witness proof reads `eth_getStorageAt`
+              #                        at the indexed pin (48 h queue→proof p95
+              #                        44 s, max 138 s). 500 blocks is ~6 min
+              #                        at 1.37 blk/s. In fork mode anvil keeps
+              #                        a full copy of the live state (local
+              #                        cache + fork cache) per retained block,
+              #                        so RSS ≈ base + N × S and grows with S
+              #                        as the fork cache fills: at N = 2000 it
+              #                        reached 27 GiB in 5 h (2026-11-24).
+              #   --transaction-block-keeper 100000  the receipt window.
+              #                        daloc re-proves confirmations after every
+              #                        keeper boot; a window shorter than that
+              #                        horizon turned pruning into "rewind"
+              #                        (measured 1 223 of 1 389 retirements were
+              #                        older than 3 h). 100 000 blocks is ~20 h at
+              #                        the measured 1.36 blk/s. Receipts, not
+              #                        state snapshots: the old 1e6 (every
+              #                        tx/block forever) was the OOM source
+              #                        (2026-11-02 02:19Z). daloc also stores a
+              #                        block witness per settlement, so pruning
+              #                        is no longer load-bearing for proof.
+              #   --timeout 20000 --retries 1 --fork-retry-backoff 1000
+              #                        the fork-request flags, set against the
+              #                        forwarder's contract (anvil 1.8.6 defaults:
+              #                        45000 ms, 5, 1000 ms). The forwarder
+              #                        answers inside 18 s - the source's answer,
+              #                        or 503 when no attempt got one - so the
+              #                        20 s is never what ends a request; 503 is
+              #                        the refusal anvil retries (a timeout it
+              #                        never does). One retry: the forwarder has
+              #                        tried three times already, and anvil asks
+              #                        for an account twice over (one call, then
+              #                        its three-call fallback), so each retry
+              #                        doubles how long a dead source holds the
+              #                        node (measured with --retries 2: 94 s).
+              #                        Measured 2026-11-25 without any of this:
+              #                        two unanswered reads, 45 s each, no
+              #                        retry, no block in either window.
+              # The chain's content is the pod's own state file. The engine's pin
+              # does NOT restore a deployment made after it: a re-fork at the pin
+              # deletes every block above it and re-mines the same heights with
+              # different hashes — a 329 k-block history replacement measured
+              # 2026-11-19 21:53Z (a torn dump, silently parked, booted from the
+              # pin; soaks that had settled above the pin lost their receipts).
+              # A torn/absent file is therefore a **hard failure**, not a quiet
+              # rewind: refuse to serve a new history unless the operator says so
+              # with ALLOW_PIN_FALLBACK=1. `--state-interval 900` re-dumps while
+              # running (every dump is retained in RSS: at 300 s the measured
+              # growth was ~268 MB/min, i.e. one 1.6 GB dump per interval); anvil
+              # dumps on a clean SIGTERM and the pod now has 600 s.
+              #
+              # **The absent case is the dangerous one** (measured 2026-11-22):
+              # a replacement pod starts while the outgoing pod is still writing
+              # its shutdown dump, reads a mid-write file, parks it, and exits 1;
+              # the kubelet restarts the container, the file is now *absent*, and
+              # the old code happily forked from the pin — replacing 298 k blocks
+              # of history. (The parked file was complete by the time the old pod
+              # exited and was recovered intact.) Both cases refuse now.
+              #
+              # **First boot is not the dangerous case.** A brand-new PVC has no
+              # state and no history to replace, so it must still fork from the
+              # pin. The marker is written once the node has booted on this
+              # volume: absent marker + absent state = first boot; present marker
+              # + absent state = the state vanished after a boot, and that is the
+              # case that refuses.
+              if [ ! -f /state/anvil-state.json ]; then
+                if [ -f /state/.anvil-booted ] && [ "${ALLOW_PIN_FALLBACK:-0}" != "1" ]; then
+                  echo "anvil-v: no state file at /state/anvil-state.json, but this volume has booted before. Refusing to boot from the pin ($PIN): that would replace every block above it and strand confirmed settlements. Restore a dump from /state, or set ALLOW_PIN_FALLBACK=1 for a deliberate new history." >&2
+                  exit 1
+                fi
+                echo "anvil-v: no prior boot on this volume (or ALLOW_PIN_FALLBACK=1) — starting a new history from the pin ($PIN)" >&2
+              fi
+              if [ -f /state/anvil-state.json ] && [ "$(tail -c 64 /state/anvil-state.json | tr -d '[:space:]' | tail -c 1)" != "}" ]; then
+                CORRUPT="/state/anvil-state.json.corrupt-$(date -u +%Y%m%dT%H%M%SZ)"
+                mv /state/anvil-state.json "$CORRUPT"
+                if [ "${ALLOW_PIN_FALLBACK:-0}" != "1" ]; then
+                  echo "anvil-v: the state file was torn (parked at $CORRUPT). Refusing to boot from the pin: that would replace every block above $PIN and strand confirmed settlements. Inspect, restore a dump, or set ALLOW_PIN_FALLBACK=1 for a deliberate new history." >&2
+                  exit 1
+                fi
+                echo "anvil-v: ALLOW_PIN_FALLBACK=1 — starting a new history from the pin (parked $CORRUPT)" >&2
+              fi
+              # The boot marker: this volume now has a history to protect.
+              date -u +%Y-%m-%dT%H:%M:%SZ > /state/.anvil-booted 2>/dev/null || true
+              # V's clock is the wall clock, as HyperEVM's is. anvil does not
+              # start there: a fork's clock starts at the pin block's timestamp
+              # and a loaded state's at its last block's, then runs at wall
+              # rate — so V stays behind by the pin's age at boot plus every
+              # downtime since (measured 2026-11-25: 663 s behind 19 minutes
+              # after the epoch began, the time the images took to build). The
+              # follow mirrors the source's oracle words with the source's own
+              # timestamps, which on a late clock lie in V's future. One call
+              # per container start puts the next block at the wall clock; the
+              # interval miner keeps it there. It runs beside anvil (which
+              # becomes PID 1 below) and ends once the node has answered.
+              (
+                until cast block-number --rpc-url http://127.0.0.1:8545 >/dev/null 2>&1; do sleep 1; done
+                if cast rpc evm_setNextBlockTimestamp "$(date +%s)" --rpc-url http://127.0.0.1:8545 >/dev/null 2>&1; then
+                  echo "anvil-v: the next block is stamped at the wall clock" >&2
+                else
+                  echo "anvil-v: could not move the clock to the wall clock (the chain's last block is not behind it)" >&2
+                fi
+              ) &
               exec anvil \
                 --host 0.0.0.0 --port 8545 \
-                --fork-url "$HL_RPC_URL" \
+                --fork-url "$EVM_FORK_URL" \
                 --fork-block-number "$PIN" \
-                --chain-id 999 \
+                --chain-id "$EVM_CHAIN_ID" \
                 --hardfork cancun \
-                --gas-limit 100000000 \
+                --gas-limit 300000000 \
                 --code-size-limit 99999 \
                 --disable-pool-balance-checks \
                 --order fifo \
-                --no-mining \
+                --block-time 1 \
                 --auto-impersonate \
-                --prune-history 10000 \
-                --transaction-block-keeper 10000 \
+                --prune-history 500 \
+                --transaction-block-keeper 100000 \
+                --state /state/anvil-state.json \
+                --state-interval 900 \
+                --timeout 20000 \
+                --retries 1 \
+                --fork-retry-backoff 1000 \
                 --no-rate-limit \
                 --no-request-size-limit \
                 --no-fork-node-info
+          # No config env: the fork source comes from the mounted
+          # specialization file, read above (the keyed archive URL is a
+          # credential that lives in the gitignored file, never a cluster
+          # Secret). Only container plumbing remains.
           env:
-            - name: HL_RPC_URLS
-              valueFrom: { configMapKeyRef: { name: diorama-config, key: HL_RPC_URLS } }
-            # Optional explicit epoch pin (see the init container's comment).
-            - { name: ANVIL_FORK_PIN, value: "" }
             # Fork RPC cache (~/.foundry/cache/rpc/...) lands on the PVC and is
             # flushed on SIGTERM, so restarts keep the read-through warm.
             - { name: HOME, value: /state }
+            # The memory growth is the periodic dump, not the retained history
+            # (measured 2026-11-24 17:11-17:28Z, 30 s samples): RSS was flat
+            # between dumps (+15 MB in 14 min) and stepped +455 MB at the one
+            # dump in the window. Each dump clones and serializes the whole
+            # chain (537,699 blocks and 254,676 transactions, 2.16 GB of JSON)
+            # on a worker thread. The binary uses glibc malloc, which on this
+            # 64-core host allows 512 arenas: every dump lands in another
+            # thread's arena and the freed clone is never handed back. Two
+            # arenas make successive dumps reuse the same freed memory.
+            - { name: MALLOC_ARENA_MAX, value: "2" }
+            # One INFO line per RPC method: 171,740 lines in 12 min (238/s), a
+            # 10 MB rotation every ~13 min = ~1.1 GB/day on the same root fs as
+            # the 2.2 GB state dump, and the only forensic record rolls in ~1 h.
+            # Warnings and errors still print; method tracing is a debug overlay.
+            - { name: RUST_LOG, value: "warn" }
           ports:
             - { name: http, containerPort: 8545 }
           volumeMounts:
             - { name: state, mountPath: /state }
+            - { name: instance, mountPath: /etc/mirror, readOnly: true }
+          # The state file is loaded at startup and dumped on SIGTERM plus every
+          # 300 s. The 2026-11-10 restores (08:42, 10:38) were graceful pod
+          # replacements that re-forked at the pin and lost every block since it;
+          # the dump preserves the chain across a rollout. An OOM kill is still
+          # abrupt, so the limit is raised to 40 GiB and the periodic dump bounds
+          # the loss to one interval.
+          #
           # A restarted anvil forks before it can serve: gate readiness/liveness
           # behind a startup probe so k8s does not flap them during the fork.
           startupProbe:
             tcpSocket: { port: 8545 }
             periodSeconds: 5
-            failureThreshold: 60 # up to 5 min to fork
+            # A fork bootstrap from a rate-limited archive source (ZAN single-call)
+            # has been measured past 5 min; 60×5s killed the container mid-fork and
+            # looped it forever (measured 2026-11-14 ~23:0xZ). 240×5s = 20 min.
+            failureThreshold: 240
           readinessProbe:
-            tcpSocket: { port: 8545 }
-            periodSeconds: 5
+            # **Ready means the chain is live: a state read answers and the head
+            # is recent.** `eth_blockNumber` alone was not that: measured
+            # 2026-11-25 13:50:42-13:54:01, V mined no block for 198 s while
+            # `eth_blockNumber` answered in 3 ms and every state read hung past
+            # 30 s (the indexer's feed reads, the underwriter's capacity read),
+            # and the pod stayed Ready through all four stalls of the epoch.
+            # The probe reads the head's timestamp and one account's balance
+            # (the zero address: in every fork's cache after the first probe),
+            # each bounded at 4 s so a hung node fails the probe before the
+            # 10 s timeout kills it, and fails a head older than 10 s. V's
+            # interval miner stamps a block every second at the wall clock;
+            # measured outside the stalls: block gaps of 1-2 s and the head
+            # 1-3 s behind the wall. A state dump stops the RPC for 7.5 s and
+            # fails one probe on the read, not on the age. Three failures, so
+            # V leaves the Service 30-40 s into a stall and returns on the
+            # first good probe (the stalls measured 45 s and 198 s).
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  now=$(date +%s)
+                  ts=$(cast block latest -f timestamp --rpc-url http://127.0.0.1:8545 --rpc-timeout 4) || exit 1
+                  cast balance 0x0000000000000000000000000000000000000000 --rpc-url http://127.0.0.1:8545 --rpc-timeout 4 >/dev/null || exit 1
+                  # The engine, not a free-running miner, produces most blocks: it drains a
+                  # non-empty pool and writes a source window, so an idle V's head can sit
+                  # for tens of seconds without being stalled. The mainnet mirror's T uses
+                  # the same 90 s bound; 10 s flapped V out of its Service (and the engine
+                  # could not reach it) whenever the venue was quiet.
+                  age=$((now - ts)); [ "$age" -le 90 ] || { echo "head is ${age} s old (bound 90 s)"; exit 1; }
+            # The 900 s state dump stops the RPC server for 7.4-7.5 s (measured
+            # twice in 30 min on 2026-11-24: 20:01:42Z and 20:31:58Z, each an 8 s
+            # block-production gap). The old 5 s/5 s/3 shape counted a dump as a
+            # failure — six `Readiness probe failed: command timed out` events in
+            # 3 h, one per ~21 min — and every killed probe leaked a zombie `cast`
+            # (anvil is PID 1 and reaps nothing). A 10 s timeout clears the
+            # measured stall, so `failureThreshold 3` now means 30 s of real
+            # unavailability before the only chain-999 endpoint is removed from
+            # the Service; the dump itself cannot be moved off the request path
+            # (mirror-retain has no snapshots, and no dump re-opens the re-fork
+            # wedge above).
+            periodSeconds: 10
+            timeoutSeconds: 10
+            failureThreshold: 3
           livenessProbe:
+            # TCP on purpose: an exec liveness would restart anvil mid-fork.
             tcpSocket: { port: 8545 }
             periodSeconds: 30
           resources:
             # Like T, V never executes source txs: it materializes the fork
             # state on demand and carries the devnet's own writes. Measured
             # 2026-10-31 (60 s sample): ~11-12m CPU, 619-625 MiB RSS. The
-            # request covers that measured steady state; the 16 GiB ceiling is
-            # the fork-materialization + write-volume headroom. The 2026-11-02
-            # OOM at 16 GiB was not steady state: the 1e6 transaction keeper
-            # retained every block/tx and grew without bound (fixed above to
-            # 10k). Re-measure before changing either the keeper or the limit.
-            requests: { cpu: "25m", memory: 768Mi }
-            limits: { memory: 16Gi }
+            # request covered that steady state — but the venue state has since
+            # grown 22×: measured 2026-11-18, 13.9 GiB RSS / 87 m CPU, with the
+            # request still at 768 Mi. A pod using 18× its request sits near the
+            # top of the kernel's OOM ranking (T was killed twice under the same
+            # sweep), so the request now covers the measured working set with
+            # headroom; the 40 GiB limit stays the materialization-spike
+            # ceiling (the 2026-11-02 OOM at 16 GiB was the unbounded 1e6
+            # transaction keeper, fixed to 10k — re-measure before moving
+            # either).
+            #
+            # Measured 2026-11-24: memcg OOM at 41.8 GiB anon-RSS (04:00Z), and
+            # 21 GiB at 93 min after the 09:31 boot — the chain itself dumps to
+            # 2.07 GB, so the growth is the in-memory history: ~1.37 blocks/s ×
+            # `--prune-history 10000` ≈ 2 h of full states at ~2.5 MB each,
+            # which crosses 40 GiB before it plateaus (restart every ~2.4 h,
+            # continuous RPC timeouts in every DALOC service for the hour
+            # before each kill). 2000 states did not fix it (27 GiB at 5 h, no
+            # plateau): each retained state is a full copy, and the fork cache
+            # inside every copy keeps growing. 500 states ≈ 6 min of history,
+            # still 2.6× the oldest measured proof pin (max 138 s).
+            # Measured 2026-11-24 on the 500-state configuration: RSS 6.02 GB
+            # flat over three samples, memcg current 8.43 GB, peak 9.09 GB. The
+            # 40 GiB limit was the materialization-spike ceiling from the 10 000
+            # state era and is 42 % of a 94 GiB node whose committed limits sit
+            # at 85 %; a regression there takes daloc, the venue and the chain-1
+            # mirror down together. 20 GiB keeps 2.2× the measured peak and still
+            # covers the largest fork-materialization spike measured (13.9 GiB,
+            # 2026-11-18); the request is the honest scheduling figure, not the
+            # limit's default.
+            requests: { cpu: "100m", memory: 8Gi }
+            limits: { memory: 20Gi }
       volumes:
         - name: state
           persistentVolumeClaim: { claimName: anvil-v-state }
+        - name: instance
+          secret: { secretName: venue-instance, defaultMode: 288 }
 ---
 apiVersion: v1
 kind: Service
@@ -202,7 +444,12 @@ metadata:
   labels: { app.kubernetes.io/name: anvil-v, app.kubernetes.io/part-of: diorama-venue }
 spec:
   selector: { app.kubernetes.io/name: anvil-v }
+  # The consumer is a client of the node, not of its readiness verdict: a probe
+  # that loses one 4 s RPC race must not remove the only endpoint and turn every
+  # dependent read into a transport error. Readiness still reports the head's age
+  # and the liveness probe still restarts a dead process (T has the same setting).
+  publishNotReadyAddresses: true
   ports:
-    # anvil serves WebSocket upgrades on the same port as HTTP (daloc's
+    # anvil serves WebSocket upgrades on the same port as HTTP (the consumer's
     # eth_subscribe rides ws://anvil-v:8545).
     - { name: http, port: 8545, targetPort: 8545 }

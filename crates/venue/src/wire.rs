@@ -1,9 +1,9 @@
 //! The Hyperliquid info API's wire model (measured live).
 //!
 //! One request enum (the endpoint is a single `POST /info` tagged by `type`)
-//! and the response structs daloc's services read — complete shapes, not
+//! and the response structs the consumer's services read — complete shapes, not
 //! projections: every field the venue sends has a typed home, and the ones
-//! daloc gates on (`positionValue` unsigned with the sign in `szi`,
+//! the consumer gates on (`positionValue` unsigned with the sign in `szi`,
 //! `cumFunding.sinceOpen`, `leverage.type`, `totalRawUsd`) are named in the
 //! rustdoc so a refactor cannot quietly drop them.
 //!
@@ -26,15 +26,90 @@ use std::collections::BTreeMap;
 
 /// Serialize a [`Decimal`] the way the real venue does: at most 9 fractional
 /// digits (nano granularity), trailing zeros trimmed. The sim's `Decimal`
-/// arithmetic keeps wide scales (e.g. `45.9053659690`), and DALOC's
+/// arithmetic keeps wide scales (e.g. `45.9053659690`), and the consumer's
 /// `nanos_from_decimal_str` refuses any string with more than nine fraction
 /// digits — a formatting artifact must not read as a malformed venue response.
 pub(crate) mod decimal_nano {
     use rust_decimal::Decimal;
     use serde::Serializer;
 
+    /// The venue's decimal text, for payloads built as JSON values: trailing
+    /// zeros trimmed and a whole number always carrying `.0` (measured on every
+    /// real info answer and websocket channel, compressed ones included: a
+    /// price is `"64891.0"`, a zero `"0.0"`, and never a bare `"64891"`).
+    pub(crate) fn text(value: &Decimal) -> String {
+        whole_with_point(served(*value).normalize().to_string())
+    }
+
+    /// The number the wire carries for `value`: nine fractional digits. A
+    /// figure the venue derives from served terms is summed from these, so it
+    /// closes over what a reader is given.
+    pub(crate) fn served(value: Decimal) -> Decimal {
+        value.round_dp(9)
+    }
+
+    /// A whole number's `.0`: the venue prints every decimal with a point.
+    pub(crate) fn whole_with_point(text: String) -> String {
+        if text.contains('.') {
+            text
+        } else {
+            format!("{text}.0")
+        }
+    }
+
     pub fn serialize<S: Serializer>(value: &Decimal, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&value.round_dp(9).normalize().to_string())
+        serializer.serialize_str(&text(value))
+    }
+
+    /// An optional decimal (`null` when absent; pair with `skip_serializing_if`
+    /// where the key is omitted instead).
+    pub fn serialize_opt<S: Serializer>(
+        value: &Option<Decimal>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(v) => serialize(v, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    /// A pair of decimals (`maxTradeSzs`, `availableToTrade`).
+    pub fn serialize_pair<S: Serializer>(
+        value: &[Decimal; 2],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let mut seq = serializer.serialize_seq(Some(2))?;
+        for v in value {
+            seq.serialize_element(&text(v))?;
+        }
+        seq.end()
+    }
+
+    /// An optional pair (`impactPxs`).
+    pub fn serialize_opt_pair<S: Serializer>(
+        value: &Option<[Decimal; 2]>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(v) => serialize_pair(v, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+}
+
+/// `liquidationPx` on the wire: a computed price, which the venue prints with up
+/// to ten fractional digits (measured: `0.4927481777`, `21139.6026656483`),
+/// trailing zeros trimmed; `null` when there is none.
+fn liquidation_px_text<S: serde::Serializer>(
+    value: &Option<Decimal>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(v) => serializer.serialize_str(&decimal_nano::whole_with_point(
+            v.round_dp(10).normalize().to_string(),
+        )),
+        None => serializer.serialize_none(),
     }
 }
 
@@ -56,7 +131,11 @@ pub(crate) enum InfoRequest {
     #[serde(rename = "clearinghouseState")]
     ClearinghouseState {
         user: Address,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "dex_field",
+            skip_serializing_if = "Option::is_none"
+        )]
         dex: Option<String>,
     },
     #[serde(rename = "spotClearinghouseState")]
@@ -66,13 +145,21 @@ pub(crate) enum InfoRequest {
     #[serde(rename = "openOrders")]
     OpenOrders {
         user: Address,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "dex_field",
+            skip_serializing_if = "Option::is_none"
+        )]
         dex: Option<String>,
     },
     #[serde(rename = "frontendOpenOrders")]
     FrontendOpenOrders {
         user: Address,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "dex_field",
+            skip_serializing_if = "Option::is_none"
+        )]
         dex: Option<String>,
     },
     #[serde(rename = "orderStatus")]
@@ -83,17 +170,29 @@ pub(crate) enum InfoRequest {
     },
     #[serde(rename = "perpsAtOpenInterestCap")]
     PerpsAtOpenInterestCap {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "dex_field",
+            skip_serializing_if = "Option::is_none"
+        )]
         dex: Option<String>,
     },
     #[serde(rename = "meta")]
     Meta {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "dex_field",
+            skip_serializing_if = "Option::is_none"
+        )]
         dex: Option<String>,
     },
     #[serde(rename = "metaAndAssetCtxs")]
     MetaAndAssetCtxs {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "dex_field",
+            skip_serializing_if = "Option::is_none"
+        )]
         dex: Option<String>,
     },
     #[serde(rename = "perpDexs")]
@@ -116,11 +215,142 @@ pub(crate) enum InfoRequest {
     SpotMeta,
     #[serde(rename = "allMids")]
     AllMids {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "dex_field",
+            skip_serializing_if = "Option::is_none"
+        )]
         dex: Option<String>,
+    },
+    /// `{"type":"candleSnapshot","req":{coin,interval,startTime,endTime}}`:
+    /// market data, answered by the real venue.
+    #[serde(rename = "candleSnapshot")]
+    CandleSnapshot { req: CandleRequest },
+    #[serde(rename = "userFills")]
+    UserFills {
+        user: Address,
+        #[serde(rename = "aggregateByTime", default)]
+        _aggregate_by_time: Option<bool>,
+    },
+    #[serde(rename = "userFunding")]
+    UserFunding {
+        user: Address,
+        #[serde(rename = "startTime")]
+        start_time: u64,
+        #[serde(rename = "endTime", default)]
+        end_time: Option<u64>,
+    },
+    /// The account's transfer ledger (`startTime` is optional on the real
+    /// venue: absent reads as the beginning).
+    #[serde(rename = "userNonFundingLedgerUpdates")]
+    UserNonFundingLedgerUpdates {
+        user: Address,
+        #[serde(rename = "startTime", default)]
+        start_time: u64,
+        #[serde(rename = "endTime", default)]
+        end_time: Option<u64>,
+    },
+    #[serde(rename = "maxBuilderFee")]
+    MaxBuilderFee { user: Address, builder: Address },
+    #[serde(rename = "preTransferCheck")]
+    PreTransferCheck { user: Address, source: Address },
+    /// The metadata of every perp dex, in `perpDexs` order.
+    #[serde(rename = "allPerpMetas")]
+    AllPerpMetas,
+    /// `[[coin, {category, description, displayName, keywords}], ...]`.
+    #[serde(rename = "perpConciseAnnotations")]
+    PerpConciseAnnotations,
+    /// `[[coin, category], ...]`.
+    #[serde(rename = "perpCategories")]
+    PerpCategories,
+    // ---- market-wide types the sim does not model: the real venue's answer
+    // is forwarded verbatim (the field names are the venue's own, so a body
+    // missing one is the venue's 422 here too) ------------------------------
+    #[serde(rename = "spotMetaAndAssetCtxs")]
+    SpotMetaAndAssetCtxs,
+    #[serde(rename = "fundingHistory")]
+    FundingHistory {
+        #[serde(rename = "coin")]
+        _coin: String,
+        #[serde(rename = "startTime")]
+        _start_time: u64,
+        #[serde(rename = "endTime", default, skip_serializing_if = "Option::is_none")]
+        _end_time: Option<u64>,
+    },
+    #[serde(rename = "predictedFundings")]
+    PredictedFundings,
+    #[serde(rename = "perpDexLimits")]
+    PerpDexLimits {
+        #[serde(rename = "dex")]
+        _dex: String,
+    },
+    #[serde(rename = "perpDexStatus")]
+    PerpDexStatus {
+        #[serde(rename = "dex")]
+        _dex: String,
+    },
+    #[serde(rename = "maxMarketOrderNtls")]
+    MaxMarketOrderNtls,
+    #[serde(rename = "vaultSummaries")]
+    VaultSummaries,
+    #[serde(rename = "tokenDetails")]
+    TokenDetails {
+        #[serde(rename = "tokenId")]
+        _token_id: String,
+    },
+    #[serde(rename = "perpDeployAuctionStatus")]
+    PerpDeployAuctionStatus,
+    #[serde(rename = "spotPairDeployAuctionStatus")]
+    SpotPairDeployAuctionStatus,
+    #[serde(rename = "spotDeployState")]
+    SpotDeployState {
+        #[serde(rename = "user")]
+        _user: Address,
+    },
+    #[serde(rename = "outcomeMeta")]
+    OutcomeMeta,
+    #[serde(rename = "allBorrowLendReserveStates")]
+    AllBorrowLendReserveStates,
+    #[serde(rename = "borrowLendReserveState")]
+    BorrowLendReserveState {
+        #[serde(rename = "token")]
+        _token: u32,
+    },
+    #[serde(rename = "leadingVaults")]
+    LeadingVaults {
+        #[serde(rename = "user")]
+        _user: Address,
+    },
+    #[serde(rename = "vaultDetails")]
+    VaultDetails {
+        #[serde(rename = "vaultAddress")]
+        _vault_address: Address,
+        #[serde(rename = "user", default, skip_serializing_if = "Option::is_none")]
+        _user: Option<Address>,
     },
     #[serde(other)]
     Unrouted,
+}
+
+/// The `candleSnapshot` request body (`req`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CandleRequest {
+    pub coin: String,
+    pub interval: String,
+    pub start_time: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<u64>,
+}
+
+/// A request's `dex` field: absent is `None`, a string is `Some`, and an
+/// explicit `null` (or any other type) is refused, as the real API refuses it
+/// with a 422 (measured on `meta`, `metaAndAssetCtxs`, `allMids`,
+/// `clearinghouseState`, `openOrders` and `perpsAtOpenInterestCap`).
+fn dex_field<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    <String as Deserialize>::deserialize(deserializer).map(Some)
 }
 
 impl InfoRequest {
@@ -136,6 +366,15 @@ impl InfoRequest {
             InfoRequest::Meta { .. } => "meta",
             InfoRequest::MetaAndAssetCtxs { .. } => "metaAndAssetCtxs",
             InfoRequest::PerpDexs => "perpDexs",
+            InfoRequest::AllPerpMetas => "allPerpMetas",
+            InfoRequest::PerpConciseAnnotations => "perpConciseAnnotations",
+            InfoRequest::PerpCategories => "perpCategories",
+            InfoRequest::CandleSnapshot { .. } => "candleSnapshot",
+            InfoRequest::UserFills { .. } => "userFills",
+            InfoRequest::UserFunding { .. } => "userFunding",
+            InfoRequest::UserNonFundingLedgerUpdates { .. } => "userNonFundingLedgerUpdates",
+            InfoRequest::MaxBuilderFee { .. } => "maxBuilderFee",
+            InfoRequest::PreTransferCheck { .. } => "preTransferCheck",
             InfoRequest::FrontendOpenOrders { .. } => "frontendOpenOrders",
             InfoRequest::OrderStatus { .. } => "orderStatus",
             InfoRequest::PerpsAtOpenInterestCap { .. } => "perpsAtOpenInterestCap",
@@ -145,6 +384,22 @@ impl InfoRequest {
             InfoRequest::ExchangeStatus => "exchangeStatus",
             InfoRequest::SpotMeta => "spotMeta",
             InfoRequest::AllMids { .. } => "allMids",
+            InfoRequest::SpotMetaAndAssetCtxs => "spotMetaAndAssetCtxs",
+            InfoRequest::FundingHistory { .. } => "fundingHistory",
+            InfoRequest::PredictedFundings => "predictedFundings",
+            InfoRequest::PerpDexLimits { .. } => "perpDexLimits",
+            InfoRequest::PerpDexStatus { .. } => "perpDexStatus",
+            InfoRequest::MaxMarketOrderNtls => "maxMarketOrderNtls",
+            InfoRequest::VaultSummaries => "vaultSummaries",
+            InfoRequest::TokenDetails { .. } => "tokenDetails",
+            InfoRequest::PerpDeployAuctionStatus => "perpDeployAuctionStatus",
+            InfoRequest::SpotPairDeployAuctionStatus => "spotPairDeployAuctionStatus",
+            InfoRequest::SpotDeployState { .. } => "spotDeployState",
+            InfoRequest::OutcomeMeta => "outcomeMeta",
+            InfoRequest::AllBorrowLendReserveStates => "allBorrowLendReserveStates",
+            InfoRequest::BorrowLendReserveState { .. } => "borrowLendReserveState",
+            InfoRequest::LeadingVaults { .. } => "leadingVaults",
+            InfoRequest::VaultDetails { .. } => "vaultDetails",
             InfoRequest::Unrouted => "unrouted",
         }
     }
@@ -164,7 +419,7 @@ impl InfoRequest {
     }
 }
 
-/// `marginSummary` (and `crossMarginSummary`): the figures daloc reads.
+/// `marginSummary` (and `crossMarginSummary`): the figures the consumer reads.
 ///
 /// `totalRawUsd` is the operator's recall amount — the raw USDC balance with
 /// the positions' cost basis removed (`balance − Σ szi·entryPx`). The served
@@ -183,16 +438,17 @@ pub(crate) struct MarginSummary {
 }
 
 /// One position row. `positionValue` is unsigned on the wire; the side comes
-/// from the sign of `szi` (daloc's exact rule). `liquidationPx` is present
-/// for isolated positions only.
+/// from the sign of `szi` (the venue's exact rule). `liquidationPx` is a
+/// computed price and the key is always present; `null` when the position
+/// carries no liquidation price.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Position {
     pub coin: String,
-    #[serde(default)]
+    #[serde(default, serialize_with = "decimal_nano::serialize_opt")]
     pub entry_px: Option<Decimal>,
     pub leverage: Leverage,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, serialize_with = "liquidation_px_text")]
     pub liquidation_px: Option<Decimal>,
     #[serde(serialize_with = "decimal_nano::serialize")]
     pub margin_used: Decimal,
@@ -219,8 +475,13 @@ pub(crate) struct Leverage {
     #[serde(rename = "type")]
     pub kind: LeverageType,
     pub value: u32,
-    /// `marginUsed − positionValue` (measured exact on the live sample).
-    #[serde(default)]
+    /// `marginUsed − positionValue` (measured exact on the live sample); the
+    /// venue omits the key on a cross position.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "decimal_nano::serialize_opt"
+    )]
     pub raw_usd: Option<Decimal>,
 }
 
@@ -297,7 +558,7 @@ pub(crate) enum PositionKind {
     OneWay,
 }
 
-/// `clearinghouseState`: the venue account read (daloc's equity + recall).
+/// `clearinghouseState`: the venue account read (the consumer's equity + recall).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ClearinghouseState {
@@ -308,7 +569,7 @@ pub(crate) struct ClearinghouseState {
     #[serde(serialize_with = "decimal_nano::serialize")]
     pub withdrawable: Decimal,
     pub asset_positions: Vec<AssetPosition>,
-    /// Milliseconds; the client's staleness gate is ≤6 s against this field.
+    /// Milliseconds; the consumer's staleness gate is ≤6 s against this field.
     pub time: u64,
     /// Whether **any** mark this account's figures were computed from is owned by the
     /// scenario control plane (`crash`/`rally`/`set_price`). A control mark is a
@@ -323,7 +584,7 @@ pub(crate) struct ClearinghouseState {
 pub(crate) struct SpotClearinghouseState {
     pub balances: Vec<SpotBalance>,
     /// The venue's "available after maintenance", per token, as `[token, value]`
-    /// pairs. Served for **unified** accounts — it is the input daloc's client
+    /// pairs. Served for **unified** accounts — it is the input the consumer
     /// reconciles (`available + maintenance == the collateral token's balance`);
     /// empty (and omitted) for standard ones, whose spot side is not read for
     /// equity.
@@ -344,7 +605,7 @@ pub(crate) struct SpotBalance {
     pub entry_ntl: Decimal,
 }
 
-/// `meta`: the perp universe + margin tables. daloc's operator reads
+/// `meta`: the perp universe + margin tables. the operator reads
 /// `universe[].szDecimals` for the wire `sz` of unwind orders.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -374,6 +635,54 @@ impl Meta {
             .find(|(tid, _)| *tid == id)
             .map(|(_, t)| t)
     }
+
+    /// Merge another **perp dex's** meta into this account-plane view.
+    ///
+    /// The served `meta` answers the default dex only, but an account's
+    /// positions may live on any dex the venue quotes (`markets` carries
+    /// `xyz:*`), and the maintenance lookup is a pure function of the coin's
+    /// asset entry. The merge therefore keeps one view over every market the
+    /// venue can hold.
+    ///
+    /// Margin-table ids are **dex-local**: two dexes may both declare table
+    /// `20` with different tiers. Absorbed tables are renumbered above every
+    /// id already present and the absorbed assets are pointed at their new
+    /// ids, so a lookup can never land on another dex's tiers. A coin already
+    /// present (the core dex repeats, or a duplicate poll) is left as served.
+    pub(crate) fn absorb(&mut self, other: Meta) {
+        let universe: Vec<AssetInfo> = other
+            .universe
+            .into_iter()
+            .filter(|asset| self.asset(&asset.name).is_none())
+            .collect();
+        if universe.is_empty() {
+            // A repeated poll of a covered dex, or a duplicate declaration:
+            // nothing new, and no table rows to renumber.
+            return;
+        }
+        let mut next = self
+            .margin_tables
+            .iter()
+            .map(|(id, _)| *id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let mut remap: std::collections::BTreeMap<u32, u32> = std::collections::BTreeMap::new();
+        for (id, table) in other.margin_tables {
+            let assigned = *remap.entry(id).or_insert_with(|| {
+                let assigned = next;
+                next = next.saturating_add(1);
+                assigned
+            });
+            self.margin_tables.push((assigned, table));
+        }
+        for mut asset in universe {
+            if let Some(id) = asset.margin_table_id {
+                asset.margin_table_id = Some(remap.get(&id).copied().unwrap_or(id));
+            }
+            self.universe.push(asset);
+        }
+    }
 }
 
 /// The asset's margin mode (docs, margining: "strictIsolated" means margin
@@ -391,7 +700,7 @@ pub(crate) enum MarginMode {
     Unknown,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct AssetInfo {
     pub name: String,
@@ -405,6 +714,18 @@ pub(crate) struct AssetInfo {
     pub only_isolated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub is_delisted: Option<bool>,
+    /// Builder-dex rows only (the default dex's rows never carry it): the
+    /// asset's growth mode (`"enabled"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub growth_mode: Option<String>,
+    /// Builder-dex rows only: when the fee scale last changed (an ISO-like
+    /// timestamp string, kept verbatim).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_fee_scale_change_time: Option<String>,
+    /// Builder-dex rows only: the deployer's fee scale (a decimal string,
+    /// kept verbatim).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployer_fee_scale: Option<String>,
 }
 
 /// `marginTable`: the leverage tiers. Maintenance margin is ½ the initial
@@ -437,15 +758,24 @@ pub(crate) struct AssetCtx {
     pub prev_day_px: Decimal,
     #[serde(serialize_with = "decimal_nano::serialize")]
     pub day_ntl_vlm: Decimal,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "decimal_nano::serialize_opt"
+    )]
     pub premium: Option<Decimal>,
     #[serde(serialize_with = "decimal_nano::serialize")]
     pub oracle_px: Decimal,
     #[serde(serialize_with = "decimal_nano::serialize")]
     pub mark_px: Decimal,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "decimal_nano::serialize_opt"
+    )]
     pub mid_px: Option<Decimal>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "decimal_nano::serialize_opt_pair"
+    )]
     pub impact_pxs: Option<[Decimal; 2]>,
     #[serde(default)]
     #[serde(serialize_with = "decimal_nano::serialize")]
@@ -504,17 +834,18 @@ pub(crate) fn funding_ctx(mark: &str, oracle: &str) -> AssetCtx {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub(crate) struct MetaAndAssetCtxs(pub Meta, pub Vec<AssetCtx>);
 
-/// `perpDexs`: `[null, …]` (the first dex is null). The sim serves the first
-/// dex only (multi-dex is deferred — docs/INTEGRATION.md).
+/// `perpDexs`: `[null, …]` (the first dex is null). The sim caches and
+/// serves the upstream list verbatim — its order is the HIP-3 asset index's
+/// dex namespace. Each dex's balances and collateral are its own ledger.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PerpDex {
     pub name: String,
     pub full_name: String,
     pub deployer: Address,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// The venue sends the key as `null` when there is no updater: served
+    /// verbatim, not omitted.
     pub oracle_updater: Option<Address>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub fee_recipient: Option<Address>,
     /// Per-coin OI caps (the venue's credit terms; the sim's feed reads them).
     pub asset_to_streaming_oi_cap: Vec<(String, Decimal)>,
@@ -533,7 +864,7 @@ pub(crate) struct PerpDex {
     pub sub_deployers: Vec<(String, Vec<Address>)>,
 }
 
-/// `l2Book`: exactly two sides, ≤20 levels each (daloc's gate). `n` is the
+/// `l2Book`: exactly two sides, ≤20 levels each (the consumer's gate). `n` is the
 /// order count per level.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -561,7 +892,9 @@ pub(crate) struct ActiveAssetData {
     pub user: Address,
     pub coin: String,
     pub leverage: Leverage,
+    #[serde(serialize_with = "decimal_nano::serialize_pair")]
     pub max_trade_szs: [Decimal; 2],
+    #[serde(serialize_with = "decimal_nano::serialize_pair")]
     pub available_to_trade: [Decimal; 2],
     #[serde(serialize_with = "decimal_nano::serialize")]
     pub mark_px: Decimal,
@@ -586,8 +919,19 @@ pub(crate) struct SpecialStatus {
 }
 
 /// `allMids`: a plain `{coin: px}` map (HIP-3 keys are `"#<id>"`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub(crate) struct AllMids(pub BTreeMap<String, Decimal>);
+
+impl Serialize for AllMids {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (coin, px) in &self.0 {
+            map.serialize_entry(coin, &decimal_nano::text(px))?;
+        }
+        map.end()
+    }
+}
 
 /// `spotMeta`: the spot token registry (`token` indices the spot state keys
 /// by) + the pair universe.
@@ -645,7 +989,7 @@ pub(crate) struct SpotPair {
     pub is_canonical: bool,
 }
 
-/// `userAbstraction`: the account mode enum (daloc refuses
+/// `userAbstraction`: the account mode enum (the consumer refuses
 /// `portfolioMargin`/`dexAbstraction`; unknown users serve `default`).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -784,6 +1128,52 @@ mod tests {
         assert_eq!(dex.sub_deployers[0].1.len(), 1);
     }
 
+    /// A builder dex's meta round-trips in the real shape: the three
+    /// builder-only row fields survive and a default-dex row never grows them;
+    /// `perpDexs` sends the absent updater/recipient as explicit nulls.
+    #[test]
+    fn a_builder_meta_and_perp_dex_round_trip_in_the_real_shape() {
+        let raw = serde_json::json!({
+            "universe": [{
+                "szDecimals": 3, "name": "xyz:TSLA", "maxLeverage": 10,
+                "marginTableId": 10, "onlyIsolated": true, "isDelisted": false,
+                "growthMode": "enabled",
+                "lastFeeScaleChangeTime": "2025-11-20T10:00:00.000000",
+                "deployerFeeScale": "1.0"
+            }],
+            "marginTables": [],
+            "collateralToken": 360
+        });
+        let meta: Meta = serde_json::from_value(raw.clone()).unwrap();
+        let row = &meta.universe[0];
+        assert_eq!(row.growth_mode.as_deref(), Some("enabled"));
+        assert_eq!(row.deployer_fee_scale.as_deref(), Some("1.0"));
+        let back = serde_json::to_value(&meta).unwrap();
+        assert_eq!(back["universe"][0], raw["universe"][0]);
+        assert_eq!(back["collateralToken"], 360);
+        // A default-dex row carries none of them.
+        let plain: Meta = serde_json::from_str(
+            r#"{"universe":[{"szDecimals":5,"name":"BTC","maxLeverage":40}],"marginTables":[],"collateralToken":0}"#,
+        )
+        .unwrap();
+        let plain = serde_json::to_value(&plain).unwrap();
+        assert!(plain["universe"][0].get("growthMode").is_none());
+        assert!(plain["universe"][0].get("deployerFeeScale").is_none());
+
+        let dex: PerpDex = serde_json::from_value(serde_json::json!({
+            "name": "xyz", "fullName": "XYZ",
+            "deployer": "0x0000000000000000000000000000000000000001",
+            "oracleUpdater": null, "feeRecipient": null,
+            "assetToStreamingOiCap": [], "subDeployers": []
+        }))
+        .unwrap();
+        let served = serde_json::to_value(&dex).unwrap();
+        assert_eq!(served["oracleUpdater"], serde_json::Value::Null);
+        assert_eq!(served["feeRecipient"], serde_json::Value::Null);
+        assert!(served.as_object().unwrap().contains_key("oracleUpdater"));
+        assert!(served.as_object().unwrap().contains_key("feeRecipient"));
+    }
+
     #[test]
     fn requests_parse_by_tag() {
         let r: InfoRequest = serde_json::from_str(
@@ -803,13 +1193,37 @@ mod tests {
             }
         ));
         let r: InfoRequest = serde_json::from_str(
-            r#"{"type":"userFills","user":"0x0000000000000000000000000000000000000001"}"#,
+            r#"{"type":"userFees","user":"0x0000000000000000000000000000000000000001"}"#,
         )
         .unwrap();
         assert_eq!(r, InfoRequest::Unrouted);
+        let r: InfoRequest = serde_json::from_str(
+            r#"{"type":"userNonFundingLedgerUpdates","user":"0x0000000000000000000000000000000000000001"}"#,
+        )
+        .unwrap();
+        assert_eq!(r.kind(), "userNonFundingLedgerUpdates");
+        for (body, kind) in [
+            (r#"{"type":"allPerpMetas"}"#, "allPerpMetas"),
+            (
+                r#"{"type":"perpConciseAnnotations"}"#,
+                "perpConciseAnnotations",
+            ),
+            (r#"{"type":"perpCategories"}"#, "perpCategories"),
+        ] {
+            let r: InfoRequest = serde_json::from_str(body).unwrap();
+            assert_eq!(r.kind(), kind);
+        }
     }
 
-    /// The exact live sample (docs, measured): the identity daloc gates on
+    /// An explicit `dex: null` is not "the default dex": the venue refuses it
+    /// with its 422 (measured on every dex-scoped info type).
+    #[test]
+    fn an_explicit_null_dex_is_refused() {
+        let body = r#"{"type":"meta","dex":null}"#;
+        assert!(serde_json::from_str::<InfoRequest>(body).is_err());
+    }
+
+    /// The exact live sample (docs, measured): the identity the consumer gates on
     /// holds numerically on the real wire shape.
     #[test]
     #[allow(
@@ -852,7 +1266,7 @@ mod tests {
         }"#;
         let s: ClearinghouseState = serde_json::from_str(raw).unwrap();
         let p = &s.asset_positions[0].position;
-        // The identity daloc gates on: accountValue == totalRawUsd + Σ
+        // The identity the consumer gates on: accountValue == totalRawUsd + Σ
         // signed(positionValue), where the wire's positionValue is unsigned
         // and the sign comes from szi (`|szi|·mark` under the hood).
         let signed = if p.szi.is_sign_negative() {
@@ -945,17 +1359,16 @@ fn default_true() -> bool {
     true
 }
 
-/// The `/exchange` body: the venue's compact action shape. The devnet reads
-/// the acting account from `user` (the real venue derives it from the
-/// signature) and accepts `signature` without checking it.
+/// The `/exchange` body: the venue's compact action shape. As on the venue,
+/// the acting account is recovered from `signature` (api/signing.rs); a body
+/// that names `user` is the keyless harness shape instead.
 #[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ExchangeBody {
     pub action: ExchangeAction,
-    /// The acting account. The real venue derives it from the signature; the
-    /// devnet has no keys, so it reads the field (the documented analogue).
-    /// Optional in the body so the SDK's `noop` (which carries no `user`)
-    /// parses; an order without it refuses by name.
+    /// The keyless harness's acting account (the anvil-impersonation
+    /// analogue): when present it is read as named and the signature is not
+    /// checked. A venue client sends none, and its signer is recovered.
     #[serde(default)]
     pub user: Option<Address>,
     #[serde(default)]
@@ -983,8 +1396,8 @@ pub(crate) struct ActionTagInner {
     pub r#type: String,
 }
 
-/// The EIP-712 signature's fields (accepted, never verified): the devnet
-/// reads only its presence and shape.
+/// The EIP-712 signature's fields: the signer is recovered from them when
+/// the body names no `user` (api/signing.rs).
 #[derive(Debug, serde::Deserialize)]
 pub(crate) struct Signature {
     pub r: String,
@@ -993,17 +1406,26 @@ pub(crate) struct Signature {
 }
 
 impl Signature {
-    /// Whether the signature is shaped like the venue's (nonempty `r`/`s`).
-    /// The devnet never verifies it — the anvil-impersonation analogue.
+    /// Whether the signature is shaped like the venue's (nonempty `r`/`s`):
+    /// the order log's `signed` field.
     pub(crate) fn is_shaped(&self) -> bool {
         !self.r.is_empty() && !self.s.is_empty()
     }
 }
 
-/// The action, tagged by `type`. `order` and `noop` are modeled; every other
-/// tag the venue defines lands in `Unmodeled` and is refused by name.
+/// The action, tagged by `type`: the L1 actions (hashed as msgpack) and the
+/// user-signed ones (`usdClassTransfer`, `sendAsset`, ...; their own EIP-712
+/// type, see api/signing.rs). Their fields are camelCase on the wire; only
+/// what the handlers read is named here (the signature covers the raw body).
+/// A tag the venue defines and the sim does not model lands in `Unmodeled`
+/// and is refused by name; a tag the venue does not define is a 422 (see
+/// [`KNOWN_ACTION_TAGS`]).
 #[derive(Debug, serde::Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
 pub(crate) enum ExchangeAction {
     /// The no-operation action (docs): signature-authentication testing with
     /// no side effects. Answers the venue's no-data success envelope.
@@ -1014,8 +1436,8 @@ pub(crate) enum ExchangeAction {
         #[serde(default)]
         grouping: Option<Grouping>,
         /// The optional builder fee (docs: `{"b": address, "f": tenths of a
-        /// basis point}`): refused by name — fees are a research lane, and a
-        /// fill that silently skips the fee would lie.
+        /// basis point}`): accepted when the account approved that builder for
+        /// at least `f`, and charged on every fill of the order.
         #[serde(default)]
         builder: Option<Builder>,
     },
@@ -1067,9 +1489,140 @@ pub(crate) enum ExchangeAction {
         is_cross: bool,
         leverage: u32,
     },
+    /// `{"type":"usdClassTransfer","amount":"1.5","toPerp":true,...}`: USDC
+    /// between the account's spot wallet and its default perp dex.
+    UsdClassTransfer { amount: String, to_perp: bool },
+    /// `{"type":"sendAsset","destination":..,"sourceDex":..,"destinationDex":..,
+    /// "token":..,"amount":..,"fromSubAccount":..}`: a token between two
+    /// wallets (the spot wallet is dex `"spot"`, the default dex `""`).
+    SendAsset {
+        destination: String,
+        source_dex: String,
+        destination_dex: String,
+        token: String,
+        amount: String,
+        #[serde(default)]
+        from_sub_account: String,
+    },
+    /// `{"type":"agentSendAsset", ...}`: `sendAsset` signed by an agent for the
+    /// owner's own account. The docs require `destination` to match the source
+    /// address ("Destination must match the source address"), so this moves the
+    /// owner's funds between its own wallets only; the agent's authority is the
+    /// harness envelope's `user` (the sim does not verify signatures).
+    AgentSendAsset {
+        destination: String,
+        source_dex: String,
+        destination_dex: String,
+        token: String,
+        amount: String,
+        #[serde(default)]
+        from_sub_account: String,
+    },
+    /// `{"type":"spotSend","destination":..,"token":"NAME:id","amount":..}`.
+    SpotSend {        destination: String,
+        token: String,
+        amount: String,
+    },
+    /// `{"type":"usdSend","destination":..,"amount":..}`: USDC between two
+    /// accounts' default perp dexes.
+    UsdSend { destination: String, amount: String },
+    /// `withdraw3`: bridges USDC out through Arbitrum (refused by name).
+    Withdraw3,
+    /// `{"type":"approveAgent","agentAddress":..,"agentName":..}`: the same
+    /// registration CoreWriter action 9 makes.
+    ApproveAgent {
+        agent_address: Address,
+        #[serde(default)]
+        agent_name: Option<String>,
+    },
+    /// `{"type":"approveBuilderFee","maxFeeRate":"0.01%","builder":..}`.
+    ApproveBuilderFee {
+        max_fee_rate: String,
+        builder: Address,
+    },
+    /// `{"type":"userSetAbstraction","user":..,"abstraction":"unifiedAccount"}`.
+    UserSetAbstraction { user: Address, abstraction: String },
+    /// `{"type":"agentSetAbstraction","abstraction":"i"|"u"|"p"}` (an L1
+    /// action: the account's agent may sign it).
+    AgentSetAbstraction { abstraction: String },
     #[serde(other)]
     Unmodeled,
 }
+
+impl ExchangeAction {
+    /// Whether the action is user-signed (the account's own key, the
+    /// `HyperliquidSignTransaction` domain) rather than an L1 action an API
+    /// wallet may sign.
+    pub(crate) fn is_user_signed(&self) -> bool {
+        matches!(
+            self,
+            Self::UsdClassTransfer { .. }
+                | Self::SendAsset { .. }
+                | Self::AgentSendAsset { .. }
+                | Self::SpotSend { .. }
+                | Self::UsdSend { .. }
+                | Self::Withdraw3
+                | Self::ApproveAgent { .. }
+                | Self::ApproveBuilderFee { .. }
+                | Self::UserSetAbstraction { .. }
+        )
+    }
+}
+
+/// Every action tag the real venue defines. A body whose tag is not in this
+/// list is a 422 (measured: the venue answers an unknown tag with its
+/// deserialization failure, not an `err` envelope); a listed tag the sim does
+/// not model is refused by name.
+pub(crate) const KNOWN_ACTION_TAGS: &[&str] = &[
+    "order",
+    "cancel",
+    "cancelByCloid",
+    "modify",
+    "batchModify",
+    "scheduleCancel",
+    "updateLeverage",
+    "updateIsolatedMargin",
+    "topUpIsolatedOnlyMargin",
+    "twapOrder",
+    "twapCancel",
+    "reserveRequestWeight",
+    "noop",
+    "setReferrer",
+    "registerReferrer",
+    "claimRewards",
+    "vaultTransfer",
+    "createVault",
+    "vaultModify",
+    "vaultDistribute",
+    "createSubAccount",
+    "subAccountModify",
+    "subAccountTransfer",
+    "subAccountSpotTransfer",
+    "spotUser",
+    "usdSend",
+    "spotSend",
+    "withdraw3",
+    "usdClassTransfer",
+    "sendAsset",
+    "tokenDelegate",
+    "cDeposit",
+    "cWithdraw",
+    "approveAgent",
+    "approveBuilderFee",
+    "convertToMultiSigUser",
+    "multiSig",
+    "evmUserModify",
+    "userDexAbstraction",
+    "userSetAbstraction",
+    "agentSetAbstraction",
+    "setDisplayName",
+    "perpDeploy",
+    "spotDeploy",
+    "linkStakingUser",
+    "borrowLend",
+    "validatorL1Stream",
+    "finalizeEvmContract",
+];
 
 /// One `cancel` entry (docs: `a` asset, `o` oid).
 #[derive(Debug, serde::Deserialize)]
@@ -1156,23 +1709,20 @@ fn decimal_or_refuse(what: &str, s: &str) -> Result<Decimal> {
 }
 
 impl OrderAction {
-    /// The compact action → the lane's order: the asset index resolves
-    /// through the live meta (unknown = a named refusal), size and limit are
-    /// decimal strings; the tif decides what rests (the sim's `place` owns
-    /// the semantics).
+    /// The compact action → the lane's order: the asset id resolves through
+    /// `coin_of_asset` (the feed's one resolver: unknown = a named refusal),
+    /// size and limit are decimal strings; the tif decides what rests (the
+    /// sim's `place` owns the semantics).
     pub(crate) fn to_order(
         &self,
-        meta: Option<&crate::wire::Meta>,
+        coin_of_asset: impl Fn(u32) -> Option<String>,
     ) -> Result<crate::sim::order::Order> {
-        let coin = meta
-            .and_then(|m| m.universe.get(self.a as usize))
-            .map(|a| a.name.clone())
-            .ok_or_else(|| {
-                Error::bad_request(format!(
-                    "unknown asset index {} (the live meta has not landed, or is shorter)",
-                    self.a
-                ))
-            })?;
+        let coin = coin_of_asset(self.a).ok_or_else(|| {
+            Error::bad_request(format!(
+                "unknown asset index {} (the live meta has not landed, or is shorter)",
+                self.a
+            ))
+        })?;
         let size: Decimal = decimal_or_refuse("size", &self.s)?;
         let limit_px = match &self.p {
             Some(p) => Some(decimal_or_refuse("limit price", p)?),
@@ -1326,4 +1876,73 @@ pub(crate) struct CancelData {
 pub(crate) struct ExchangeResponse {
     pub status: &'static str,
     pub response: String,
+}
+
+#[cfg(test)]
+mod absorb_tests {
+    use super::Meta;
+
+    fn meta(universe: &str, tables: &str) -> Meta {
+        serde_json::from_str(&format!(
+            r#"{{"universe":[{universe}],"marginTables":[{tables}]}}"#
+        ))
+        .expect("a well-formed meta")
+    }
+
+    /// Two dexes may both number a margin table `20`. Absorbing one into the
+    /// other must renumber, never let the account plane apply another dex's
+    /// tiers: a HIP-3 position silently priced at the core table's leverage
+    /// is the exact failure this merge exists to prevent.
+    #[test]
+    fn an_absorbed_dex_keeps_its_own_margin_tiers() {
+        let mut core = meta(
+            r#"{"name":"BTC","szDecimals":5,"maxLeverage":40,"marginTableId":20}"#,
+            r#"[20,{"description":"","marginTiers":[{"lowerBound":"0","maxLeverage":40}]}]"#,
+        );
+        let xyz = meta(
+            r#"{"name":"xyz:NVDA","szDecimals":2,"maxLeverage":10,"marginTableId":20}"#,
+            r#"[20,{"description":"","marginTiers":[{"lowerBound":"0","maxLeverage":10}]}]"#,
+        );
+
+        core.absorb(xyz);
+
+        assert_eq!(core.asset("BTC").unwrap().margin_table_id, Some(20));
+        let nvda_id = core.asset("xyz:NVDA").unwrap().margin_table_id;
+        assert_ne!(
+            nvda_id,
+            Some(20),
+            "a colliding id is renumbered, never shared"
+        );
+        assert_eq!(
+            core.margin_table("BTC").unwrap().margin_tiers[0].max_leverage,
+            40
+        );
+        assert_eq!(
+            core.margin_table("xyz:NVDA").unwrap().margin_tiers[0].max_leverage,
+            10
+        );
+    }
+
+    /// A repeated poll of the same dex is idempotent: the universe and the
+    /// table list do not grow, so a per-poll absorb cannot inflate the
+    /// account-plane view (or shift an id an asset already points at).
+    #[test]
+    fn absorbing_the_same_dex_twice_changes_nothing() {
+        let mut core = meta(
+            r#"{"name":"BTC","szDecimals":5,"maxLeverage":40,"marginTableId":1}"#,
+            r#"[1,{"description":"","marginTiers":[{"lowerBound":"0","maxLeverage":40}]}]"#,
+        );
+        let xyz = meta(
+            r#"{"name":"xyz:NVDA","szDecimals":2,"maxLeverage":10,"marginTableId":7}"#,
+            r#"[7,{"description":"","marginTiers":[{"lowerBound":"0","maxLeverage":10}]}]"#,
+        );
+        core.absorb(xyz.clone());
+        let once = (core.universe.len(), core.margin_tables.len());
+        core.absorb(xyz);
+        assert_eq!((core.universe.len(), core.margin_tables.len()), once);
+        assert_eq!(
+            core.margin_table("xyz:NVDA").unwrap().margin_tiers[0].max_leverage,
+            10
+        );
+    }
 }

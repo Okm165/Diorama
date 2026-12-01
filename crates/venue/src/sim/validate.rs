@@ -10,10 +10,14 @@ use rust_decimal::Decimal;
 
 /// The shared order validations — size, tick/lot, the $10 minimum, and the
 /// freshness window — used by the walk and every resting path.
+/// `position_szi` is the account's current signed position on the order's
+/// coin (`None` when the account is unknown or flat). Only the minimum-value
+/// exception reads it: a reduce-only order that closes the position is exempt.
 pub(crate) fn validate_order(
     feed: &MarketFeed,
     meta: Option<&crate::wire::Meta>,
     req: &Order,
+    position_szi: Option<Decimal>,
 ) -> Result<()> {
     // An unknown coin is a permanent refusal, not a warming one: the meta is
     // the venue's served universe, so a name it does not carry can never warm
@@ -50,7 +54,7 @@ pub(crate) fn validate_order(
         ));
     }
     validate_tick_lot(meta, req)?;
-    validate_min_notional(feed, req)?;
+    validate_min_notional(feed, req, position_szi)?;
     validate_price_band(feed, req)?;
     validate_order_value(feed, meta, req)?;
     // The freshness discipline (stale ≠ absent): a live-sourced book older
@@ -129,6 +133,12 @@ pub(crate) fn validate_order_value(
     Ok(())
 }
 
+/// The venue's `MAX_DECIMALS` for a perp price (the venue's docs, "Tick and
+/// lot size"): at most `MAX_DECIMALS − szDecimals` decimals.
+pub(crate) const PERP_MAX_DECIMALS: u32 = 6;
+/// The same bound for a spot price.
+pub(crate) const SPOT_MAX_DECIMALS: u32 = 8;
+
 /// The venue's tick/lot rules (the venue's docs): a size carries at most
 /// the asset's `szDecimals` decimals; a price at most 5 significant figures
 /// and at most `6 − szDecimals` decimals (an integer price is always valid).
@@ -146,17 +156,32 @@ pub(crate) fn validate_tick_lot(meta: Option<&crate::wire::Meta>, req: &Order) -
     let Some(px) = req.limit_px else {
         return Ok(());
     };
+    validate_price(&req.coin, px, sz_dec, PERP_MAX_DECIMALS)
+}
+
+/// The venue's price rule, one body for both lanes: at most 5 significant
+/// figures and at most `max_decimals − szDecimals` decimals (`max_decimals`
+/// is 6 for a perp, 8 for a spot pair); an integer price is always valid. An
+/// order that breaks it is refused by the venue, and one sent through
+/// CoreWriter is dropped without a revert — so a lane that skips this rule
+/// fills an order the real venue never sees.
+pub(crate) fn validate_price(
+    coin: &str,
+    px: Decimal,
+    sz_decimals: u32,
+    max_decimals: u32,
+) -> Result<()> {
     if px.fract().is_zero() {
         return Ok(()); // an integer price is always valid
     }
-    let max_dec = 6u32.saturating_sub(sz_dec);
+    let max_dec = max_decimals.saturating_sub(sz_decimals);
     if px.scale() > max_dec {
-        // The venue's tick-size refusal (its tick is 10^(6 − szDecimals)).
-        tracing::warn!(coin = %req.coin, price = %px, max_dec, "order refused: tick size");
+        // The venue's tick-size refusal (its tick is 10^(MAX_DECIMALS − szDecimals)).
+        tracing::warn!(coin = %coin, price = %px, max_dec, "order refused: tick size");
         return Err(Error::bad_request("Price must be divisible by tick size."));
     }
     if significant_digits(px) > 5 {
-        tracing::warn!(coin = %req.coin, price = %px, "order refused: significant figures");
+        tracing::warn!(coin = %coin, price = %px, "order refused: significant figures");
         return Err(Error::bad_request(
             "Order price has more than 5 significant figures.",
         ));
@@ -198,11 +223,40 @@ pub(crate) fn validate_trigger_side(
     Ok(())
 }
 
+/// Whether a reduce-only order **fully closes** the account's position on the
+/// coin: a sell against a long, a buy against a short, with size at least the
+/// position's. The venue's own exception to the minimum (exchange docs: "an
+/// order that exactly closes a position with reduce-only bypasses this
+/// minimum"); without it a position worth under $10 could never be closed and
+/// a dust liquidation would be refused by the book and escalate to the vault.
+fn closes_position(req: &Order, position_szi: Option<Decimal>) -> bool {
+    if !req.reduce_only {
+        return false;
+    }
+    let Some(szi) = position_szi.filter(|s| !s.is_zero()) else {
+        return false;
+    };
+    match (req.is_buy, szi.is_sign_negative()) {
+        (false, false) => req.size >= szi,
+        (true, true) => req.size >= -szi,
+        _ => false,
+    }
+}
+
 /// The venue's minimum order value: a perp order's notional (size × the
 /// limit, else the mark) is at least $10. The refusal is the venue's own
 /// string from the exchange docs' error sample ("Order must have minimum
-/// value of $10."), so a client matching on it sees the real message.
-pub(crate) fn validate_min_notional(feed: &MarketFeed, req: &Order) -> Result<()> {
+/// value of $10."), so a client matching on it sees the real message. A
+/// reduce-only order that fully closes the position is exempt (see
+/// [`closes_position`]).
+pub(crate) fn validate_min_notional(
+    feed: &MarketFeed,
+    req: &Order,
+    position_szi: Option<Decimal>,
+) -> Result<()> {
+    if closes_position(req, position_szi) {
+        return Ok(());
+    }
     let notional = if let Some(px) = req.limit_px {
         super::account::mul(req.size, px, "order notional")?
     } else {

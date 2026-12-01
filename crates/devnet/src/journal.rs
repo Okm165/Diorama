@@ -43,6 +43,17 @@ pub enum JournalEntry {
 }
 
 impl JournalEntry {
+    /// The key this entry restores: two entries with one key undo the same
+    /// thing.
+    fn key(&self) -> (u8, Address, U256) {
+        match self {
+            JournalEntry::Storage { address, slot, .. } => (0, *address, *slot),
+            JournalEntry::Balance { address, .. } => (1, *address, U256::ZERO),
+            JournalEntry::Nonce { address, .. } => (2, *address, U256::ZERO),
+            JournalEntry::Code { address, .. } => (3, *address, U256::ZERO),
+        }
+    }
+
     /// The undo write this entry restores.
     fn to_write(&self) -> Write {
         match self {
@@ -166,6 +177,34 @@ impl Journal {
         // The shared atomic writer: a crash mid-write must not leave a
         // truncated file that parses as a shorter, valid journal.
         crate::store::save_bytes(&path, buf.as_bytes(), ARTIFACT)
+    }
+
+    /// Add entries to a block that may already have some: the engine's own
+    /// writes (a deal, a feed answer) land at the devnet's current coordinate,
+    /// and several of them share one block. [`Self::record`] replaces the
+    /// block's file, so a second write at the same block erased the first
+    /// one's undo entry and a rewind left that write in place (a feed control
+    /// that wrote three slots kept the undo of the last one only).
+    ///
+    /// A key already recorded for the block keeps its entry: the first
+    /// before-value is the state before the block's writes, and a later one is
+    /// one of the block's own values.
+    pub fn append(&self, block: u64, entries: &[JournalEntry]) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut all = if self.has_entry(block)? {
+            self.load(block)?
+        } else {
+            Vec::new()
+        };
+        let mut seen: std::collections::BTreeSet<_> = all.iter().map(JournalEntry::key).collect();
+        for entry in entries {
+            if seen.insert(entry.key()) {
+                all.push(entry.clone());
+            }
+        }
+        self.record(block, &all)
     }
 
     /// Does a journal file exist for this block?
@@ -381,6 +420,46 @@ impl BeforeValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two writes at one block keep both undo entries, and a key written twice
+    /// keeps its first before-value (`record` alone kept the last call's).
+    #[test]
+    fn appended_entries_share_a_block_and_the_first_before_value_stands() {
+        let dir = crate::test_dir("journal-append");
+        let j = Journal::new(dir.clone(), 10).unwrap();
+        let slot = |n: u64, before: u64| JournalEntry::Storage {
+            address: Address::repeat_byte(1),
+            slot: U256::from(n),
+            before: U256::from(before),
+        };
+        j.append(7, &[slot(1, 10)]).unwrap();
+        j.append(7, &[slot(2, 20), slot(1, 11)]).unwrap();
+        j.append(7, &[]).unwrap();
+        let befores: Vec<(U256, U256)> = j
+            .load(7)
+            .unwrap()
+            .into_iter()
+            .map(|e| match e {
+                JournalEntry::Storage { slot, before, .. } => (slot, before),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            befores,
+            vec![
+                (U256::from(1u64), U256::from(10u64)),
+                (U256::from(2u64), U256::from(20u64)),
+            ]
+        );
+        // A balance and a storage slot of one account are two keys.
+        let balance = JournalEntry::Balance {
+            address: Address::repeat_byte(1),
+            before: U256::from(5u64),
+        };
+        j.append(7, std::slice::from_ref(&balance)).unwrap();
+        assert_eq!(j.load(7).unwrap().len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn journal_roundtrip_and_prune() {

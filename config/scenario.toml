@@ -1,0 +1,194 @@
+# The scenario table: where one asset's price lives on each plane of the
+# harness, and who writes the chain-999 pools.
+#
+# Two readers. `scripts/price.sh` (make price / price-reset / feed-outage /
+# pool-hold / price-status) reads the asset rows. The venue simulator mounts
+# this file and reads the chain-999 rows: it is the one sender of every pool
+# move (the arbitrageur between scenarios, the scenario verb's own pool step),
+# so a pool's standing writer is declared where the scenario that moves the
+# same pool is declared. `make config-check` validates the file; an unknown key
+# is an error.
+#
+# A price scenario moves all of an asset's planes to one number, because a
+# consumer refuses a scenario in which they disagree: the venue's mark and
+# oracle, the on-chain feed on every chain that has one, and the AMM pool a
+# sale goes through.
+#
+#   venue      the simulator's markets for the asset, space-separated (a perp,
+#              a spot pair). The first one is the reference: a percentage move
+#              is taken from it, and the asset's pool is held to it (a perp's
+#              oracle price, a spot pair's mid).
+#   feed_1     the feed's name on the mainnet engine's GET /admin/feed
+#   feed_999   the feed's name on the venue engine's GET /admin/feed
+#   pool_999   a v3 pool on chain 999 that prices the asset against USDC, with
+#              token_999 the asset's own token in it
+#   arbitrage  required beside pool_999: whether the arbitrageur keeps the pool
+#              at the reference between scenarios (true), or the scenario verb
+#              is its only writer and it drifts in between (false)
+#
+# An asset that is not listed here and is the name of both a simulator market
+# and a chain-999 feed (the simulator's prints, e.g. xyz:GOLD) needs no row:
+# its venue market and its feed carry the same name.
+#
+# Chain 1 names no pool on purpose. Its pools are forked mainnet pools the
+# engine mirrors from the source at every block, so they already carry the
+# real market's arbitrage, and a swap large enough to move one would leave a
+# pool that is half the scenario's and half mainnet's. A chain-1 scenario
+# moves the feed and the venue; a sale there still executes at the real market
+# price.
+#
+# ---- the arbitrageur (chain 999) ---------------------------------------------
+#
+# A chain-999 pool is the fork pin's state plus the devnet's own swaps: the
+# follow cannot mirror a pool's storage, so nothing of the real market's flow
+# reaches it. The venue's price keeps moving (the simulator follows the live
+# venue), and without a trader the pool walks out of its own fee band - the
+# consumer then prices a sale against a pool the oracle disagrees with
+# (measured 2026-11-25: WHYPE/USDC 1.27 % from the venue's oracle within an
+# hour of a manual reset). The arbitrageur is that trader.
+#
+# The rule, per kept pool and pass:
+#
+#   * the reference is the venue's price for the row's first market;
+#   * it trades only when the pool is outside its own fee band around the
+#     reference, |pool / reference - 1| > fee tier / 1e6 - the same test
+#     `make substrate-attest` applies, and the point at which a real
+#     arbitrageur's trade starts to pay. Inside the band it does nothing;
+#   * the swap stops at the reference, not at the band's edge. A real
+#     arbitrageur stops at the edge because the last unit there earns nothing,
+#     and the rest of a real pool's flow carries the price inward. Here it is
+#     the pool's only flow, it runs once per interval while the venue's oracle
+#     ticks in between, and a pool left on the edge is outside the band again
+#     on the next tick against it (the upper edge, reference / (1 - fee), is
+#     already outside the consumer's symmetric band). Stopping at the
+#     reference leaves the whole fee tier as margin on both sides;
+#   * no threshold but the pool's own fee tier, read from the pool.
+#
+# How scenarios and the arbitrageur meet:
+#
+#   * whatever moves the venue's price moves the reference, and the pool is
+#     traded after it: `make price` (the venue is owned at the scenario's
+#     number; the verb also steps the pool there itself, at once), the
+#     simulator's /control/crash, /control/rally and /control/price, and
+#     `make price-reset` (the live market again). The posture does not
+#     matter: a `MODE=market` move (served without controlOwned) is followed
+#     exactly like an owned one;
+#   * a perp-only hold (`make basis`) is NOT followed: the reference stays the
+#     live market underneath it, so the pool stays where the market is and the
+#     perp opens a basis against it. The basis verb is how the perp moves alone;
+#   * what moves only a chain feed leaves the pool with the venue:
+#     `make feed-outage`, and `make price` for an asset with no venue market
+#     (USDC, STETH). The feed ages or disagrees; the market still trades;
+#   * a swap that moves the pool away from the venue - a liquidation's sale
+#     above all - is traded back once it is outside the band, which is what
+#     makes a liquidation drill sell at a price the oracle agrees with;
+#   * a scenario that wants the pool away from the venue holds it:
+#     `make pool-hold ASSET=WHYPE SECS=600 [PCT=-5 | PRICE=58]` stops the
+#     arbitrageur on that pool until the expiry (and swaps the pool to the
+#     dislocated price first, when one is given). The hold ends at its expiry,
+#     at `make price-reset`, or with the simulator process;
+#     `make substrate-attest` and `make price-status` print it while it lasts;
+#   * a stalled venue plane (/control/stall, or a venue outage) is no
+#     reference: nothing is traded until the venue speaks again.
+
+[chain.999]
+# The swap router a pool move goes through (SwapRouter02's exactInputSingle
+# with a sqrtPriceLimitX96: the swap stops at the target price and takes only
+# the input it needed).
+swap_router = "0x6D99e7f6747AF2cDbB5164b6DD50e40D4fDe1e77"
+# The same deployment's QuoterV2 (the quoter the consumer's swap-rate feeds
+# read). It sizes a move before anything is sent: quoteExactOutputSingle with
+# the target as the price limit answers the exact input the swap will consume,
+# ticks crossed included (measured 2026-11-25: 14,146.271607 USDC to close a
+# 1.18 % gap across three initialized ticks; the router took exactly that).
+swap_quoter = "0x03A918028f22D9E1473B7959C927AD7425A45C7C"
+
+[chain.999.arbitrageur]
+# The sender of every pool move on chain 999 - the arbitrageur's passes and
+# the scenario verb's pool step alike (anvil signs for any address).
+account = "0x00000000000000000000000000000000005ce0a1"
+# One pass over the kept pools every two seconds: two of V's one-second
+# blocks, the time a swap takes to be mined and read back. A pool is outside
+# its band for at most a pass that had already begun plus the one that trades
+# it, which is the wait `make substrate-attest` allows before it fails a kept
+# pool.
+interval_ms = 2000
+# Gas. The account's native balance is set to this whenever it holds less
+# (the rule the Core<->EVM system addresses follow). 1 HYPE: the largest move
+# measured (WHYPE -30 %, 52 ticks) costs 1.3M gas, 0.0013 HYPE at V's 1 gwei.
+gas_stipend_wei = "1000000000000000000"
+
+# The inventory: the only tokens the harness mints for pool moves. When a move
+# needs more of a token than the account holds, the engine's faucet
+# (POST /admin/deal) sets the account's balance of that token to the row's
+# amount, and the simulator logs the refill; a move that needs more than the
+# row is refused loudly with the amount it needed, and nothing is sent. The
+# faucet stands in for the leg this harness does not simulate: a real
+# arbitrageur sells on the venue what it bought in the pool and brings the
+# proceeds back.
+#
+# Sized from the pools as measured 2026-11-25 (the quoter's own answers):
+#   WHYPE/USDC 0.30 %   a band-width correction (0.30 %)      3,591 USDC or 58.8 WHYPE
+#                       today's hourly drift (1.2 %)         14,146 USDC
+#                       a +30 % scenario                    329,770 USDC
+#                       a -30 % scenario                      3,667 WHYPE
+#   USDT0/USDC 0.01 %   one basis point                       2,094 USDT0 or 2,092 USDC
+#                       a depeg to 0.97                      13,205 USDT0
+# Each row funds the largest of those three times over, so a refill is rare
+# and a scenario never waits on one.
+[[chain.999.arbitrageur.stock]]
+# USDC (both pools are quoted in it)
+token = "0xb88339CB7199B77E23DB6E890353E22632Ba630f"
+amount = 1000000
+
+[[chain.999.arbitrageur.stock]]
+# WHYPE
+token = "0x5555555555555555555555555555555555555555"
+amount = 16000
+
+[[chain.999.arbitrageur.stock]]
+# USDT0
+token = "0xB8CE59FC3717ada4C02eaDF9682A9e934F625ebb"
+amount = 1000000
+
+[asset.WHYPE]
+venue = "HYPE @107"
+feed_999 = "WHYPE/USD"
+# WHYPE/USDC 0.3 % (measured 2026-11-25: 9,505 WHYPE and 203,075 USDC). Held to
+# the venue's HYPE oracle: the price the pool's real counterpart is arbitraged
+# against, and the one `make price` owns during a scenario.
+pool_999 = "0xe712D505572b3f84C1B4deB99E1BeAb9dd0E23c9"
+token_999 = "0x5555555555555555555555555555555555555555"
+arbitrage = true
+
+[asset.WETH]
+venue = "ETH"
+feed_1 = "WETH/USD (guard)"
+
+[asset.WBTC]
+venue = "BTC"
+feed_1 = "WBTC/USD (guard)"
+
+[asset.STETH]
+feed_1 = "STETH/USD (guard)"
+
+[asset.USDC]
+feed_1 = "USDC/USD (guard)"
+feed_999 = "USDC/USD"
+
+[asset.USDT]
+# The venue's USDT0/USDC spot pair. It is the reference, not parity: the
+# consumer prices a USDT0 sale as rate x USDC mark / USDT mark, and both marks
+# are live feeds that follow the market (measured 2026-11-25: USDT/USD
+# 0.99879, USDC/USD 0.99988, ratio 0.99891; the venue's pair 0.998975; the
+# pool at the fork pin 0.998867). A pool held at 1.0 would sit eleven of its
+# own fee widths above the marks it is compared with, and would not follow a
+# depeg at all.
+venue = "@166"
+feed_1 = "USDT/USD (guard)"
+feed_999 = "USDT/USD"
+# USDT0/USDC 0.01 % (the pool the consumer's USDT sale and its 100-tier
+# swap-rate feed go through).
+pool_999 = "0x55443b2A8Ee28dc35172d9e7D8982b4282415356"
+token_999 = "0xB8CE59FC3717ada4C02eaDF9682A9e934F625ebb"
+arbitrage = true

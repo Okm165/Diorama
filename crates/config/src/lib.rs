@@ -7,7 +7,11 @@
 //! are errors at every level.
 //!
 //! `${VAR}` references in string values resolve from the environment at load
-//! time (deploy-time wiring, §19.4). [`Instance::inspect`] is the one entry
+//! time — but the deployment model forbids them: the specialization is
+//! self-sustained (every value hardcoded, mounted as a file) and
+//! `scripts/config-lint.sh` fails on any `${VAR}` in a TOML layer. The
+//! mechanism stays for the tooling and the tests; the audited files carry
+//! none. [`Instance::inspect`] is the one entry
 //! every service and the tooling share: it reports unresolved wiring instead
 //! of failing on it — each service then requires only its own sections by
 //! name (`require_resolved` / `require_resolved_logged`; one instance file,
@@ -18,23 +22,34 @@
 //! and it lives here for exactly that reason).
 
 pub mod boot;
+mod chain_id;
 mod endpoints;
 mod env;
 mod instance;
+mod scenario;
 mod sections;
 
-pub use endpoints::{EndpointGroup, Endpoints, WsEndpoints};
+pub use chain_id::{
+    mirror_chain_id, mirrored_chain_id, CHAIN_ID_ETHEREUM, CHAIN_ID_HYPER_EVM, MIRROR_CHAIN_ID_OFFSET,
+};
+pub use endpoints::{Capability, EndpointEntry, EndpointGroup, Endpoints, WsEndpoints};
 pub use env::{require_resolved, require_resolved_logged};
 
 pub use instance::{
     ChainKind, ChainL1, ChainVenue, Chains, FollowHead, Instance, InstanceMeta, Profile,
     WatchEntry, RETH_STATE_WINDOW_BLOCKS,
 };
+pub use scenario::{
+    ScenarioArbitrageur, ScenarioAsset, ScenarioChain, ScenarioPool, ScenarioStock, ScenarioTable,
+    SCENARIO_POOL_CHAIN,
+};
 pub use sections::{
-    BeaconSection, CctpChain, CctpLane, CctpSection, ClosuresSection, EngineAnvil, EngineReth,
-    EngineSection, FeedBridgeSection, FeedSection, FixedSlotsSpec, HttpSection, JournalSection,
-    LaneFee, LoopsSection, MappingSpec, Probe, RelayerMode, Services, SourceSyncSection, Sweep,
-    VenueSimSection, VerifierSection,
+    BeaconSection, CctpChain, CctpLane, CctpSection, ClosuresSection, EngineAnvil, EngineSection,
+    EngineSource, FeedBridgeSection, FeedSection, FixedSlotsSpec, ForkSourceSection, HttpSection,
+    JournalSection,
+    OracleWord,
+    LaneFee, LoopsSection, MappingSpec, PrintSyncFeed, PrintSyncSection, Probe, RelayerMode,
+    Services, SourceSyncSection, Sweep, VenueSimSection, VerifierSection,
 };
 
 use std::path::Path;
@@ -87,9 +102,9 @@ impl Instance {
 ///
 /// The project layer is the generic/project split: `instance.toml` carries
 /// deployment facts (identity, profile, paths, endpoint references), while
-/// `project = "daloc"` names a `daloc.toml` beside it (gitignored) that
-/// carries the product-specific watchlist, fixtures, probes and endpoint
-/// groups. A deployment without a project file is a generic mirror.
+/// `project = "specialization"` names a gitignored `specialization.toml`
+/// beside it that carries the product-specific watchlist, fixtures, probes and
+/// endpoint groups. A deployment without a project file is a generic mirror.
 fn load_merged(
     path: &Path,
     vars: &[(String, String)],
@@ -138,11 +153,17 @@ fn load_merged(
 }
 
 /// Load the optional project specialization named by `[instance].project`
-/// (or `DIORAMA_PROJECT_FILE`). The path is relative to the instance file;
-/// a bare name gains `.toml` (`project = "daloc"` -> `daloc.toml`). A named
-/// project that is missing is a boot error, never a silent fallback: the
-/// specialization carries addresses and watchlists the mirror must not
-/// invent.
+/// (or `DIORAMA_PROJECT_FILE`). The path is relative to the instance file; a
+/// bare name gains `.toml` (`project = "specialization"` ->
+/// `specialization.toml`). A named project that is missing is a boot error,
+/// never a silent fallback: the specialization carries addresses and
+/// watchlists the mirror must not invent.
+///
+/// The tracked `<name>.example.toml` beside it is the project's base: it holds
+/// the product scope (watch scope, fixtures, probes, closures, markets), and
+/// the live file is merged over it carrying only this host's facts (its
+/// external endpoints, keys and pins). A product fact then has one home, and
+/// a live file copied to another host cannot carry a stale one.
 fn load_project(
     instance_path: &Path,
     over: &toml::Value,
@@ -152,15 +173,35 @@ fn load_project(
         return Ok(None);
     };
     let path = project_path(instance_path, &raw);
-    let src = std::fs::read_to_string(&path).map_err(|source| ConfigError::Read {
-        path: path.clone(),
+    let mut value = parse_project(&path)?;
+    let template = example_of(&path);
+    if template != path && template.exists() {
+        let mut base = parse_project(&template)?;
+        merge(&mut base, value);
+        value = base;
+    }
+    Ok(Some(value))
+}
+
+fn parse_project(path: &Path) -> Result<toml::Value, ConfigError> {
+    let src = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.to_path_buf(),
         source,
     })?;
-    let value: toml::Value = toml::from_str(&src).map_err(|source| ConfigError::Parse {
+    toml::from_str(&src).map_err(|source| ConfigError::Parse {
         what: path.display().to_string(),
         source,
-    })?;
-    Ok(Some(value))
+    })
+}
+
+/// The tracked template beside a project file: `<stem>.example.toml`.
+fn example_of(path: &Path) -> std::path::PathBuf {
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("project");
+    let stem = stem.strip_suffix(".example").unwrap_or(stem);
+    path.with_file_name(format!("{stem}.example.toml"))
 }
 
 /// The project reference: `DIORAMA_PROJECT_FILE` wins, else
@@ -179,10 +220,11 @@ fn project_reference(over: &toml::Value, vars: &[(String, String)]) -> Option<St
 }
 
 /// Resolve the project file beside the instance. A bare name gains `.toml`
-/// (`project = "daloc"` -> `daloc.toml`); a relative path is relative to the
-/// instance file. A missing live file falls back to the tracked
-/// `<name>.example.toml` template (loudly) so a fresh clone's config check
-/// works; a deployment that mounts the real file never takes that branch.
+/// (`project = "specialization"` -> `specialization.toml`); a relative path
+/// is relative to the instance file. A missing live file falls back to the
+/// tracked `<name>.example.toml` template (loudly) so a fresh clone's config
+/// check works; a deployment that mounts the real file never takes that
+/// branch.
 fn project_path(instance_path: &Path, raw: &str) -> std::path::PathBuf {
     let raw = if raw.ends_with(".toml") || raw.contains('/') {
         raw.to_string()
@@ -201,12 +243,7 @@ fn project_path(instance_path: &Path, raw: &str) -> std::path::PathBuf {
     if path.exists() {
         return path;
     }
-    let example = path.with_file_name(format!(
-        "{}.example.toml",
-        path.file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("project")
-    ));
+    let example = example_of(&path);
     if example.exists() && !candidate.is_absolute() {
         tracing::warn!(
             project = %path.display(),
@@ -299,8 +336,8 @@ mod tests {
     /// The wiring the diorama-mainnet instance references (its deploy-time env).
     fn wiring() -> Vec<(String, String)> {
         vars(&[
-            ("RETH_URL", "http://reth:8545"),
-            ("ANVIL_T_URL", "http://anvil-t:8545"),
+            ("EVM_URL", "http://reth:8545"),
+            ("TARGET_RPC_URL", "http://anvil-t:8545"),
             ("BEACON_URL", "http://lighthouse:5052"),
             ("ENGINE_API_URL", "http://reth:8551"),
             ("JWT_PATH", "/secrets/jwt.hex"),
@@ -319,6 +356,7 @@ profile = "mainnet"
 
 [chains.l1]
 kind = "ethereum"
+evm_chain_id = 900000001
 source_url = "http://reth:8545"
 follow = "latest"
 fork_offset = 128
@@ -416,6 +454,7 @@ profile = "venue"
 
 [chains.venue]
 kind = "hyperliquid"
+evm_chain_id = 900000999
 source_url = "http://hl-rpc:8545"
 api_url = "https://api.hyperliquid.xyz"
 ws_url = "wss://api.hyperliquid.xyz/ws"
@@ -440,19 +479,49 @@ port = 8080
 "#
     }
 
+    /// A named oracle word is a feed the follow must already mirror: a word
+    /// that is in no fixed closure would be listed as following its source
+    /// while nothing wrote it, so the load refuses it by name.
     #[test]
-    fn daloc_export_uses_the_manifests_spellings() {
-        // The two `test-endpoints` ConfigMaps are the other surface of these
-        // facts (`k8s/base/nodeports.yaml` + `overlays/diorama-venue/`): one
-        // spelling on both sides, or the harness's env silently carries the
-        // wrong name (the venue is the second chain, so its keys carry the
-        // merge script's `CHAIN_1_` prefix).
+    fn a_named_oracle_word_must_be_one_the_follow_mirrors() {
+        let adapter = "0x00000000000000000000000000000000000000ad";
+        let word = format!(
+            "\n[[services.engine.oracle_words]]\nname = \"WHYPE/USD\"\nadapter = \"{adapter}\"\nslot = \"0x07\"\nfeed = \"0x00000000000000000000000000000000000000fe\"\n"
+        );
+        let unmirrored = format!("{}{word}", minimal_venue_instance());
+        let (inst, _) = load_str(&unmirrored, &[]).expect("the shape loads");
+        let err = inst.check().expect_err("the word is in no closure");
+        let text = format!("{err}");
+        assert!(
+            text.contains("oracle_words[0]") && text.contains("WHYPE/USD"),
+            "{text}"
+        );
+
+        let mirrored = format!(
+            "{}\n[[services.engine.closures.fixed]]\ncontract = \"{adapter}\"\nslots = [\"0x07\"]\n{word}",
+            minimal_venue_instance()
+        );
+        let (inst, _) = load_str(&mirrored, &[]).expect("a mirrored word loads");
+        inst.check().expect("and checks");
+        assert_eq!(engine(&inst).oracle_words.len(), 1);
+        // The scripted heartbeat is the workspace's one number (defaults.toml).
+        assert_eq!(engine(&inst).scripted_feed_heartbeat_secs, 300);
+    }
+
+    #[test]
+    fn client_export_uses_the_manifests_spellings() {
+        // `make endpoints` renders this block beside the loopback forwards
+        // (`harness.env`): one spelling on both sides, or the harness's env
+        // silently carries the wrong name. The keys are the chain-id family
+        // the consumer's loader reads: `CHAIN_1_*` and `CHAIN_999_*`.
         let (inst, _) = load_str(minimal_instance(), &wiring()).unwrap();
         assert_eq!(
-            inst.export_env("daloc").unwrap(),
+            inst.export_env("client").unwrap(),
             vec![
-                "CHAIN_RPC_URL=http://anvil-t.t.svc.cluster.local:8545",
-                "CHAIN_WS_URL=ws://anvil-t.t.svc.cluster.local:8545",
+                "CHAIN_1_CHAIN_ID=1",
+                "CHAIN_1_EVM_CHAIN_ID=900000001",
+                "CHAIN_1_RPC_URL=http://anvil-t.t.svc.cluster.local:8545",
+                "CHAIN_1_WS_URL=ws://anvil-t.t.svc.cluster.local:8545",
                 "DIORAMA_ADMIN_URL=http://engine.t.svc.cluster.local:8080",
             ]
         );
@@ -463,15 +532,78 @@ port = 8080
         );
         let (venue, _) = load_str(&venue_src, &[]).unwrap();
         assert_eq!(
-            venue.export_env("daloc").unwrap(),
+            venue.export_env("client").unwrap(),
             vec![
-                "CHAIN_1_CHAIN_RPC_URL=http://anvil-v.v.svc.cluster.local:8545",
-                "CHAIN_1_CHAIN_WS_URL=ws://anvil-v.v.svc.cluster.local:8545",
+                "CHAIN_999_CHAIN_ID=999",
+                "CHAIN_999_EVM_CHAIN_ID=900000999",
+                "CHAIN_999_RPC_URL=http://anvil-v.v.svc.cluster.local:8545",
+                "CHAIN_999_WS_URL=ws://anvil-v.v.svc.cluster.local:8545",
                 "HL_INFO_API_URL=http://venue-sim.v.svc.cluster.local:8090",
                 "VENUE_CONTROL_URL=http://venue-sim.v.svc.cluster.local:8091",
                 "VENUE_ADMIN_URL=http://engine.v.svc.cluster.local:8080",
             ]
         );
+    }
+
+    /// The wire id is the knob's, under the rule: a real id, or any id but
+    /// 900_000_000 + the mirrored chain, is refused by name.
+    #[test]
+    fn a_chain_section_refuses_a_wire_id_off_the_mirror_rule() {
+        for wrong in ["1", "900000999", "1337"] {
+            let src = minimal_instance().replace("evm_chain_id = 900000001", &format!("evm_chain_id = {wrong}"));
+            let (inst, _) = load_str(&src, &wiring()).unwrap();
+            let err = inst.check().unwrap_err().to_string();
+            assert!(err.contains("chains.l1.evm_chain_id") && err.contains("900000001"), "{wrong}: {err}");
+        }
+        let src = minimal_venue_instance().replace("evm_chain_id = 900000999", "evm_chain_id = 999");
+        let (inst, _) = load_str(&src, &[]).unwrap();
+        let err = inst.check().unwrap_err().to_string();
+        assert!(err.contains("chains.venue.evm_chain_id 999"), "{err}");
+    }
+
+    /// The knob is required: an instance without it does not load (the anvil
+    /// pod refuses the same absence before forking).
+    #[test]
+    fn a_chain_section_without_its_wire_id_does_not_load() {
+        let src = minimal_instance().replace("evm_chain_id = 900000001\n", "");
+        let err = load_str(&src, &wiring()).unwrap_err();
+        assert!(format!("{err:?}").contains("evm_chain_id"), "{err:?}");
+    }
+
+    /// The devnet chain's endpoint group takes its chain id from the knob; a
+    /// group that states another id is refused, never silently overridden.
+    #[test]
+    fn the_devnet_endpoint_group_takes_its_chain_id_from_the_knob() {
+        let src = minimal_venue_instance()
+            .replace("target_url = \"http://anvil-v:8545\"", "target_url = \"@anvil\"")
+            + "\n[endpoints.anvil]\nhttp = [\"http://anvil-v:8545\"]\n";
+        let (inst, _) = load_str(&src, &[]).unwrap();
+        assert_eq!(inst.endpoints["anvil"].chain_id, Some(900_000_999));
+        let specs = inst.endpoint_specs(&["http://anvil-v:8545".to_string()]);
+        assert_eq!(specs[0].chain_id, Some(900_000_999));
+
+        let err = load_str(&format!("{src}chain_id = 999\n"), &[]).unwrap_err().to_string();
+        assert!(err.contains("endpoints.anvil.chain_id 999"), "{err}");
+    }
+
+    #[test]
+    fn client_env_extends_the_generated_block() {
+        let venue = format!(
+            "{}\n[services.venue_sim]\nstate_dir = \"/sim\"\nmarkets = [\"BTC\"]\n\n[services.venue_sim.info]\nport = 8090\n\n[services.venue_sim.control]\nport = 8091\n",
+            minimal_venue_instance()
+        );
+        let feeds = r#"[{"venue":"hyperliquid","accounts":[]}]"#;
+        let src = format!("{venue}\n[client.env]\nVENUE_ACCOUNT_FEEDS = '{feeds}'\n");
+        let (inst, _) = load_str(&src, &[]).unwrap();
+        assert!(inst
+            .export_env("client")
+            .unwrap()
+            .contains(&format!("VENUE_ACCOUNT_FEEDS={feeds}")));
+
+        let src = format!("{venue}\n[client.env]\nCHAIN_999_RPC_URL = \"http://elsewhere\"\n");
+        let (inst, _) = load_str(&src, &[]).unwrap();
+        let err = inst.export_env("client").unwrap_err();
+        assert!(format!("{err}").contains("duplicates"), "{err}");
     }
 
     #[test]
@@ -523,37 +655,35 @@ port = 8080
         assert_eq!(inst.endpoint_defaults, diorama_anvil::PoolPolicy::default());
     }
 
-    /// A feed bridge has no honest confirmation window unless the deployment
-    /// declares one: the old 60 s serde default was an invented freshness
-    /// bound. Omitting it is a load error naming the key.
+    /// The feed bridge writes silently: a section that still names the
+    /// transaction era's writer account or confirmation window is refused by
+    /// name, not ignored (a dead key reads as a control that does nothing).
     #[test]
-    fn a_feed_bridge_requires_its_confirmation_window() {
+    fn a_feed_bridge_names_no_writer_and_no_confirmation_window() {
         let src = format!(
-            "{}\n[services.engine.feed_bridge]\npoll_interval_ms = 1000\nwriter = \"0x00000000000000000000000000000000000000a1\"\nfeeds = [{{ name = \"ETH/USD\", target = \"0x00000000000000000000000000000000000000a2\", source = \"0x00000000000000000000000000000000000000a3\" }}]\n",
+            "{}\n[services.engine.feed_bridge]\npoll_interval_ms = 1000\nfeeds = [{{ name = \"ETH/USD\", target = \"0x00000000000000000000000000000000000000a2\", source = \"0x00000000000000000000000000000000000000a3\" }}]\n",
             minimal_instance()
         );
-        let err = load_str(&src, &wiring()).expect_err("no confirmation window declared");
-        let mut text = err.to_string();
-        let mut source = std::error::Error::source(&err);
-        while let Some(cause) = source {
-            text.push_str(&format!("\n{cause}"));
-            source = cause.source();
-        }
-        assert!(text.contains("confirm_window_ms"), "{text}");
-
-        let declared = src.replace(
-            "poll_interval_ms = 1000",
-            "poll_interval_ms = 1000\nconfirm_window_ms = 60000",
-        );
-        let (inst, _) = load_str(&declared, &wiring()).expect("the declared window loads");
+        let (inst, _) = load_str(&src, &wiring()).expect("the section loads");
         assert_eq!(
             engine(&inst)
                 .feed_bridge
                 .as_ref()
                 .expect("[services.engine.feed_bridge]")
-                .confirm_window_ms,
-            60_000
+                .feeds
+                .len(),
+            1
         );
+        for dead in [
+            "confirm_window_ms = 60000",
+            "writer = \"0x00000000000000000000000000000000000000a1\"",
+        ] {
+            let stale = src.replace(
+                "poll_interval_ms = 1000",
+                &format!("poll_interval_ms = 1000\n{dead}"),
+            );
+            assert!(load_str(&stale, &wiring()).is_err(), "{dead} must be refused");
+        }
     }
 
     #[test]
@@ -611,12 +741,12 @@ port = 8096
     fn unresolved_env_is_reported_then_fatal_for_services() {
         let (_, unresolved) = load_str(minimal_instance(), &[]).unwrap();
         assert!(unresolved.is_empty(), "no refs in the minimal instance");
-        let src = minimal_instance().replace("http://reth:8545", "${RETH_URL}");
+        let src = minimal_instance().replace("http://reth:8545", "${EVM_URL}");
         let (inst, unresolved) = load_str(&src, &[]).unwrap();
-        assert_eq!(unresolved, vec!["RETH_URL".to_string()]);
+        assert_eq!(unresolved, vec!["EVM_URL".to_string()]);
         assert_eq!(
             l1(&inst).source_urls.primary(),
-            "${RETH_URL}",
+            "${EVM_URL}",
             "raw ref kept"
         );
         let (inst2, unresolved2) = load_str(&src, &wiring()).unwrap();
@@ -666,6 +796,10 @@ port = 8096
         inst.chains.l1.as_mut().unwrap().fork_offset = 20_000;
         let err = inst.check().unwrap_err();
         assert!(format!("{err}").contains("state window"), "{err}");
+        inst.chains.l1.as_mut().unwrap().fork_offset = 128;
+        inst.chains.l1.as_mut().unwrap().fork_pin = Some(0);
+        let err = inst.check().unwrap_err();
+        assert!(format!("{err}").contains("fork_pin"), "{err}");
     }
 
     /// The simulator's declared memory/cadence facts are required: a zero
@@ -716,42 +850,101 @@ port = 8096
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)] // one fixture: the copy and its assertions are the test
     fn the_real_mainnet_diorama_instance_loads_and_checks() {
-        let path = std::path::Path::new(concat!(
+        // The tracked instance names the gitignored live specialization,
+        // which a deployment may supply. This test is about the **tracked
+        // template**, so copy the instance with the project pointed at the
+        // example and load that: a live specialization must not change the
+        // audited count, and CI has no live file at all.
+        let instance_path = std::path::Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../config/instances/diorama-mainnet/instance.toml"
         ));
-        let (inst, unresolved) = Instance::inspect(path).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "diorama-config-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let instance_src = std::fs::read_to_string(instance_path).unwrap();
+        std::fs::write(
+            dir.join("instance.toml"),
+            instance_src.replace(
+                "project = \"specialization\"",
+                "project = \"specialization.example\"",
+            ),
+        )
+        .unwrap();
+        std::fs::copy(
+            instance_path.with_file_name("specialization.example.toml"),
+            dir.join("specialization.example.toml"),
+        )
+        .unwrap();
+        let path = dir.join("instance.toml");
+        let (inst, unresolved) = Instance::inspect(&path).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
         assert_eq!(inst.instance.name, "diorama-mainnet");
-        // 46 market/protocol entries + the dapp's 41-address mainnet
-        // deployment (contracts/deployments/ethereum.json; measured complete
-        // 2026-10-23). The codeless "facts registrar" was removed 2026-10-25
-        // after a live re-check (eth_getCode `0x`, nonce 0). Update this
-        // count deliberately when the audit changes.
+        // 46 watchlist entries (re-audited 2026-11-25): the market/protocol
+        // addresses a fresh clone watches, including the five pools the
+        // consumer's swap-rate feeds read. The 46 project-side and beacon
+        // contracts the earlier template carried are not watched on the
+        // parent chain (the project deploy owns them on T). Update this count
+        // deliberately when the audit changes.
         assert_eq!(
             inst.watchlist.len(),
-            87,
-            "the audited watchlist is complete"
+            46,
+            "the audited example watchlist is complete"
         );
+        // The pools are not incidental: an unwatched pool stays at the fork
+        // pin while the source trades it (2026-11-25 19:41Z: the WBTC/USDC
+        // pool was at tick 63752 on T while the source was at 64018). One per
+        // pair and tier of the consumer's chain-1 swap-rate feeds: WETH/USDC
+        // 500, WBTC/USDC 3000, USDT/USDC 100, wstETH/WETH 500, wstETH/USDC 500.
+        for pool in [
+            "0x88e6A0c2dDD26FEEb64F039a2c41296FcB3f5640",
+            "0x99ac8cA7087fA4A2A1FB6357269965A2014ABc35",
+            "0x3416cF6C708Da44DB2624D63ea0AAef7113527C6",
+            "0xD340B57AAcDD10F96FC1CF10e15921936F41E29c",
+            "0x4622Df6fB2d9Bee0DCDaCF545aCDB6a2b2f4f863",
+        ] {
+            let address: alloy_primitives::Address = pool.parse().expect("a pool");
+            assert!(
+                inst.watchlist.iter().any(|w| w.address == address),
+                "the pool {pool} is watched"
+            );
+        }
+        // The wstETH/WETH 0.01% pool is read by nothing: no feed quotes that
+        // tier and the executor's `swapRoutes[wstETH]` is empty.
+        let unread: alloy_primitives::Address = "0x109830a1AAaD605BbF02a9dFA7B0B92EC2FB7dAa"
+            .parse()
+            .expect("a pool");
+        assert!(inst.watchlist.iter().all(|w| w.address != unread));
         assert_eq!(l1(&inst).fork_offset, 128);
+        // The template carries no pin: the pin is the epoch's identity and
+        // `make epoch` writes it into the deployment's own file. A pin copied
+        // from a template is a block some other host measured, already outside
+        // the engine's replay bound by the time it is read.
+        assert_eq!(l1(&inst).fork_pin, None);
+        assert_eq!(
+            inst.export_env("anvil").unwrap(),
+            vec![
+                "FORK_OFFSET=128".to_string(),
+                "EVM_CHAIN_ID=900000001".to_string()
+            ]
+        );
         // 10 probes: the Aave USDT price probe was removed after the
         // stable-feed pulse pinned USDT to 1.0 and the probe had no tolerance
         // (measured 2026-10-31; the mainnet engine now reports `failed:0`).
         assert_eq!(engine(&inst).verifier.probes.len(), 10);
-        let mut names = unresolved.clone();
-        names.sort();
-        assert_eq!(
-            names,
-            vec![
-                "ANVIL_T_URL",
-                "BEACON_URL",
-                "ENGINE_API_URL",
-                "JWT_PATH",
-                "RETH_URL",
-                "STATE_DIR"
-            ],
-            "the wiring the instance references"
-        );
+        // The specialization is self-sustained: every value is hardcoded in
+        // the file, so the tracked template resolves with an empty pod
+        // environment. A `${VAR}` reference surviving in any layer would
+        // reintroduce the cluster-specific wiring the model removed.
+        assert!(unresolved.is_empty(), "unresolved: {unresolved:?}");
     }
 
     #[test]
@@ -789,7 +982,7 @@ port = 8096
     fn profile_coherence_is_enforced() {
         // A venue instance carrying mainnet sections:
         let src = format!(
-            "{}\n[chains.l1]\nkind = \"ethereum\"\nsource_url = \"http://reth:8545\"\nfollow = \"latest\"\nfollow_margin_blocks = 2\nfork_offset = 128\n",
+            "{}\n[chains.l1]\nkind = \"ethereum\"\nevm_chain_id = 900000001\nsource_url = \"http://reth:8545\"\nfollow = \"latest\"\nfollow_margin_blocks = 2\nfork_offset = 128\n",
             minimal_venue_instance()
         );
         let (inst, _) = load_str(&src, &[]).unwrap();
@@ -801,7 +994,7 @@ port = 8096
 
         // A mainnet instance carrying venue sections:
         let src = format!(
-            "{}\n[chains.venue]\nkind = \"hyperliquid\"\nsource_url = \"http://hl-rpc:8545\"\napi_url = \"https://api.hyperliquid.xyz\"\nws_url = \"wss://api.hyperliquid.xyz/ws\"\n",
+            "{}\n[chains.venue]\nkind = \"hyperliquid\"\nevm_chain_id = 900000999\nsource_url = \"http://hl-rpc:8545\"\napi_url = \"https://api.hyperliquid.xyz\"\nws_url = \"wss://api.hyperliquid.xyz/ws\"\n",
             minimal_instance()
         );
         let (inst, _) = load_str(&src, &wiring()).unwrap();
@@ -875,21 +1068,9 @@ port = 8096
             inst.chains.venue.as_ref().unwrap().kind,
             ChainKind::Hyperliquid
         );
-        let mut names = unresolved.clone();
-        names.sort();
-        assert_eq!(
-            names,
-            vec![
-                "ANVIL_V_URL",
-                "ENGINE_ADMIN_URL",
-                "HL_INFO_API_URL",
-                "HL_RPC_URLS",
-                "HL_WS_API_URL",
-                "SIM_STATE_DIR",
-                "STATE_DIR"
-            ],
-            "the wiring the venue instance references"
-        );
+        // The specialization is self-sustained: nothing is resolved from the
+        // pod environment any more (see the mainnet instance test).
+        assert!(unresolved.is_empty(), "unresolved: {unresolved:?}");
     }
 
     /// The bridge is its own profile: it carries only
@@ -951,7 +1132,8 @@ chain_id = 1
         let (inst, _) = load_str(&conflict, &[]).unwrap();
         let err = inst.check().expect_err("one URL cannot be two chains");
         assert!(
-            err.to_string().contains("different roles/chain_id/weight"),
+            err.to_string()
+                .contains("different capabilities/chain_id/weight"),
             "{err}"
         );
     }
@@ -1071,10 +1253,13 @@ port = 8096
         assert_eq!(cctp.expiration_blocks, 0);
         assert_eq!(cctp.scan_chunk_blocks, 2000);
         assert_eq!(cctp.receipt_timeout_secs, 30);
-        assert_eq!(cctp.balance_low_wei, U256::from(100_000_000_000_000_000u64));
-        assert!(cctp.t_start_block.is_none());
+        assert_eq!(
+            cctp.gas.balance_low_wei,
+            U256::from(100_000_000_000_000_000u64)
+        );
+        assert!(cctp.start.t_start_block.is_none());
         let section = inst.take_cctp().unwrap();
-        assert_eq!(section.iris.port, 8095);
+        assert_eq!(section.iris.iris.port, 8095);
         assert_eq!(section.control.port, 8096);
         assert!(
             inst.take_cctp().is_err(),
@@ -1097,7 +1282,7 @@ port = 8096
 
         // And the bridge profile must not carry a mirror's sections.
         let src = format!(
-            "{}\n[chains.l1]\nkind = \"ethereum\"\nsource_url = \"http://reth:8545\"\nfollow = \"latest\"\nfollow_margin_blocks = 2\nfork_offset = 128\n",
+            "{}\n[chains.l1]\nkind = \"ethereum\"\nevm_chain_id = 900000001\nsource_url = \"http://reth:8545\"\nfollow = \"latest\"\nfollow_margin_blocks = 2\nfork_offset = 128\n",
             minimal_cctp_instance()
         );
         let (inst, _) = load_str(&src, &[]).unwrap();
@@ -1157,7 +1342,7 @@ scan_chunk_blocks = 2000
 [[services.cctp_bridge.chains]]
 id = "ethereum"
 family = "ethereum"
-chain_id = 1
+chain_id = 900000001
 domain = 0
 rpc_urls = "@t"
 usdc = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
@@ -1167,7 +1352,7 @@ message_transmitter = "0x81D40F21F12A8F0E3252Bccb954D722d4c464B64"
 [[services.cctp_bridge.chains]]
 id = "hyperevm"
 family = "hyperliquid"
-chain_id = 999
+chain_id = 900000999
 domain = 19
 rpc_urls = "@v"
 usdc = "0xb88339CB7199b77E23DB6E890353E22632Ba630f"
@@ -1177,7 +1362,7 @@ message_transmitter = "0x81D40F21F12A8F0E3252Bccb954D722d4c464B64"
 [[services.cctp_bridge.chains]]
 id = "arbitrum"
 family = "ethereum"
-chain_id = 42161
+chain_id = 900042161
 domain = 3
 rpc_urls = "@arb"
 usdc = "0xaf88d065e77c8cC2239327C5EDb3A432268e5831"
@@ -1225,7 +1410,10 @@ port = 8096
         let (inst, _) = load_str(minimal_cctp_instance(), &[]).unwrap();
         assert_eq!(
             inst.export_env("client").unwrap(),
-            vec!["IRIS_API_URL=http://cctp-bridge.c.svc.cluster.local:8095"]
+            vec![
+                "IRIS_API_URL=http://cctp-bridge.c.svc.cluster.local:8095",
+                "CCTP_BRIDGE_HEALTH_URL=http://cctp-bridge.c.svc.cluster.local:8096/health",
+            ]
         );
     }
 
@@ -1249,5 +1437,53 @@ port = 8096
         is_normal::<BeaconSection>();
         is_normal::<HttpSection>();
         is_normal::<ConfigError>();
+    }
+
+    /// The tracked template is the project's base: a live file that carries
+    /// only this host's facts inherits the whole product scope from it, and
+    /// its host values win over the template's.
+    #[test]
+    fn a_host_facts_only_specialization_inherits_the_template() {
+        let instance_path = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../config/instances/diorama-mainnet/instance.toml"
+        ));
+        let dir =
+            std::env::temp_dir().join(format!("diorama-config-host-facts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::copy(instance_path, dir.join("instance.toml")).unwrap();
+        std::fs::copy(
+            instance_path.with_file_name("specialization.example.toml"),
+            dir.join("specialization.example.toml"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("specialization.toml"),
+            "[endpoints.evm]\nhttp = [\"http://source.example:8545\"]\n\n[chains.l1]\nfork_pin = 24000000\n",
+        )
+        .unwrap();
+        let (inst, _) = Instance::inspect(&dir.join("instance.toml")).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(
+            inst.watchlist.len(),
+            46,
+            "the watch scope comes from the template"
+        );
+        assert_eq!(
+            inst.get("endpoints.evm.http").unwrap(),
+            toml::Value::Array(vec![toml::Value::String(
+                "http://source.example:8545".into()
+            )]),
+            "the host's source wins over the template's placeholder"
+        );
+        assert_eq!(
+            inst.get("chains.l1.fork_pin").unwrap(),
+            toml::Value::Integer(24_000_000)
+        );
+        assert_eq!(
+            inst.get("endpoints.evm.chain_id").unwrap(),
+            toml::Value::Integer(1),
+            "a table the host touches keeps the template's other keys"
+        );
     }
 }

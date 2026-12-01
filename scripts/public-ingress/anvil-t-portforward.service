@@ -1,0 +1,12 @@
+[Unit]
+Description=Port-forward anvil-t (chain 1) to 127.0.0.1:31546
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/kubectl -n diorama-mainnet port-forward svc/anvil-t 31546:8545 --address 127.0.0.1
+Restart=always
+RestartSec=2
+Environment=KUBECONFIG=%h/.kube/config
+
+[Install]
+WantedBy=default.target

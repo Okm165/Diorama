@@ -4,14 +4,16 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "The Venue Mirror: the fork driver over anvil V, the market/account simulator, the daloc-facing API"
+description = "The Venue Mirror: the fork driver over anvil V, the market/account simulator, the consumer-facing API"
 
 [dependencies]
+base64 = { workspace = true }
+flate2 = { workspace = true }
 diorama-config = { path = "../config" }
 diorama-anvil = { path = "../anvil" }
 diorama-devnet = { path = "../devnet" }
 alloy-consensus = { workspace = true }
-alloy-primitives = { workspace = true }
+alloy-primitives = { workspace = true, features = ["k256"] }
 alloy-rpc-types-eth = { workspace = true }
 alloy-rpc-types-trace = { workspace = true }
 alloy-sol-types = { workspace = true }
@@ -26,6 +28,10 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+# Signs test actions as a client's agent key would (api/exchange.rs tests).
+k256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 
 [lints]
 workspace = true

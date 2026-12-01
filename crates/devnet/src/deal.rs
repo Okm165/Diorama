@@ -8,7 +8,6 @@
 use crate::admin::AdminSurface;
 use crate::error::Result;
 use crate::journal::{JournalEntry, JournalSink};
-use crate::plane::Plane;
 use alloy_primitives::{Address, Bytes, B256, U256};
 use alloy_rpc_types_eth::state::{AccountOverride, StateOverride};
 use diorama_anvil::Rpc;
@@ -21,6 +20,17 @@ pub struct DealRequest {
     pub to: Address,
     /// Base units (e.g. 100 USDC = 100000000).
     pub amount: U256,
+}
+
+/// `POST /admin/deals`: several deals, answered in order, with the registry
+/// saved and the undo entries journaled once for all of them. A drip is one
+/// such call per chain: one durable save where there were one per token
+/// (measured 2026-11-26 on a busy disk: identical single deals took 0.46 s to
+/// 4.7 s each, the spread being the save).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DealBatchRequest {
+    pub deals: Vec<DealRequest>,
 }
 
 /// The deal's answer, shaped for the admin route: exactly one of the cases —
@@ -66,6 +76,59 @@ pub async fn deal(
     journal: Option<JournalSink<'_>>,
     req: &DealRequest,
 ) -> Result<DealOutcome> {
+    let mut outcomes = deal_batch(surface, journal, std::slice::from_ref(req)).await?;
+    Ok(outcomes.remove(0))
+}
+
+/// Deal each request in order. A verified write is marked devnet-owned at
+/// once, in memory, so a source diff can never land on it; the registry is
+/// saved and the undo entries are journaled once, after the last deal. One
+/// deal's refusal (no slot, a write that did not land) is its own outcome and
+/// the rest go on.
+///
+/// A fault that stops the batch (a before-value that cannot be read) still
+/// saves what the earlier deals wrote before it is returned: the writes are on
+/// the chain, and a mark that exists only in memory is lost by a restart.
+pub async fn deal_batch(
+    surface: &AdminSurface<'_>,
+    journal: Option<JournalSink<'_>>,
+    reqs: &[DealRequest],
+) -> Result<Vec<DealOutcome>> {
+    let mut undo: Vec<JournalEntry> = Vec::new();
+    let mut outcomes = Vec::with_capacity(reqs.len());
+    let mut fault = None;
+    for req in reqs {
+        match deal_one(surface, Journaling::of(journal.is_some()), req, &mut undo).await {
+            Ok(outcome) => outcomes.push(outcome),
+            Err(error) => {
+                fault = Some(error);
+                break;
+            }
+        }
+    }
+    if outcomes.iter().any(|outcome| outcome.ok) {
+        // The undo entries first, as the feed control does: a crash between
+        // the two leaves a journal row for a value the rewind rewrites
+        // (harmless), never a saved mark the rewind cannot see.
+        if let Some(sink) = journal {
+            sink.journal.append(sink.at, &undo)?;
+        }
+        surface.plane.save_shadow()?;
+    }
+    match fault {
+        Some(error) => Err(error),
+        None => Ok(outcomes),
+    }
+}
+
+/// One deal of a batch: discover, write, verify, mark in memory. The undo
+/// entry of a verified write is pushed to `undo`; nothing is saved here.
+async fn deal_one(
+    surface: &AdminSurface<'_>,
+    journaling: Journaling,
+    req: &DealRequest,
+    undo: &mut Vec<JournalEntry>,
+) -> Result<DealOutcome> {
     let data = balance_of_calldata(req.to);
     let discovery = discover_balance_slot(surface.target, req, &data, deal_sentinel()).await;
     let Some(slot) = discovery.found else {
@@ -80,13 +143,7 @@ pub async fn deal(
     // here refuses the deal with nothing written (fail-closed: an unjournaled
     // write on a journaling deployment is an undo that later writes a wrong
     // value).
-    let before = read_before(
-        surface.target,
-        Journaling::of(journal.is_some()),
-        req.token,
-        slot.idx,
-    )
-    .await?;
+    let before = read_before(surface.target, journaling, req.token, slot.idx).await?;
     if let Err(refused) = write_slot(surface.target, surface.chunk_size, &write, &slot.hex).await {
         return Ok(refused);
     }
@@ -96,8 +153,14 @@ pub async fn deal(
     let after = surface.target.call_latest(req.token, &data).await.ok();
     let ok = after.as_ref() == Some(&req.amount.to_be_bytes::<32>().into());
     if ok {
-        mark_owned(surface.plane, &write)?;
-        record_undo(journal, req.token, slot.idx, before)?;
+        surface.plane.shadow.lock()?.mark(&write);
+        if let Before::Recorded(value) = before {
+            undo.push(JournalEntry::Storage {
+                address: req.token,
+                slot: slot.idx,
+                before: value,
+            });
+        }
     }
     tracing::info!(
         token = %req.token,
@@ -120,8 +183,8 @@ pub async fn deal(
 fn no_slot(fault: Option<diorama_anvil::Error>, probes: Vec<ProbeRecord>) -> DealOutcome {
     let error = match fault {
         Some(e) => format!("balance-slot probe failed: {e}"),
-        None => "no standard balance slot found in slots 0..16 (non-standard layout): \
-                 write the slot yourself with anvil_setStorageAt"
+        None => "no balance slot found in slots 0..16 or at the upgradeable ERC-20 slot 51 \
+                 (non-standard layout): write the slot yourself with anvil_setStorageAt"
             .to_string(),
     };
     DealOutcome {
@@ -202,27 +265,6 @@ async fn write_slot(
     }
 }
 
-/// Journal the undo entry (the before-value) when the deployment journals its
-/// own writes.
-fn record_undo(
-    journal: Option<JournalSink<'_>>,
-    token: Address,
-    slot: U256,
-    before: Before,
-) -> Result<()> {
-    if let (Some(sink), Before::Recorded(value)) = (journal, before) {
-        sink.journal.record(
-            sink.at,
-            &[JournalEntry::Storage {
-                address: token,
-                slot,
-                before: value,
-            }],
-        )?;
-    }
-    Ok(())
-}
-
 /// The outcome for a discovered slot whose write did not land: nothing is
 /// marked, and the reason is named.
 fn write_refused(slot: String, error: String) -> DealOutcome {
@@ -233,12 +275,6 @@ fn write_refused(slot: String, error: String) -> DealOutcome {
         error: Some(error),
         probes: Vec::new(),
     }
-}
-
-/// Mark the verified write devnet-owned and persist the registry.
-fn mark_owned(plane: &Plane, write: &diorama_anvil::Write) -> Result<()> {
-    plane.shadow.lock()?.mark(write);
-    plane.save_shadow()
 }
 
 /// ABI `balanceOf(address)` calldata: selector + the 32-byte left-padded
@@ -262,10 +298,9 @@ fn deal_sentinel() -> U256 {
     (U256::from(0x5eed_0000u64) << 192) | U256::from(0x1234_5678u64)
 }
 
-/// Probe slots 0..16 for the balance slot: write the sentinel into the mapping
-/// slot with a `stateDiff` override and read `balanceOf` back — one `eth_call`
-/// per probe, no mining, ~5 ms. 0..16 covers the standard layouts plus the
-/// common packed ones (USDC's `balanceAndBlacklistStates` sits at slot 9).
+/// Probe the candidate slots for the balance slot: write the sentinel into the
+/// mapping slot with a `stateDiff` override and read `balanceOf` back — one
+/// `eth_call` per probe, no mining, ~5 ms. See [`balance_slot_candidates`].
 ///
 /// Returns the found slot (with its hex index), the first four probe records
 /// (the error shape carries them) and the first probe *fault*: a probe that
@@ -299,6 +334,23 @@ async fn probe_candidate(
     }
 }
 
+/// The slot OpenZeppelin's `ERC20Upgradeable` keeps `_balances` at: the
+/// initializer's word, then `ContextUpgradeable`'s fifty-slot gap. Measured on
+/// HyperEVM 2026-11-25: USDT0 (the LayerZero OFT at 0xB8CE…5ebb) answers the
+/// sentinel at mapping base 51 and at no base in 0..16 — the faucet refused
+/// it as a non-standard layout, so the one token of the USDT0/USDC pool the
+/// harness could not mint was the pool's own asset.
+const UPGRADEABLE_ERC20_BALANCES_SLOT: u64 = 51;
+
+/// The mapping bases a token's balances are looked for at, in order: 0..16
+/// covers the plain layouts and the common packed ones (USDC's
+/// `balanceAndBlacklistStates` sits at slot 9, WHYPE's balances at 3), then
+/// the upgradeable ERC-20's slot. Each is a layout a listed token was
+/// measured to use; a token outside them is reported, not guessed at.
+fn balance_slot_candidates() -> impl Iterator<Item = u64> {
+    (0u64..16).chain(std::iter::once(UPGRADEABLE_ERC20_BALANCES_SLOT))
+}
+
 /// A discovered ERC-20 balance slot: its mapping index and its hex form.
 struct DiscoveredSlot {
     idx: U256,
@@ -325,7 +377,7 @@ async fn discover_balance_slot(
     let sentinel_bytes = sentinel.to_be_bytes::<32>();
     let mut probes: Vec<ProbeRecord> = Vec::new();
     let mut fault: Option<diorama_anvil::Error> = None;
-    for slot in 0u64..16 {
+    for slot in balance_slot_candidates() {
         let idx = diorama_anvil::mapping_slot(to, U256::from(slot));
         let idx_hex = format!("0x{idx:064x}");
         let probe = match probe_candidate(target, token, data, B256::from(idx), sentinel).await {
@@ -358,5 +410,313 @@ async fn discover_balance_slot(
         found: None,
         probes,
         fault,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plane::Plane;
+    use crate::shadow::Shadow;
+    use alloy_primitives::{address, b256};
+
+    /// The bases the faucet looks at are the layouts its tokens were measured
+    /// to use: USDC's packed word at 9, WHYPE's balances at 3, and USDT0's —
+    /// OpenZeppelin's upgradeable ERC-20 — at 51, which 0..16 alone missed.
+    #[test]
+    fn the_candidates_cover_every_measured_layout() {
+        let candidates: Vec<u64> = balance_slot_candidates().collect();
+        for measured in [3, 9, UPGRADEABLE_ERC20_BALANCES_SLOT] {
+            assert!(candidates.contains(&measured), "base {measured} is not probed");
+        }
+        assert_eq!(candidates.len(), 17, "0..16 and the upgradeable slot, each once");
+        assert_eq!(candidates.last(), Some(&51));
+    }
+
+    /// The word the probe overrides for base 51 is the one USDT0 answered the
+    /// sentinel from on V (2026-11-25, the arbitrageur's account).
+    #[test]
+    fn the_upgradeable_base_maps_to_the_word_usdt0_answered_from() {
+        let account = address!("00000000000000000000000000000000005ce0a1");
+        let word = diorama_anvil::mapping_slot(account, U256::from(UPGRADEABLE_ERC20_BALANCES_SLOT));
+        assert_eq!(
+            B256::from(word),
+            b256!("bb8ede2725294f6f2db66ddb592849c93c6ac4167b667315403b2257bae3b147")
+        );
+    }
+    /// A node that knows three things: a token whose balances sit at mapping
+    /// base `BASE`, `eth_call(balanceOf)` with a `stateDiff` override, and the
+    /// two storage methods a deal uses. Everything else is method-not-found.
+    mod node {
+        use alloy_primitives::{Address, U256};
+        use std::collections::HashMap;
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+
+        pub(super) const BASE: u64 = 9;
+        pub(super) type Storage = Arc<Mutex<HashMap<(Address, U256), U256>>>;
+
+        fn word(value: &serde_json::Value) -> U256 {
+            value
+                .as_str()
+                .and_then(|s| s.parse().ok())
+                .expect("a hex word")
+        }
+
+        fn hex(word: U256) -> serde_json::Value {
+            serde_json::Value::String(format!("0x{word:064x}"))
+        }
+
+        /// `(account, slot)` of a storage call's first two params.
+        fn key(params: &serde_json::Value) -> (Address, U256) {
+            (
+                params[0].as_str().unwrap().parse().unwrap(),
+                word(&params[1]),
+            )
+        }
+
+        /// `balanceOf(holder)`: the holder's mapping word, from the call's
+        /// `stateDiff` override when it names that word, else from storage.
+        fn balance_of(storage: &Storage, params: &serde_json::Value) -> serde_json::Value {
+            let call = &params[0];
+            let token: Address = call["to"].as_str().unwrap().parse().unwrap();
+            let data = call["input"].as_str().or(call["data"].as_str()).unwrap();
+            let holder: Address = format!("0x{}", &data[data.len() - 40..]).parse().unwrap();
+            let slot = diorama_anvil::mapping_slot(holder, U256::from(BASE));
+            let overridden = params[2]
+                .as_object()
+                .and_then(|accounts| accounts.values().next())
+                .and_then(|account| account["stateDiff"].as_object())
+                .and_then(|diff| {
+                    diff.iter()
+                        .find(|(key, _)| key.parse::<U256>().ok() == Some(slot))
+                })
+                .map(|(_, value)| word(value));
+            let stored = storage.lock().unwrap().get(&(token, slot)).copied();
+            hex(overridden.or(stored).unwrap_or_default())
+        }
+
+        fn answer(storage: &Storage, call: &serde_json::Value) -> serde_json::Value {
+            let params = &call["params"];
+            let result = match call["method"].as_str().unwrap_or_default() {
+                "eth_call" => Some(balance_of(storage, params)),
+                "eth_getStorageAt" => {
+                    let stored = storage.lock().unwrap().get(&key(params)).copied();
+                    Some(hex(stored.unwrap_or_default()))
+                }
+                "anvil_setStorageAt" => {
+                    storage
+                        .lock()
+                        .unwrap()
+                        .insert(key(params), word(&params[2]));
+                    Some(serde_json::Value::Bool(true))
+                }
+                _ => None,
+            };
+            match result {
+                Some(result) => {
+                    serde_json::json!({"jsonrpc": "2.0", "id": call["id"], "result": result})
+                }
+                None => {
+                    serde_json::json!({"jsonrpc": "2.0", "id": call["id"], "error": {"code": -32601, "message": "method not found"}})
+                }
+            }
+        }
+
+        /// Serve until the test's process ends; one request per connection.
+        pub(super) fn serve(storage: Storage) -> String {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let url = format!("http://{}", listener.local_addr().expect("local address"));
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let body = loop {
+                        let Ok(n) = stream.read(&mut chunk) else {
+                            break None;
+                        };
+                        if n == 0 {
+                            break None;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        let text = String::from_utf8_lossy(&raw);
+                        let Some(split) = text.find("\r\n\r\n") else {
+                            continue;
+                        };
+                        let length: usize = text[..split]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if raw.len() >= split + 4 + length {
+                            break Some(raw[split + 4..split + 4 + length].to_vec());
+                        }
+                    };
+                    let Some(body) = body else { continue };
+                    let request: serde_json::Value =
+                        serde_json::from_slice(&body).expect("json-rpc");
+                    let response = match request.as_array() {
+                        Some(batch) => serde_json::Value::Array(
+                            batch.iter().map(|call| answer(&storage, call)).collect(),
+                        ),
+                        None => answer(&storage, &request),
+                    }
+                    .to_string();
+                    let _ = stream.write_all(
+                        format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{response}", response.len()).as_bytes(),
+                    );
+                }
+            });
+            url
+        }
+    }
+
+    /// The pieces a deal needs, over the node above: its storage, a client, and
+    /// a plane in a directory of its own.
+    struct Bench {
+        storage: node::Storage,
+        rpc: std::sync::Arc<Rpc>,
+        dir: std::path::PathBuf,
+        plane: Plane,
+        source: crate::source::RawSource,
+    }
+
+    impl Bench {
+        fn new(tag: &str) -> Self {
+            let storage = node::Storage::default();
+            let url = node::serve(storage.clone());
+            let rpc =
+                std::sync::Arc::new(Rpc::new(&url, std::time::Duration::from_secs(5)).unwrap());
+            let dir = crate::test_dir(tag);
+            let _ = std::fs::remove_dir_all(&dir);
+            let plane = Plane::open(&dir, dir.join("journal"), 64, &[]).unwrap();
+            let source =
+                crate::source::RawSource::new(rpc.clone(), crate::source::Capabilities::none());
+            Self {
+                storage,
+                rpc,
+                dir,
+                plane,
+                source,
+            }
+        }
+
+        fn surface(&self) -> AdminSurface<'_> {
+            AdminSurface {
+                plane: &self.plane,
+                target: &self.rpc,
+                source: &self.source,
+                chunk_size: 100,
+                journal_scope: crate::engine::JournalScope::OwnWrites,
+            }
+        }
+
+        fn sink(&self, at: u64) -> JournalSink<'_> {
+            JournalSink {
+                journal: &self.plane.journal,
+                at,
+            }
+        }
+
+        /// The block's undo entries, as `(token, before-value)`.
+        fn befores(&self, block: u64) -> Vec<(Address, U256)> {
+            let entries = self.plane.journal.load(block).unwrap();
+            entries
+                .into_iter()
+                .map(|entry| match entry {
+                    JournalEntry::Storage {
+                        address, before, ..
+                    } => (address, before),
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn request(token: Address, to: Address, amount: u64) -> DealRequest {
+        DealRequest {
+            token,
+            to,
+            amount: U256::from(amount),
+        }
+    }
+
+    /// A batch of deals: every balance is written and marked, the registry on
+    /// disk holds every mark, and the journal holds every undo entry at the
+    /// one block — including the entry of a deal made at that block before
+    /// the batch, which `record` used to erase.
+    #[tokio::test]
+    async fn a_batch_deals_every_token_and_saves_and_journals_once() {
+        let bench = Bench::new("deal-batch");
+        let to = address!("00000000000000000000000000000000000000aa");
+        let tokens = [1u8, 2, 3].map(Address::repeat_byte);
+        let slot = diorama_anvil::mapping_slot(to, U256::from(node::BASE));
+        // The second token already holds a balance: its undo entry is that value.
+        let held = U256::from(7u64);
+        bench
+            .storage
+            .lock()
+            .unwrap()
+            .insert((tokens[1], slot), held);
+
+        // One single deal first, at the same block the batch lands at.
+        let first = request(tokens[0], to, 100);
+        assert!(
+            deal(&bench.surface(), Some(bench.sink(40)), &first)
+                .await
+                .unwrap()
+                .ok
+        );
+        let batch = [request(tokens[1], to, 500), request(tokens[2], to, 500)];
+        let outcomes = deal_batch(&bench.surface(), Some(bench.sink(40)), &batch)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcomes.iter().map(|o| o.ok).collect::<Vec<_>>(),
+            [true, true]
+        );
+
+        for (token, amount) in [(tokens[0], 100u64), (tokens[1], 500), (tokens[2], 500)] {
+            assert_eq!(
+                bench.storage.lock().unwrap()[&(token, slot)],
+                U256::from(amount)
+            );
+        }
+        // The registry on disk, not the one in memory.
+        let saved = Shadow::load(&bench.dir.join("shadow.json")).unwrap();
+        for token in tokens {
+            assert!(
+                saved.slots[&token].contains(&slot),
+                "{token} is not marked on disk"
+            );
+        }
+        // One block, three undo entries, each the value before its deal.
+        assert_eq!(
+            bench.befores(40),
+            vec![
+                (tokens[0], U256::ZERO),
+                (tokens[1], held),
+                (tokens[2], U256::ZERO)
+            ]
+        );
+    }
+
+    /// An empty batch writes nothing and saves nothing.
+    #[tokio::test]
+    async fn an_empty_batch_touches_nothing() {
+        let bench = Bench::new("deal-batch-empty");
+        let outcomes = deal_batch(&bench.surface(), None, &[]).await.unwrap();
+        assert!(outcomes.is_empty());
+        assert!(!bench.dir.join("shadow.json").exists());
     }
 }

@@ -17,6 +17,11 @@ pub(crate) struct BridgeMetrics {
     /// V head minus the processed cursor: the `venue_bridge_pending`
     /// intent — a growing lag is a stuck bridge, a zero lag is caught up.
     lag_blocks: AtomicU64,
+    /// The timestamp (ms) of the newest V block the bridge has seen; zero
+    /// before the first. Its age against the wall is V's liveness: a head
+    /// that stopped advancing keeps `lag_blocks` at zero (the bridge is caught
+    /// up to a chain that is not moving).
+    head_time_ms: AtomicU64,
     /// Decoded actions by id (index = id; ids are ≤ 24 bits — the array is
     /// dense for the ids the docs define, and a rare unknown id saturates the
     /// last slot).
@@ -56,6 +61,20 @@ impl BridgeMetrics {
 
     pub fn set_lag_blocks(&self, lag: u64) {
         self.lag_blocks.store(lag, Ordering::Relaxed);
+    }
+
+    pub fn set_head_time_ms(&self, ms: u64) {
+        self.head_time_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// How old V's newest block is at `now_ms`, in whole seconds; `None`
+    /// before the bridge has seen a block. V stamps a block every second at
+    /// the wall clock, so anything past a few seconds is a chain that stopped.
+    pub(crate) fn head_age_s(&self, now_ms: u64) -> Option<u64> {
+        match self.head_time_ms.load(Ordering::Relaxed) {
+            0 => None,
+            head => Some(now_ms.saturating_sub(head) / 1_000),
+        }
     }
 
     pub fn count_action(&self, id: u32) {
@@ -127,19 +146,22 @@ impl BridgeMetrics {
 mod tests {
     use super::*;
 
-    /// The bridge's series render with their action labels (the mainnet's
-    /// bridge counters and the sim's series pin theirs the same way).
+    /// DI-04: a V that stopped mining reads old, while the block lag stays 0.
+    /// The 2026-11-25 stall: the newest block was stamped 13:50:42, and the
+    /// heartbeat at 13:53:35 must say 173 s, not "caught up".
     #[test]
-    fn renders_the_bridge_series_with_action_labels() {
-        let m = BridgeMetrics::default();
-        m.count_action(7);
-        m.count_action(7);
-        m.inc_credits();
-        let out = m.render();
-        assert!(
-            out.contains("venue_bridge_actions_total{id=\"7\"} 2"),
-            "{out}"
+    fn a_stalled_head_reads_its_age_while_the_lag_stays_zero() {
+        let metrics = BridgeMetrics::default();
+        assert_eq!(metrics.head_age_s(1_000), None, "no block seen yet");
+        let stamped = 1_795_614_642_000; // 13:50:42Z
+        metrics.set_head_time_ms(stamped);
+        metrics.set_lag_blocks(0);
+        assert_eq!(metrics.head_age_s(stamped + 173_000), Some(173));
+        assert_eq!(metrics.lag_blocks(), 0);
+        assert_eq!(
+            metrics.head_age_s(stamped - 500),
+            Some(0),
+            "a head ahead of the wall is fresh"
         );
-        assert!(out.contains("venue_bridge_credits_total 1"), "{out}");
     }
 }

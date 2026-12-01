@@ -3,7 +3,7 @@
 //!
 //! Boot order: load the instance, build the market plane (REST
 //! poller + WS client) and the account plane (persisted registry), then serve
-//! the daloc-facing info API (8090) and the control API (8091) beside the
+//! the consumer-facing info API (8090) and the control API (8091) beside the
 //! self-advance tick (the configured cadence: accrue funding, check
 //! liquidations, persist when
 //! something moved).
@@ -15,46 +15,19 @@ use diorama_config::boot;
 use std::sync::Arc;
 use std::time::Duration;
 
-#[allow(clippy::too_many_lines)] // one rendering/transition table: splitting it would hide the field-to-line mapping
 pub async fn sim_entry(args: Vec<String>) -> crate::Result<()> {
     boot::init_logging();
     let config = boot::service_config_or_exit(&args);
     let mut cfg = load_wiring(&config)?;
-    let policy = cfg.endpoint_policy();
     let (chain, sim_section) = cfg.take_venue_sim()?;
-
-    // The planes: the market feed's cache and the persisted account registry.
-    let feed = Arc::new(crate::feed::MarketFeed::load(
-        sim_section.state_dir.join("feed.json"),
-        sim_section.markets.clone(),
-    )?);
-    let sim = Arc::new(crate::sim::Sim::load(
-        sim_section.state_dir.join("sim.json"),
-        sim_section.terminal_orders,
-    )?);
-    let api_client = crate::feed::rest::RestClient::with_specs(
-        cfg.endpoint_specs(chain.api_urls.as_slice()),
-        policy,
-        Duration::from_secs(sim_section.rest_timeout_secs),
-    )?;
-    let ws_pool = diorama_anvil::EndpointPool::from_specs(
-        cfg.endpoint_specs(chain.ws_urls.as_slice()),
-        diorama_anvil::Scheme::Ws,
-        policy,
-    )?;
-    let bridge_metrics = Arc::new(crate::bridge::metrics::BridgeMetrics::default());
-    let state = Arc::new(
-        crate::api::ApiState::new(
-            feed.clone(),
-            sim.clone(),
-            api_client.clone(),
-            sim_section.engine_admin_url.clone(),
-            Some(bridge_metrics.clone()),
-            Duration::from_secs(sim_section.admin_timeout_secs),
-            Duration::from_millis(sim_section.tick_interval_ms),
-        )?
-        .with_ws_pool(ws_pool.clone()),
-    );
+    let Planes {
+        feed,
+        sim,
+        api_client,
+        ws_pool,
+        bridge_metrics,
+        state,
+    } = build_planes(&cfg, &chain, &sim_section)?;
 
     spawn_market_plane(&feed, api_client, ws_pool, &sim_section);
     spawn_plane_heartbeat(
@@ -65,6 +38,8 @@ pub async fn sim_entry(args: Vec<String>) -> crate::Result<()> {
         Duration::from_secs(sim_section.heartbeat_interval_secs),
     );
     spawn_bridge(&sim_section, &sim, &feed, &bridge_metrics)?;
+    crate::print_sync::spawn(&sim_section, &feed, state.http.clone());
+    spawn_arbitrageur(&state);
     spawn_tick(
         &sim,
         &feed,
@@ -87,6 +62,114 @@ pub async fn sim_entry(args: Vec<String>) -> crate::Result<()> {
     Ok(())
 }
 
+/// The simulator's planes and the API state built over them.
+struct Planes {
+    feed: Arc<crate::feed::MarketFeed>,
+    sim: Arc<crate::sim::Sim>,
+    api_client: crate::feed::rest::RestClient,
+    ws_pool: diorama_anvil::EndpointPool,
+    bridge_metrics: Arc<crate::bridge::metrics::BridgeMetrics>,
+    state: Arc<crate::api::ApiState>,
+}
+
+/// Build the market/account planes and the API state from the instance's
+/// endpoint specs and the simulator section.
+fn build_planes(
+    cfg: &diorama_config::Instance,
+    chain: &diorama_config::ChainVenue,
+    sim_section: &diorama_config::VenueSimSection,
+) -> crate::Result<Planes> {
+    let policy = cfg.endpoint_policy();
+    let feed = Arc::new(
+        crate::feed::MarketFeed::load(
+            sim_section.state_dir.join("feed.json"),
+            sim_section.markets.clone(),
+        )?
+        .with_spot_markets(sim_section.spot_markets.clone()),
+    );
+    let sim = Arc::new(crate::sim::Sim::load(
+        sim_section.state_dir.join("sim.json"),
+        sim_section.terminal_orders,
+    )?);
+    let api_client = crate::feed::rest::RestClient::with_specs(
+        cfg.endpoint_specs(chain.api_urls.as_slice()),
+        policy,
+        Duration::from_secs(sim_section.rest_timeout_secs),
+    )?;
+    // The order door's on-demand book read fills a coin's gap before it fills.
+    feed.attach_rest(api_client.clone());
+    let ws_pool = diorama_anvil::EndpointPool::from_specs(
+        cfg.endpoint_specs(chain.ws_urls.as_slice()),
+        diorama_anvil::Scheme::Ws,
+        policy,
+    )?;
+    let bridge_metrics = Arc::new(crate::bridge::metrics::BridgeMetrics::default());
+    let state = Arc::new(
+        crate::api::ApiState::new(
+            feed.clone(),
+            sim.clone(),
+            api_client.clone(),
+            sim_section.engine_admin_url.clone(),
+            Some(bridge_metrics.clone()),
+            Duration::from_secs(sim_section.admin_timeout_secs),
+            Duration::from_millis(sim_section.tick_interval_ms),
+        )?
+        .with_ws_pool(ws_pool.clone())
+        .with_arbitrageur(build_arbitrageur(sim_section, &feed)?),
+    );
+    Ok(Planes {
+        feed,
+        sim,
+        api_client,
+        ws_pool,
+        bridge_metrics,
+        state,
+    })
+}
+
+/// The arbitrageur of the mounted scenario table's chain-999 pools
+/// (`services.venue_sim.scenario_file`). No table, or a table with no pool,
+/// is a simulator without one. A table that declares pools on a deployment
+/// with no V or no engine faucet is a boot error: a declared writer that
+/// cannot write must not start as if it could.
+fn build_arbitrageur(
+    sim_section: &diorama_config::VenueSimSection,
+    feed: &Arc<crate::feed::MarketFeed>,
+) -> crate::Result<Option<Arc<crate::arbitrage::Arbitrageur>>> {
+    let Some(path) = &sim_section.scenario_file else {
+        return Ok(None);
+    };
+    let table = diorama_config::ScenarioTable::load(path)?;
+    let Some(declared) = table.pool_chain() else {
+        return Ok(None);
+    };
+    let (Some(anvil_url), Some(engine_admin)) =
+        (&sim_section.anvil_url, &sim_section.engine_admin_url)
+    else {
+        return Err(crate::Error::NotConfigured {
+            what: "services.venue_sim.anvil_url and engine_admin_url (the scenario table declares chain-999 pools)",
+        });
+    };
+    let rpc = diorama_anvil::Rpc::new(anvil_url, Duration::from_secs(sim_section.rpc_timeout_secs))?;
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(sim_section.admin_timeout_secs))
+        .build()?;
+    let chain = Arc::new(crate::arbitrage::AnvilChain::new(rpc, http, engine_admin, declared));
+    Ok(crate::arbitrage::Arbitrageur::from_table(&table, chain, feed.clone()).map(Arc::new))
+}
+
+/// The arbitrageur's passes, when the deployment has one.
+fn spawn_arbitrageur(state: &Arc<crate::api::ApiState>) {
+    let Some(arbitrageur) = &state.arbitrage else {
+        return;
+    };
+    tracing::info!(
+        kept = %arbitrageur.kept().join(" "),
+        "arbitrageur: keeping the scenario table's chain-999 pools at the venue's price (inside each pool's own fee band)"
+    );
+    tokio::spawn(arbitrageur.clone().run());
+}
+
 /// Load the instance and require this pod's wiring to be resolved: one
 /// instance file, many readers — the venue engine's and the bridge's
 /// references stay unresolved here, by design.
@@ -96,7 +179,7 @@ fn load_wiring(config: &std::path::Path) -> crate::Result<diorama_config::Instan
         let state_dir = sim.state_dir.to_string_lossy().to_string();
         // The simulator owns the market plane: its REST and WS pools are this
         // pod's wiring too. Omitting them let an unresolved `${HL_INFO_API_URL}`
-        // reach the client as a literal.
+        // reach the consumer as a literal.
         let mut values: Vec<&str> = chain.source_urls.iter().collect();
         values.extend(chain.api_urls.iter());
         values.extend(chain.ws_urls.iter());
@@ -163,9 +246,13 @@ fn spawn_plane_heartbeat(
             tracing::info!(
                 coins = %coins.join(" "),
                 via = %via,
-                // The chain side beside the market: 0 = the sim's own
-                // Core<->EVM bridge has consumed V's head (the market and
-                // the blocks in one line).
+                // The chain side beside the market: how old V's newest block
+                // is (V mines one a second). The bridge's block lag read 0
+                // through a 198 s stall (measured 2026-11-25 13:51-13:53Z):
+                // it is caught up to a chain that is not moving.
+                v_head_age_s = %bridge
+                    .head_age_s(now)
+                    .map_or_else(|| "-".to_owned(), |s| s.to_string()),
                 v_bridge_lag = bridge.lag_blocks(),
                 accounts = sim.metrics.accounts.load(std::sync::atomic::Ordering::Relaxed),
                 owned_levels = feed.owned_levels(),
@@ -218,6 +305,14 @@ fn spawn_tick(sim: &Arc<crate::sim::Sim>, feed: &Arc<crate::feed::MarketFeed>, t
         let mut ticker = tokio::time::interval(tick);
         loop {
             ticker.tick().await;
+            // A coin an account holds or rests an order on keeps its book
+            // wanted: the poller refreshes it however long it sits idle.
+            match tick_sim.held_coins() {
+                Ok(coins) => tick_feed.want_books(coins.iter().map(String::as_str)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "held coins unavailable; books not kept wanted");
+                }
+            }
             if let Err(e) = tick_sim.evaluate(&tick_feed) {
                 tracing::warn!(error = %e, "sim tick failed; will retry");
             }
@@ -225,7 +320,7 @@ fn spawn_tick(sim: &Arc<crate::sim::Sim>, feed: &Arc<crate::feed::MarketFeed>, t
     });
 }
 
-/// Serve the two listeners: the info API daloc reads, the control API the
+/// Serve the two listeners: the info API the consumer reads, the control API the
 /// harness drives. The handles are the shutdown tail's.
 fn serve(
     sim_section: &diorama_config::VenueSimSection,
@@ -267,12 +362,18 @@ enum Cmd {
         #[arg(long, default_value = diorama_config::boot::DEFAULT_INSTANCE_PATH)]
         config: std::path::PathBuf,
     },
+    /// Run the forwarder anvil V forks through (bounded attempts, failover
+    /// between the instance's fork sources).
+    ForkSource {
+        #[arg(long, default_value = diorama_config::boot::DEFAULT_INSTANCE_PATH)]
+        config: std::path::PathBuf,
+    },
     /// End-to-end self test against a public RPC + one scratch Anvil fork.
     Selftest {
         #[arg(long)]
         rpc: String,
         #[arg(long)]
-        anvil_v: String,
+        target_rpc: String,
         #[arg(long, default_value = diorama_config::boot::DEFAULT_INSTANCE_PATH)]
         config: std::path::PathBuf,
         /// Minimum windows to compose (the run continues until a window
@@ -308,9 +409,10 @@ pub async fn main_entry(args: Vec<String>) -> Result<()> {
     let cli: Cli = boot::parse_cli("diorama-venue-engine", args);
     match cli.cmd {
         Cmd::Run { config } => run(config).await,
+        Cmd::ForkSource { config } => diorama_devnet::fork_source::run(&config).await,
         Cmd::Selftest {
             rpc,
-            anvil_v,
+            target_rpc,
             config,
             windows,
             move_wait_secs,
@@ -320,7 +422,7 @@ pub async fn main_entry(args: Vec<String>) -> Result<()> {
                 config,
                 crate::selftest::Targets {
                     rpc,
-                    anvil: anvil_v,
+                    anvil: target_rpc,
                 },
                 windows,
                 std::time::Duration::from_secs(move_wait_secs),
@@ -405,8 +507,8 @@ impl diorama_devnet::engine::EngineService for Ctx {
 
     fn log_start(ctx: &Self) {
         tracing::info!(
-            source = %ctx.source_rpc.url(),
-            anvil_v = %ctx.anvil_v.url(),
+            source = %diorama_anvil::endpoint_label(ctx.source_rpc.url()),
+            target_rpc = %diorama_anvil::endpoint_label(ctx.target_rpc.url()),
             pin = ?diorama_devnet::pin::resolved_pin(&ctx.pin),
             watchlist = ctx.mirror.scope().watch().accounts.len(),
             "mirror engine starting"
@@ -421,6 +523,7 @@ impl diorama_devnet::engine::EngineService for Ctx {
                 diorama_devnet::engine::spawn_http(ctx, http::app(ctx.clone())),
                 tokio::spawn(driver::follow_loop(ctx.clone())),
                 tokio::spawn(driver::mine_loop(ctx.clone())),
+                tokio::spawn(crate::feeds::run(ctx.clone())),
             ];
             Ok(tasks)
         })

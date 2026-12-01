@@ -1,0 +1,337 @@
+# Project specialization: the tracked base, and the host's facts merged over it.
+#
+# The generic `instance.toml` carries one deployment's identity, profile and
+# chain/cadence deltas. This file carries the project: the endpoint groups,
+# fork sources, state roots, watch scope, closures, oracle words, the
+# simulator's markets and its print sync. It is mounted beside the gitignored
+# `specialization.toml`, which the loader merges over it key by key (tables
+# merge, arrays and values replace). That file names only this host's facts,
+# here a keyed market-data provider, if it uses one
+# (`[endpoints.hyperliquid_info] http`), and `make epoch` writes the fork pin
+# there; a product fact belongs here. No `${VAR}` reference may appear in
+# either.
+
+# Endpoint capability claims are verified endpoint-by-endpoint at boot (the
+# capability audit, `crates/devnet/src/source.rs::audit_capabilities`); the
+# wire facts behind them are measured with `scripts/probe-endpoint.sh`, which
+# is also the re-probe for provider drift - a claim lives exactly as long as
+# the provider's behavior does.
+
+[endpoints.anvil]
+# The devnet chain the engine drives (V).
+http = ["http://anvil-v:8545"]
+# No chain_id: the endpoint takes `evm_chain_id` from the instance's chain
+# section (the knob is its single home); the pool asserts it per endpoint.
+
+# The HyperEVM read pool — one nested declaration per endpoint, each carrying
+# the capabilities it is *measured* to serve (`scripts/probe-endpoint.sh` is
+# the acceptance test; run it 3× before claiming `historical`, the keyless
+# pools are load balancers whose composition moves). The pool admits by
+# capability, round-robins, cools failures down and fails over; `max_log_range`
+# and `weight` ride the entry, the group-level values are the fallback.
+# ENV override for the whole flat list remains `DIORAMA__ENDPOINTS__*`.
+[endpoints.evm]
+chain_id = 999
+# The public HyperEVM source pool's measured free-plan cap: wider eth_getLogs
+# ranges stall or are refused. The client splits scans at this bound.
+max_log_range = 900
+
+[[endpoints.evm.entries]]
+url = "https://rpc.hyperliquid.xyz/evm"
+capabilities = ["system_txs", "batch"]
+
+[[endpoints.evm.entries]]
+url = "https://rpc.hypurrscan.io"
+capabilities = ["system_txs", "batch"]
+
+[[endpoints.evm.entries]]
+url = "https://hyperliquid-json-rpc.stakely.io"
+capabilities = ["system_txs", "batch"]
+
+[[endpoints.evm.entries]]
+url = "https://hyperliquid-rpc.publicnode.com"
+capabilities = ["system_txs", "batch"]
+
+[[endpoints.evm.entries]]
+url = "https://hyperliquid.rpc.blxrbdn.com"
+capabilities = ["system_txs", "batch"]
+
+[[endpoints.evm.entries]]
+url = "https://hyperliquid.api.pocket.network"
+capabilities = ["system_txs", "batch"]
+
+[endpoints.hyperliquid_info]
+# The market REST plane. A host with a keyed provider (e.g. ZAN) sets this
+# list in its own specialization.toml, keyed URL first and the official API
+# after it as failover (the list replaces this one); the key never enters git.
+http = [
+  "https://api.hyperliquid.xyz",
+]
+roles = ["market_rest"]
+
+[endpoints.hyperliquid_ws]
+ws = ["wss://api.hyperliquid.xyz/ws"]
+roles = ["market_ws"]
+
+[endpoints.engine_admin]
+# The venue engine's admin API (in-namespace service DNS).
+http = ["http://engine:8080"]
+# The x-* spot plane's on-chain oracle control is this same admin surface:
+# `POST /admin/feed {"feed": "<agg>", "mode": "set"|"crash"|"rally", "answer"|"pct"}`
+# writes a `MirrorPriceFeed` (silent `anvil_setStorageAt`, fresh timestamp,
+# strictly increasing round, journaled).
+#
+# **A venue-sim mirror's x-* prints must stay inside the indexer's two
+# ingestion bounds, and a print is seeded once at deploy unless a scenario
+# moves it.** The indexer refuses a round that (a) diverges >1500 bps from the
+# sim venue's own `oraclePx` or (b) moves >2000 bps in a single round; on a
+# refusal it keeps the previous served price and warns. Measured 2026-11-21:
+# the seeded prints sat 4–12 % above the sim's oracle across the whole x-* set
+# (xSOXL 29 % — refused, held at the deploy print, so the asset was
+# unpricable), while the sim walked. Two consequences for an operator:
+#   * align a drifted print with `set` **in steps** ≤ 19 % per round, waiting
+#     for an ingest cycle between steps (a single 29 % correction is itself
+#     refused by bound (b));
+#   * align to the venue **oracle**, not the mark: the guard compares the
+#     printed answer with `oraclePx`.
+# A long-running sim wants the prints re-synced on the venue tick; until that
+# exists, the drift is visible as `oracle_ingestion_guards` warns on the
+# indexer's `/health`.
+
+# The explicit fork base — the epoch's identity. `make epoch` writes this line
+# (`V_PIN=<block>`, or the fork source's head minus a small offset resolved
+# once and recorded); it is not edited by hand. It needs an archive-deep fork
+# source below — the official endpoint serves `latest` only.
+[chains.venue]
+# fork_pin = 51273700
+# The fork source anvil V forks from: archive-deep. The default is a keyless
+# public archive (measured serving pinned state); a keyed archive (e.g. ZAN's
+# .../node/v1/hyperliquid/mainnet/<KEY>/evm) is a host's optional choice. It is deliberately NOT a member of the `@evm` read pool (measured:
+# the keyed planes refuse batched calls).
+fork_url = "https://rpc.hyperlend.finance/archive"
+# Further fork sources behind it, in preference order: the `fork-source`
+# forwarder anvil V forks through fails over to them when the primary does not
+# answer. Every one must serve pinned state - a read by block hash far below
+# its head returns that block's value. Measure it (two reads of a moving slot,
+# by hash, at the pin and well below) before listing an endpoint: a
+# latest-only endpoint answers the same calls and poisons a fork silently.
+fork_fallback_urls = ["https://hyperliquid-rpc.publicnode.com", "https://rpc.sentio.xyz/hyperevm"]
+
+
+[services.engine]
+# The deployment's state root: the engine pod's own PVC mount path.
+state_dir = "/state"
+fixture_addresses = ["0xb88339CB7199b77E23DB6E890353E22632Ba630f", "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599", "0x6B175474E89094C44Da98b954EedeAC495271d0F", "0x5555555555555555555555555555555555555555", "0x94e8396e0869c9F2200760aF0621aFd240E1CF38"]
+
+[services.engine.verifier]
+probes = [
+  { name = "usdc_total_supply", to = "0xb88339CB7199b77E23DB6E890353E22632Ba630f", data = "0x18160ddd" },
+  # Non-devnet-owned CCTP contracts: these give the venue mirror a real at-pin
+  # parity signal even while the USDC probe is skipped (devnet-owned).
+  { name = "cctp_message_transmitter_domain", to = "0x81D40F21F12A8F0E3252Bccb954D722d4c464B64", data = "0x8d3638f4" },
+  { name = "cctp_token_minter_messenger", to = "0xfd78EE919681417d192449715b2594ab58f5D002", data = "0x770fc1f0" },
+]
+
+[services.engine.closures]
+
+[[services.engine.closures.mappings]]
+contract = "0xb88339CB7199b77E23DB6E890353E22632Ba630f"
+base_slot = "0x9"
+topic_index = 1
+
+[[services.engine.closures.mappings]]
+contract = "0xb88339CB7199b77E23DB6E890353E22632Ba630f"
+base_slot = "0x9"
+topic_index = 2
+
+[[services.engine.closures.mappings]]
+contract = "0x5555555555555555555555555555555555555555"
+base_slot = "0x3"
+topic_index = 1
+
+[[services.engine.closures.mappings]]
+contract = "0x5555555555555555555555555555555555555555"
+base_slot = "0x3"
+topic_index = 2
+
+[[services.engine.closures.fixed]]
+contract = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6"
+# The RedStone multi-feed adapter's price words, mirrored from the source by
+# the follow. Each word packs the value with the relayer's own data and block
+# timestamps, so V serves the source's round under the source's stamp and the
+# follow is these feeds' only writer. Measured on the source 2026-11-25 (all
+# four words moving): the first slot is the original closure; the other three
+# are the feeds a consumer reads through the adapter — HYPE/USD, USDC/USD and
+# USDT/USD (`keccak256(abi.encode(feedId, base))`).
+slots = [
+  "0x3e54e5ae16d7bdb0bade122edbe34ab784fcd78c6d535e29aff3bc7d357e7586",
+  "0xb692dfd2cff8d1b91937faa2a326701955105f5602cc6a3241129c30300e44f1",
+  "0x7aada5bbdeff4f9b7fc0b59d57da790f37a4be5cb19d9d13155fc5338a92c8f0",
+  "0x7f593fea103ca6afe49df27814c60e9f233f40d08087af9391cecb61fb555f61",
+]
+
+# The adapter's words by name: the chain-999 feeds `/admin/feed` lists beside
+# the simulator's prints, and that `/admin/feed/override`, `/pause` and
+# `/resume` hold by name (the same routes and shapes the mainnet engine serves
+# for chain 1). `feed` is the aggregator a consumer reads the word through.
+# Every word here is one of the fixed closure's slots above: the follow is its
+# writer until a scenario holds it.
+[[services.engine.oracle_words]]
+name = "WHYPE/USD"
+adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6"
+slot = "0xb692dfd2cff8d1b91937faa2a326701955105f5602cc6a3241129c30300e44f1"
+feed = "0xb60224122830FD6cF5119f548477a190310D2c94"
+
+[[services.engine.oracle_words]]
+name = "USDC/USD"
+adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6"
+slot = "0x7aada5bbdeff4f9b7fc0b59d57da790f37a4be5cb19d9d13155fc5338a92c8f0"
+feed = "0xEdC6287D3D41b322AF600317628D7E226DD3add4"
+
+[[services.engine.oracle_words]]
+name = "USDT/USD"
+adapter = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6"
+slot = "0x7f593fea103ca6afe49df27814c60e9f233f40d08087af9391cecb61fb555f61"
+feed = "0x61376924BAbe5A0Fa982FfF2c8be8013Be3D6Bb6"
+
+[services.venue_sim]
+# The deployment's state root: the sim pod's own PVC mount path.
+state_dir = "/state"
+# The market list the sim quotes and prices accounts from: the core perps plus
+# every HIP-3 builder-dex market the deployment needs. A `dex:coin` name makes
+# the poller fetch that dex's own meta (`metaAndAssetCtxs` with a `dex`
+# parameter) and fold it into the account-plane view — a market missing from
+# the served meta is unpriceable, so a listed market must exist upstream.
+# The mirrored spot plane: PURR/USDC (pair index 0) plus the USDC-quoted pairs
+# by live 24 h notional volume (venue spotMetaAndAssetCtxs, 2026-11-26): HYPE
+# @107, UBTC @142, UETH @151, UZEC @272, USOL @156, UPUMP @188, USDT0 @166, and
+# the 2026-11-26 additions XAUT0 @182 ($1.7M/day) and USDE @150 ($0.2M/day).
+# TREAD @719 ($0.25M/day) and its builder-dex perp para:TREAD are the
+# consumer's OD-26-3 listing: a position or balance in a coin that is not in
+# these lists has no tracked context to be priced from.
+spot_markets = ["PURR/USDC", "@142", "@107", "@151", "@272", "@156", "@166", "@188", "@182", "@150", "@719"]
+markets = ["AAVE", "ADA", "BNB", "BTC", "DOGE", "ENA", "ETH", "HYPE", "LINK", "LIT", "LTC", "NEAR", "PUMP", "SOL", "SUI", "TAO", "UNI", "VVV", "XMR", "XRP", "ZEC", "ZRO", "para:TREAD", "xyz:AAPL", "xyz:AMD", "xyz:AMZN", "xyz:ANT", "xyz:ARM", "xyz:ASML", "xyz:BABA", "xyz:BRENTOIL", "xyz:CL", "xyz:COIN", "xyz:COPPER", "xyz:COST", "xyz:CRCL", "xyz:CXMT", "xyz:DRAM", "xyz:EUR", "xyz:EWY", "xyz:EWZ", "xyz:GME", "xyz:GOLD", "xyz:GOOGL", "xyz:HOOD", "xyz:INTC", "xyz:JPY", "xyz:KIOXIA", "xyz:KORU", "xyz:KR200", "xyz:LLY", "xyz:META", "xyz:MSFT", "xyz:MSTR", "xyz:MU", "xyz:NATGAS", "xyz:NBIS", "xyz:NFLX", "xyz:NVDA", "xyz:ORCL", "xyz:PALLADIUM", "xyz:PLATINUM", "xyz:PLTR", "xyz:RKLB", "xyz:SILVER", "xyz:SKHX", "xyz:SKHY", "xyz:SMSN", "xyz:SNDK", "xyz:SNXX", "xyz:SOXL", "xyz:SOXS", "xyz:SP500", "xyz:SPCX", "xyz:TLT", "xyz:TSLA", "xyz:TSM", "xyz:UNITREE", "xyz:URNM", "xyz:XLE", "xyz:XYZ100", "xyz:ZHIPU", "0G", "2Z", "ACE", "AIXBT", "ALGO", "ALT", "ANIME", "APEX", "AR", "ASTER", "ATOM", "AVAX", "AVNT", "AXS", "AZTEC", "BABY", "BANANA", "BERA", "BIGTIME", "BLUR", "BRETT", "BSV", "CAKE", "CASHCAT", "CC", "CELO", "CHIP", "CRV", "DASH", "DOT", "DYDX", "DYM", "EIGEN", "ETC", "FARTCOIN", "FET", "FIL", "FOGO", "GAS", "GMT", "GOAT", "GRASS", "HBAR", "HEMI", "HMSTR", "HYPER", "ICP", "IMX", "INIT", "INJ", "IO", "IOTA", "KAITO", "KAS", "kBONK", "kNEIRO", "kPEPE", "LAYER", "LDO", "LINEA", "MANTA", "ME", "MEGA", "MEME", "MET", "MINA", "MON", "MOODENG", "MOVE", "NOT", "NXPC", "ONDO", "OP", "ORDI", "PAXG", "PENDLE", "PENGU", "PEOPLE", "PNUT", "POL", "POLYX", "PONS", "POPCAT", "PROVE", "PURR", "PYTH", "RESOLV", "REZ", "SAGA", "SAND", "SKR", "SKY", "SOPH", "STABLE", "STBL", "STRK", "SUPER", "SUSHI", "SYRUP", "TIA", "TNSR", "TRB", "TRUMP", "TRX", "TURBO", "UMA", "USELESS", "USUAL", "VIRTUAL", "W", "WCT", "WIF", "WLD", "WLFI", "XLM", "XPL", "XTEN", "xyz:AAOI", "xyz:BB", "xyz:BE", "xyz:BIRD", "xyz:BX", "xyz:CAMBRICON", "xyz:CBRS", "xyz:CRWD", "xyz:CRWV", "xyz:CVX", "xyz:DELL", "xyz:DKNG", "xyz:EWJ", "xyz:EWT", "xyz:GBP", "xyz:GEV", "xyz:HIMS", "xyz:HO", "xyz:HYUNDAI", "xyz:ICE", "xyz:JIO", "xyz:KSTR", "xyz:LITE", "xyz:LRCX", "xyz:NET", "xyz:NIFTY", "xyz:NOK", "xyz:OURA", "xyz:PANW", "xyz:PURRDAT", "xyz:QCOM", "xyz:QNT", "xyz:RDDT", "xyz:RIVN", "xyz:SHEIN", "xyz:SMH", "xyz:SOFTBANK", "xyz:TQQQ", "xyz:TWST", "xyz:USAR", "xyz:WDC", "xyz:XBI", "xyz:ZM", "YGG", "ZETA", "ZK", "ZORA"]
+
+# Keep the mirror's on-chain spot prints in step with the sim's own oracle.
+# A long-running sim walks its oracle; a print seeded once at deploy drifts out
+# of the consuming indexer's two ingestion bounds (a round may not diverge
+# >1500 bps from the venue oracle nor move >2000 bps from the previous served
+# answer) and the asset becomes unpricable. Measured 2026-11-21: the x-* set
+# sat 4–12 % high after a day and xSOXL 29 % — refused every round.
+# Each `feed` is the mirror `MirrorPriceFeed` aggregator for that coin; the
+# loop writes through the engine's journaled `/admin/feed` control, so an
+# operator's scenario move is followed, not fought. `max_step_bps` must stay
+# under the consumer's 2000 bps bound with margin.
+# This loop is each feed's only writer: the deadband is the deviation
+# threshold and `heartbeat_secs` the heartbeat — an unmoved print is restated
+# once its round is that old, and only while the sim's oracle for the coin is
+# live, so a stalled market plane lets the print age into the consumer's
+# staleness rule. Nothing else may re-stamp these feeds.
+[services.venue_sim.print_sync]
+interval_ms = 15000
+deadband_bps = 100
+max_step_bps = 1500
+heartbeat_secs = 300
+feeds = [
+  { coin = "xyz:AAPL", feed = "0x00000000000000000000000000000000000e210a" },
+  { coin = "xyz:AMD", feed = "0x00000000000000000000000000000000000e2110" },
+  { coin = "xyz:AMZN", feed = "0x00000000000000000000000000000000000e210f" },
+  { coin = "xyz:ANT", feed = "0x00000000000000000000000000000000000e2129" },
+  { coin = "xyz:ARM", feed = "0x00000000000000000000000000000000000e211c" },
+  { coin = "xyz:ASML", feed = "0x00000000000000000000000000000000000e211d" },
+  { coin = "xyz:BABA", feed = "0x00000000000000000000000000000000000e2120" },
+  { coin = "xyz:BRENTOIL", feed = "0x00000000000000000000000000000000000e2107" },
+  { coin = "xyz:CL", feed = "0x00000000000000000000000000000000000e2108" },
+  { coin = "xyz:COIN", feed = "0x00000000000000000000000000000000000e2112" },
+  { coin = "xyz:COPPER", feed = "0x00000000000000000000000000000000000e2106" },
+  { coin = "xyz:COST", feed = "0x00000000000000000000000000000000000e2118" },
+  { coin = "xyz:EUR", feed = "0x00000000000000000000000000000000000e2113" },
+  { coin = "xyz:GME", feed = "0x00000000000000000000000000000000000e2121" },
+  { coin = "xyz:GOLD", feed = "0x00000000000000000000000000000000000e2101" },
+  { coin = "xyz:GOOGL", feed = "0x00000000000000000000000000000000000e210c" },
+  { coin = "xyz:HOOD", feed = "0x00000000000000000000000000000000000e211e" },
+  { coin = "xyz:INTC", feed = "0x00000000000000000000000000000000000e211b" },
+  { coin = "xyz:JPY", feed = "0x00000000000000000000000000000000000e2127" },
+  { coin = "xyz:KR200", feed = "0x00000000000000000000000000000000000e2128" },
+  { coin = "xyz:LLY", feed = "0x00000000000000000000000000000000000e2119" },
+  { coin = "xyz:META", feed = "0x00000000000000000000000000000000000e210d" },
+  { coin = "xyz:MSFT", feed = "0x00000000000000000000000000000000000e210e" },
+  { coin = "xyz:MSTR", feed = "0x00000000000000000000000000000000000e211f" },
+  { coin = "xyz:MU", feed = "0x00000000000000000000000000000000000e2111" },
+  { coin = "xyz:NATGAS", feed = "0x00000000000000000000000000000000000e2109" },
+  { coin = "xyz:NFLX", feed = "0x00000000000000000000000000000000000e2117" },
+  { coin = "xyz:NVDA", feed = "0x00000000000000000000000000000000000e2103" },
+  { coin = "xyz:ORCL", feed = "0x00000000000000000000000000000000000e2116" },
+  { coin = "xyz:PALLADIUM", feed = "0x00000000000000000000000000000000000e2123" },
+  { coin = "xyz:PLATINUM", feed = "0x00000000000000000000000000000000000e2122" },
+  { coin = "xyz:PLTR", feed = "0x00000000000000000000000000000000000e2115" },
+  { coin = "xyz:SILVER", feed = "0x00000000000000000000000000000000000e2102" },
+  { coin = "xyz:SOXL", feed = "0x00000000000000000000000000000000000e2114" },
+  { coin = "xyz:SP500", feed = "0x00000000000000000000000000000000000e2104" },
+  { coin = "xyz:TLT", feed = "0x00000000000000000000000000000000000e2126" },
+  { coin = "xyz:TSLA", feed = "0x00000000000000000000000000000000000e210b" },
+  { coin = "xyz:TSM", feed = "0x00000000000000000000000000000000000e211a" },
+  { coin = "xyz:URNM", feed = "0x00000000000000000000000000000000000e2124" },
+  { coin = "xyz:XLE", feed = "0x00000000000000000000000000000000000e2125" },
+  { coin = "xyz:XYZ100", feed = "0x00000000000000000000000000000000000e2105" },
+]
+
+# What an entry means on this chain: the follow reads the account's balance,
+# nonce and code every window and nothing of its storage. The source cannot
+# enumerate a contract's changed slots, so storage is followed only where a
+# closure above declares it (fixed slots, or a mapping keyed by a log topic).
+# A v3 pool is therefore not followed by listing it here: its ticks, bitmap
+# and observations are not declarable, its token balances live in fixture
+# tokens the devnet owns whole, and every slot a devnet swap writes becomes
+# the devnet's (COW). The pools a consumer sells through on this chain are the
+# fork pin's state plus the devnet's own swaps, so they have a writer of their
+# own: `config/scenario.toml` names each pool, the venue market it is held to
+# and the arbitrageur that trades it back whenever it leaves its own fee band
+# (the venue simulator, `services.venue_sim.scenario_file`). Before it,
+# nothing moved a pool between scenarios (measured 2026-11-25 19:39Z:
+# WHYPE/USDC 0.3 % at 57.07 where a price-reset left it at 14:48Z, the
+# source's pool at 61.55, the venue at 61.35).
+[[watchlist]]
+address = "0xb88339CB7199b77E23DB6E890353E22632Ba630f"
+note = "USDC (999): the CCTP burn/mint token and the at-pin probe's contract"
+
+[[watchlist]]
+address = "0x28b5a0e9C621a5BadaA536219b3a228C8168cf5d"
+note = "CCTP V2 TokenMessenger (999): the bridge's burn/mint door"
+
+[[watchlist]]
+address = "0x81D40F21F12A8F0E3252Bccb954D722d4c464B64"
+note = "CCTP V2 MessageTransmitter (999)"
+
+[[watchlist]]
+address = "0xfd78EE919681417d192449715b2594ab58f5D002"
+note = "CCTP V2 TokenMinter (999)"
+
+[[watchlist]]
+address = "0xec546b6B005471ECf012e5aF77FBeC07e0FD8f78"
+note = "CCTP V2 Message (999)"
+
+[[watchlist]]
+address = "0x3333333333333333333333333333333333333333"
+note = "CoreWriter: the Core's door into the EVM (the bridge's other side)"
+
+[[watchlist]]
+address = "0x5555555555555555555555555555555555555555"
+note = "WHYPE: the wrapped gas token"
+
+[[watchlist]]
+address = "0x94e8396e0869c9F2200760aF0621aFd240E1CF38"
+note = "wstHYPE: the staked gas token"
+
+[[watchlist]]
+address = "0xe4aE88743c3834d0c492eAbC47384c84BcADC6a6"
+note = "RedStone multi-feed adapter: the HYPE/wstHYPE price words (see the fixed closure above)"
+
+# Extra client-facing env values rendered by
+# `diorama-config export-env --section client`. The generated endpoint block
+# stays authoritative; these are additive and duplicate keys are refused.
+# Feed shapes are product data, not URLs:
+# VENUE_ACCOUNT_FEEDS = '[{"venue":"hyperliquid","accounts":["0x..."]}]'
+# VENUE_BOOK_FEEDS = '[{"venue":"hyperliquid","coins":["BTC","ETH"]}]'
+# VENUE_RATE_FEEDS = '[{"chain_id":1,"tokens":["0x..."]}]'
+[client.env]

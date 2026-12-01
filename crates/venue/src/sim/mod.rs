@@ -2,9 +2,12 @@
 //! persistence, and the self-advance automaton.
 //!
 //! The modules: `account` (the account math and the position totals), `seed`
-//! (the served-shape patch), `funding` (the hourly interval), `order` (the
-//! matching lane), `validate` (the lane's rules), `waterfall` (the liquidation
-//! ladder), `tick` (the self-advance automaton), `metrics` (the registry).
+//! (the served-shape patch), `funding` (the hourly interval), `ledger` (the
+//! per-account fill and funding history), `order` (the matching lane),
+//! `validate` (the lane's rules), `waterfall` (the liquidation ladder), `tick`
+//! (the self-advance automaton), `transfer` (collateral moves between the spot
+//! wallet and the perp clearinghouse), `fees` (what a transfer costs and the
+//! ledger rows), `metrics` (the registry).
 //!
 //! Untouched accounts are not the sim's business — the API layer passes those
 //! reads through to the real venue. A *touched* account (dealt funds, seeded,
@@ -16,7 +19,7 @@
 //! `advance` scripts a jump). Funding steps at the hour on that clock (the
 //! docs' interval: whole hourly payments, nothing between — `accrue_funding`)
 //! and liquidations are checked against current marks — the §14.8 evaluation
-//! runs on every account-scoped read and on the 1 Hz tick — so daloc's
+//! runs on every account-scoped read and on the 1 Hz tick — so the consumer's
 //! set-and-read tests see live liquidation behavior without ever calling
 //! `advance`, and script a funding step by crossing the hour. The
 //! wire's `time` field stays *wall* now: it is the read's freshness, which the
@@ -25,17 +28,25 @@
 const ARTIFACT: &str = "sim state";
 
 pub(crate) mod account;
+#[cfg(test)]
+mod dex_tests;
+pub(crate) mod fees;
 pub(crate) mod funding;
+pub(crate) mod ledger;
+#[cfg(test)]
+mod liquidation_tests;
 pub(crate) mod metrics;
 pub(crate) mod order;
 pub(crate) mod seed;
 pub(crate) mod tick;
+pub(crate) mod transfer;
+#[cfg(test)]
+mod transfer_matrix_tests;
 pub(crate) mod validate;
 pub(crate) mod waterfall;
 
 use crate::error::{Error, Result};
 use crate::feed::MarketFeed;
-use crate::wire::UserAbstraction;
 use account::{Account, Accounts, Liquidation};
 use alloy_primitives::Address;
 use diorama_devnet::store;
@@ -63,6 +74,17 @@ pub(crate) enum Applied {
     Refused,
 }
 
+/// The venue's refusal of an action a unified account cannot take (measured on
+/// testnet, 2026-11-18): `usdClassTransfer` (perp→spot; the action is one for
+/// both directions) and the API-signed `spotSend`, whatever the token and the
+/// destination, a token's system address included. `sendAsset` is accepted, and
+/// so are a contract's CoreWriter `spotSend` (action 6) and `sendAsset`
+/// (action 13), which is how the margin agents recall.
+pub(crate) const UNIFIED_ACTION_REFUSAL: &str = "Action disabled when unified account is active";
+
+/// The default perp dex's name (the venue's `""`).
+pub(crate) const DEFAULT_DEX: &str = "";
+
 /// One USD-class transfer's inputs (CoreWriter action 7 applied): the token
 /// moved, the amount, and the direction. One struct keeps the applied
 /// signature inside the repo's five-argument scope.
@@ -89,6 +111,11 @@ pub(crate) struct SimState {
     /// The matching lane's order-id counter (monotonic across the scenario).
     #[serde(default)]
     pub next_oid: u64,
+    /// The fill ledger's trade-id counter: unique and strictly increasing
+    /// across the sim (a reset does not rewind it: a consumer that dedupes
+    /// by `tid` must never see one reused).
+    #[serde(default)]
+    pub next_tid: u64,
     #[serde(default)]
     pub accounts: Accounts,
     /// The devnet's resting book (the venue's open orders): keyed by oid.
@@ -105,18 +132,105 @@ pub(crate) struct SimState {
     #[serde(default)]
     pub scheduled_cancels: std::collections::BTreeMap<Address, u64>,
     /// The 30 s cooldown after a partial liquidation (docs: during it, market
-    /// liquidation orders are for the entire position).
+    /// liquidation orders are for the entire position). Per (account, dex):
+    /// the waterfall runs one cross leg per dex.
     #[serde(default)]
-    pub liq_cooldown_until: std::collections::BTreeMap<Address, u64>,
-    /// The next instant the waterfall may retry an account whose rescue found
-    /// no executable action (a refused book close with an empty ADL). Without
-    /// this the thin venue retries at the tick cadence forever — measured at
-    /// 1 Hz for 63 minutes — and floods the log with the same refusal.
+    pub liq_cooldown_until: std::collections::BTreeMap<DexKey, u64>,
+    /// The next instant the waterfall may retry an account's dex whose rescue
+    /// found no executable action (a refused book close with an empty ADL).
+    /// Without this the thin venue retries at the tick cadence forever,
+    /// measured at 1 Hz for 63 minutes, and floods the log with the same
+    /// refusal.
     #[serde(default)]
-    pub waterfall_retry_after: std::collections::BTreeMap<Address, u64>,
+    pub waterfall_retry_after: std::collections::BTreeMap<DexKey, u64>,
     /// The previous tick's mark per coin (ADL closes at the previous mark).
     #[serde(default)]
     pub prev_marks: std::collections::BTreeMap<String, Decimal>,
+    /// The addresses that exist on the venue (they received or held
+    /// something). An address first funded by a transfer or deposit while it
+    /// is not in this set (and holds nothing) owes its activation. Every
+    /// account a state file already carries is folded in on load
+    /// ([`SimState::migrate`]).
+    #[serde(default)]
+    pub activated: std::collections::BTreeSet<Address>,
+    /// The accounts that owe the 1 USDC activation fee (Circle: earmarked when
+    /// the account is first funded by a deposit or an inbound transfer, charged
+    /// on its first outbound transfer, then cleared). Never set by `deal`,
+    /// seeds or `/control`, and empty in a state saved before the fee existed:
+    /// an existing address owes nothing.
+    #[serde(default)]
+    pub activation_owed: std::collections::BTreeSet<Address>,
+    /// The transfer ledger per account (`userNonFundingLedgerUpdates` rows
+    /// the sim writes): history only, bounded, never read by the account math.
+    #[serde(default)]
+    pub transfer_ledger:
+        std::collections::BTreeMap<Address, std::collections::VecDeque<fees::LedgerUpdate>>,
+    /// The ledger rows' hash counter.
+    #[serde(default)]
+    pub next_ledger_id: u64,
+}
+
+impl SimState {
+    /// Fold what an older state file carries into the current shape: every
+    /// account's single `perp_balance` and `funded_at_ms` become its default
+    /// dex's ledger (the waterfall maps need no fold: a bare address key
+    /// already reads as the default dex, see [`DexKey`]). Every account a
+    /// saved state carries exists: only accounts created from now on can owe
+    /// an activation.
+    pub(crate) fn migrate(&mut self) {
+        for account in self.accounts.values_mut() {
+            account.migrate_legacy();
+            account.normalize_agent_bindings();
+        }
+        let known: Vec<Address> = self.accounts.keys().copied().collect();
+        self.activated.extend(known);
+    }
+}
+
+/// A map key of one account's one dex (`""` = the default dex): the waterfall's
+/// cooldown and retry state is per clearinghouse. Persisted as a plain string:
+/// the default dex is the bare address, byte-for-byte the key a state file
+/// written before per-dex clearinghouses carries (so those files load as the
+/// default dex's entries), a builder dex is `address|dex`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DexKey {
+    pub address: Address,
+    pub dex: String,
+}
+
+impl DexKey {
+    pub(crate) fn new(address: Address, dex: &str) -> Self {
+        Self {
+            address,
+            dex: dex.to_string(),
+        }
+    }
+}
+
+impl Serialize for DexKey {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        if self.dex.is_empty() {
+            self.address.serialize(serializer)
+        } else {
+            serializer.collect_str(&format_args!("{}|{}", self.address, self.dex))
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DexKey {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        let (address, dex) = text.split_once('|').unwrap_or((text.as_str(), ""));
+        let address = address
+            .parse::<Address>()
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self::new(address, dex))
+    }
 }
 
 /// One `deal`: mint funds into the account (perp wallet or spot token).
@@ -134,6 +248,10 @@ pub(crate) struct Deal {
     /// The spot coin (`None` = USDC).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coin: Option<String>,
+    /// The perp dex a `perp` deal funds (`None` = the default dex). The dex's
+    /// ledger is denominated in its own collateral token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dex: Option<String>,
     pub amount: Decimal,
 }
 
@@ -171,7 +289,7 @@ pub struct Sim {
     dirty: AtomicBool,
     /// The venue chain's head timestamp (ms), observed by the bridge when V is
     /// configured. Their time policy jumps *every* chain's clock forward and
-    /// the client's own rule is `chain_time = max(wall, head)` — a served
+    /// the consumer's own rule is `chain_time = max(wall, head)` — a served
     /// `time` that stayed at wall would read as stale after a V jump.
     chain_time_ms: AtomicU64,
     pub(crate) metrics: SimMetrics,
@@ -198,7 +316,8 @@ impl Sim {
         Self::from_state(SimState::default(), None, 1024)
     }
 
-    fn from_state(state: SimState, path: Option<PathBuf>, terminal_orders: usize) -> Self {
+    fn from_state(mut state: SimState, path: Option<PathBuf>, terminal_orders: usize) -> Self {
+        state.migrate();
         let sim = Self {
             state: Shared::new(ARTIFACT, state),
             path,
@@ -213,10 +332,101 @@ impl Sim {
 
     // ---- reads ------------------------------------------------------------
 
+    /// The coin's internal resting book: every unfilled Gtc/Alo order for the
+    /// coin as `(side, px, remaining sz)`. The served book must carry these —
+    /// the real venue's `l2Book` shows every participant's resting orders,
+    /// and a book without them lets a taker believe liquidity is thinner
+    /// than it is (and never shows the spread a maker is quoting into).
+    /// Fired triggers and Ioc orders are never here: an Ioc never rests, a
+    /// fired trigger is an executable order the tick resolves.
+    pub(crate) fn resting_book(&self, coin: &str) -> Vec<(crate::sim::order::Side, Decimal, Decimal)> {
+        // Infallible on purpose: market data must never fail because the
+        // state lock is contended or poisoned — a momentary empty participant
+        // book is the honest degradation, an error frame is not.
+        match self.state.lock() {
+            Ok(state) => state
+                .resting
+                .values()
+                .filter(|o| o.coin == coin && o.trigger.is_none())
+                .map(|o| (o.side, o.px, o.sz))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// The account, or `None` when it was never touched (the caller passes
     /// the read through to the real venue).
     pub(crate) fn account(&self, address: Address) -> Result<Option<Account>> {
         self.with_state(|state| Ok(state.accounts.get(&address).cloned()))
+    }
+
+    /// The account a recovered `/exchange` signer acts for (the venue's
+    /// rule): the account that registered it as an API wallet (CoreWriter
+    /// action 9), else its own account. `None` when it is neither — the
+    /// venue's "User or API Wallet … does not exist". An API wallet two
+    /// accounts registered is refused by name rather than guessed.
+    pub(crate) fn signer_account(&self, signer: Address) -> Result<Option<Address>> {
+        self.with_state(|state| {
+            let mut owners = state
+                .accounts
+                .iter()
+                .filter(|(_, account)| account.agents.iter().any(|a| a.wallet == signer))
+                .map(|(owner, _)| *owner);
+            match (owners.next(), owners.next()) {
+                (Some(owner), None) => Ok(Some(owner)),
+                (Some(_), Some(_)) => Err(crate::error::Error::bad_request(format!(
+                    "venue-sim: API wallet {signer} is registered by more than one account"
+                ))),
+                (None, _) => Ok(state.accounts.contains_key(&signer).then_some(signer)),
+            }
+        })
+    }
+
+    /// Every coin the sim currently holds a position on or rests an order
+    /// for: the tick keeps these coins' books wanted so a used market never
+    /// idles stale.
+    pub(crate) fn held_coins(&self) -> Result<Vec<String>> {
+        self.with_state(|state| {
+            let mut coins: std::collections::BTreeSet<String> = state
+                .resting
+                .values()
+                .map(|order| order.coin.clone())
+                .collect();
+            for account in state.accounts.values() {
+                coins.extend(
+                    account
+                        .positions
+                        .iter()
+                        .filter(|(_, p)| !p.szi.is_zero())
+                        .map(|(coin, _)| coin.clone()),
+                );
+            }
+            Ok(coins.into_iter().collect())
+        })
+    }
+
+    /// The scenario clock's offset from wall time, in milliseconds.
+    ///
+    /// Scenario time ([`Self::clock`]) drives funding boundaries and liquidation
+    /// evaluation. The offset is set by `/control/advance` and must be
+    /// **readable and settable** on its own: measured 2026-11-22, a persisted
+    /// +1,991,000 ms jump (33 min 11 s) left every funding boundary firing 33
+    /// minutes early, and the only way back was `/control/reset` — which blanks
+    /// every account. An unobservable, irreversible scenario fact is a trap.
+    pub fn clock_offset(&self) -> Result<i64> {
+        self.with_state(|state| Ok(state.clock_offset_ms))
+    }
+
+    /// Set (not add) the scenario clock's offset from wall time, persisted.
+    /// A jump forward is charged by the next tick like any other boundary
+    /// crossing; a jump back cannot re-charge (the accrual stamp is absolute).
+    pub fn set_clock_offset(&self, offset_ms: i64) -> Result<i64> {
+        self.with_state(|state| {
+            state.clock_offset_ms = offset_ms;
+            Ok(offset_ms)
+        })?;
+        self.save()?;
+        Ok(offset_ms)
     }
 
     /// The sim clock (ms) at wall time `now_ms`.
@@ -231,14 +441,17 @@ impl Sim {
         self.chain_time_ms.store(ms, Ordering::Relaxed);
     }
 
-    /// The `time` a venue read serves: never behind wall, never behind the
-    /// sim's own clock (an `advance` jump), never behind the venue chain's
-    /// clock (their harness jumps every chain forward).
-    pub fn served_time(&self, wall_ms: u64) -> Result<u64> {
-        Ok(self
-            .clock(wall_ms)?
-            .max(wall_ms)
-            .max(self.chain_time_ms.load(Ordering::Relaxed)))
+    /// The `time` a venue read serves: **wall clock**, the read's freshness.
+    ///
+    /// Scenario time is [`Self::clock`] and stays internal (funding steps,
+    /// liquidation evaluation, order matching). Leaking the scenario offset
+    /// into the wire's `time` future-stamps every observation; the consumer's ≤6 s
+    /// gate then correctly refuses it and the position goes blind (measured
+    /// 2026-11-08: `advance 3600` blinded the unified HF for half an hour).
+    /// A freshness field must describe when the read was observed, not when
+    /// the scenario says it happened.
+    pub fn served_time(wall_ms: u64) -> u64 {
+        wall_ms
     }
 
     /// The scenario epoch counter (`reset` returns it to callers; `dry_run`
@@ -305,6 +518,11 @@ impl Sim {
     /// every value-changing path uses this. `with_account` is the raw form for
     /// paths that must not touch funding (baseline stamps, control-plane
     /// patches).
+    ///
+    /// A unified account leaves at its one balance: the funding payment and
+    /// whatever `f` realized (pnl, fees, a released margin) settle into the
+    /// collateral token's spot balance ([`Account::settle_unified`]) — also
+    /// when `f` refused, because the funding accrued before it stands.
     fn with_account_now<T>(
         &self,
         address: Address,
@@ -314,7 +532,9 @@ impl Sim {
         let clock = self.clock(crate::now_ms())?;
         self.with_account(address, |account| {
             funding::accrue_funding(account, feed, clock)?;
-            f(account)
+            let out = f(account);
+            account.settle_unified(feed)?;
+            out
         })
     }
 
@@ -344,13 +564,20 @@ impl Sim {
     pub(crate) fn deal(&self, feed: &MarketFeed, deal: &Deal) -> Result<Decimal> {
         let now = crate::now_ms();
         let clock = self.clock(now)?;
+        let dex = deal.dex.as_deref().unwrap_or("");
+        if !dex.is_empty() && feed.meta_of(dex).is_none() {
+            return Err(Error::bad_request(format!(
+                "perp dex `{dex}` is not in the venue's dex registry"
+            )));
+        }
         let after = self.with_account(deal.address, |account| {
             stamp_funding_baseline(account, clock);
             match deal.class {
                 DealClass::Perp => {
-                    account.perp_balance =
-                        account::add(account.perp_balance, deal.amount, "perp deal")?;
-                    Ok(account.perp_balance)
+                    let after = account.credit_perp(dex, deal.amount, "perp deal")?;
+                    // The first funding of a dex starts its funding clock.
+                    stamp_funding_baseline(account, clock);
+                    Ok(after)
                 }
                 DealClass::Spot => {
                     let coin = deal.coin.as_deref().unwrap_or("USDC");
@@ -393,7 +620,7 @@ impl Sim {
         let now = crate::now_ms();
         let clock = self.clock(now)?;
         self.with_account(address, |account| {
-            let before_perp = account.perp_balance;
+            let before_perp = account.perps.clone();
             let before_spot = account.spot.clone();
             let before_positions = account.positions.len();
             let patch = seed.clone();
@@ -411,8 +638,8 @@ impl Sim {
             tracing::warn!(
                 account = %address,
                 patch_id = now,
-                before_perp_balance = %before_perp,
-                after_perp_balance = %account.perp_balance,
+                before_perp = ?before_perp,
+                after_perp = ?account.perps,
                 before_spot = ?before_spot,
                 after_spot = ?account.spot,
                 before_positions,
@@ -467,7 +694,11 @@ impl Sim {
 
     // ---- the Core↔EVM bridge's effects -----------------------------------
 
-    /// EVM→Core: credit a spot token (creates the account on first touch).
+    /// Credit a spot token (creates the account on first touch): the tests'
+    /// funding helper. The bridge's EVM→Core credit is
+    /// [`Sim::credit_evm_deposit`] (it owes the activation and writes the
+    /// ledger row).
+    #[cfg(test)]
     pub(crate) fn credit_spot(
         &self,
         address: Address,
@@ -482,35 +713,6 @@ impl Sim {
             account::credit_entry(account, token, amount, "spot credit")?;
             Ok(())
         })
-    }
-
-    /// Core→EVM / spot send: debit the spot balance; `None` when the account
-    /// or the balance is short (the bridge counts the refusal — a system
-    /// transfer never goes negative).
-    pub fn try_debit_spot(
-        &self,
-        address: Address,
-        token: u32,
-        amount: Decimal,
-    ) -> Result<Option<Decimal>> {
-        let debited = self.with_state(|state| {
-            let Some(account) = state.accounts.get_mut(&address) else {
-                return Ok(None);
-            };
-            let Some(entry) = account.spot.get_mut(&token) else {
-                return Ok(None);
-            };
-            if entry.total < amount {
-                return Ok(None);
-            }
-            entry.total = account::sub(entry.total, amount, "spot debit")?;
-            Ok(Some(entry.total))
-        })?;
-        let Some(after) = debited else {
-            return Ok(None);
-        };
-        self.touch();
-        Ok(Some(after))
     }
 
     /// USD class transfer (CoreWriter action 7): spot USDC ↔ perp wallet.
@@ -538,6 +740,17 @@ impl Sim {
     ) -> Result<Applied> {
         let clock = self.clock(crate::now_ms())?;
         let applied = self.with_account(address, |account| {
+            // The **API layer** refuses a user-signed class transfer for a unified
+            // account (`user_actions::refuse_on_unified`) — a unified account's funds
+            // are contract-controlled, so the wallet cannot move classes itself. This
+            // function is also the **CoreWriter action 7** path: the margin agent
+            // contract's own `transferUsdClass`, which is exactly how a unified agent
+            // recalls its perp-class cash (realized PnL) to spot for the Core→EVM
+            // bridge. Refusing here stranded that cash: measured 2026-11-22, a unified
+            // book's recall asked for spot 43.328106 + perp cash 0.287176 = 43.615282
+            // against a 43.328106 available, the class leg was refused by this arm,
+            // and the close deferred forever (the perp ledger was positive — every
+            // earlier close had a *negative* one, which is why it never showed).
             stamp_funding_baseline(account, clock);
             match transfer.direction {
                 Direction::ToPerp => {
@@ -546,94 +759,179 @@ impl Sim {
                         return Ok(Applied::Refused);
                     }
                     entry.total = account::sub(entry.total, transfer.amount, "usd class transfer")?;
-                    account.perp_balance =
-                        account::add(account.perp_balance, transfer.amount, "usd class transfer")?;
+                    account.credit_perp(DEFAULT_DEX, transfer.amount, "usd class transfer")?;
+                    stamp_funding_baseline(account, clock);
                 }
                 Direction::ToSpot => {
-                    if account.mode == UserAbstraction::UnifiedAccount {
-                        let meta = feed.meta();
-                        // A mark not yet served (`view` faults) is a refusal,
-                        // never a guess — the caller re-sends.
-                        let Some(bound) =
-                            account::unified_transfer_bound(account, feed, meta.as_ref())
-                        else {
-                            tracing::warn!(account = %address, amount = %transfer.amount,
-                                "usd class transfer refused: the unified account's marks are not served yet");
-                            return Ok(Applied::Refused);
-                        };
-                        if transfer.amount > bound {
-                            tracing::warn!(account = %address, amount = %transfer.amount, withdrawable = %bound,
-                                "usd class transfer refused: the amount exceeds the unified account's withdrawable (the docs' transfer floor)");
-                            return Ok(Applied::Refused);
-                        }
-                    } else if account.perp_balance < transfer.amount {
+                    // A mark not yet served (`view` faults) is a refusal,
+                    // never a guess; the caller re-sends. The margin in use
+                    // stays on the dex (the docs' transfer floor); a standard
+                    // account's wallet also never sends more than its cash.
+                    let Some(bound) = account::perp_transfer_bound(account, feed, DEFAULT_DEX)
+                    else {
+                        tracing::warn!(account = %address, amount = %transfer.amount,
+                            "usd class transfer refused: the account's marks are not served yet");
+                        return Ok(Applied::Refused);
+                    };
+                    if transfer.amount > bound {
+                        tracing::warn!(account = %address, amount = %transfer.amount, withdrawable = %bound,
+                            "usd class transfer refused: the amount exceeds what the default dex may send (the docs' transfer floor)");
                         return Ok(Applied::Refused);
                     }
-                    // The unified pool re-splits: the perp view may go negative.
-                    account.perp_balance =
-                        account::sub(account.perp_balance, transfer.amount, "usd class transfer")?;
+                    account.credit_perp(DEFAULT_DEX, -transfer.amount, "usd class transfer")?;
                     account::credit_entry(account, transfer.token, transfer.amount, "usd class transfer")?;
                 }
             }
             Ok(Applied::Applied)
         })?;
         if matches!(applied, Applied::Applied) {
-            self.touch();
+            self.record_class_transfer(address, transfer, clock)?;
         }
         Ok(applied)
     }
 
-    /// Core spot send: debit the sender, credit the recipient. `Refused` when
-    /// the sender is short.
-    pub(crate) fn spot_send(
+    /// The `accountClassTransfer` row a class transfer writes (the venue's
+    /// `userNonFundingLedgerUpdates` row) and the sender's existence.
+    fn record_class_transfer(
         &self,
-        from: Address,
-        to: Address,
-        token: TokenRef<'_>,
-        amount: Decimal,
-    ) -> Result<Applied> {
-        let debited = self.with_state(|state| {
-            let Some(sender) = state.accounts.get_mut(&from) else {
-                return Ok(Applied::Refused);
-            };
-            let Some(entry) = sender.spot.get_mut(&token.index) else {
-                return Ok(Applied::Refused);
-            };
-            if entry.total < amount {
-                return Ok(Applied::Refused);
-            }
-            entry.total = account::sub(entry.total, amount, "spot send")?;
-            Ok(Applied::Applied)
+        address: Address,
+        transfer: &ClassTransfer<'_>,
+        clock: u64,
+    ) -> Result<()> {
+        let delta = serde_json::json!({
+            "type": "accountClassTransfer",
+            "usdc": fees::real_text(transfer.amount),
+            "toPerp": transfer.direction == Direction::ToPerp,
+        });
+        self.with_state(|state| {
+            state.activated.insert(address);
+            state.record_ledger(&[address], clock, &delta);
+            Ok(())
         })?;
-        if matches!(debited, Applied::Refused) {
-            return Ok(Applied::Refused);
-        }
-        self.credit_spot(to, token, amount)?;
-        Ok(Applied::Applied)
+        self.touch();
+        Ok(())
     }
 
-    /// Record an API wallet (CoreWriter action 9).
+    /// Record an API wallet (CoreWriter action 9). The **name is the
+    /// binding**: re-approving a name rotates that name's agent, and the
+    /// superseded wallet's authority dies with the row it replaced — the
+    /// venue's own rotation semantics, and the premise of the enforcement's
+    /// revocation (`revokeAgentWallets` re-points each tracked name at
+    /// `DEAD_ADDRESS`). Deduplicating by wallet instead kept both rows, and
+    /// the revoked key kept authenticating (measured 2026-11-23: after the
+    /// full liquidation waterfall, the old agent's signed order still resolved
+    /// to the account).
     pub fn note_agent(&self, address: Address, wallet: Address, name: &str) -> Result<()> {
         self.mutate_account(address, |account| {
-            if account.agents.iter().all(|a| a.wallet != wallet) {
-                account.agents.push(account::AgentWallet {
+            match account.agents.iter_mut().find(|a| a.name == name) {
+                Some(binding) => binding.wallet = wallet,
+                None => account.agents.push(account::AgentWallet {
                     wallet,
                     name: name.to_string(),
-                });
+                }),
             }
             Ok(())
         })
     }
 
-    /// Set the account's abstraction mode (CoreWriter action 16). Portfolio
-    /// margin is refused by name (see `account::refuse_unmodeled_mode`).
+    /// The account's registered API wallets, in registration order — the
+    /// `extraAgents` read's own source. Empty for an account that never
+    /// registered one, which is the account's state, not a read failure.
+    pub fn agents_of(&self, address: Address) -> Vec<(Address, String)> {
+        self.with_state(|state| {
+            Ok(state
+                .accounts
+                .get(&address)
+                .map(|account| account.agents.iter().map(|w| (w.wallet, w.name.clone())).collect())
+                .unwrap_or_default())
+        })
+        .unwrap_or_default()
+    }
+
+    /// Record a builder-fee approval (CoreWriter action 12, the margin
+    /// agent's `approveBuilderFee`): the account's approved maximum for
+    /// `builder`, in tenths of a basis point. The venue *sets* the maximum, so
+    /// a later approval for the same builder overwrites the earlier one; an
+    /// approval of 0 revokes it.
+    pub(crate) fn approve_builder_fee(
+        &self,
+        address: Address,
+        builder: Address,
+        max_fee_rate: u64,
+    ) -> Result<()> {
+        self.mutate_account(address, |account| {
+            if max_fee_rate == 0 {
+                account.builder_approvals.remove(&builder);
+            } else {
+                account.builder_approvals.insert(builder, max_fee_rate);
+            }
+            Ok(())
+        })
+    }
+
+    /// The account's approved maximum builder fee for `builder` (the info
+    /// `maxBuilderFee` answer: 0 when never approved); `None` when the sim
+    /// never touched the account.
+    pub(crate) fn max_builder_fee(
+        &self,
+        address: Address,
+        builder: Address,
+    ) -> Result<Option<u64>> {
+        self.with_state(|state| {
+            Ok(state
+                .accounts
+                .get(&address)
+                .map(|a| a.builder_approvals.get(&builder).copied().unwrap_or(0)))
+        })
+    }
+
+    /// The builder-fee gate of an order action: the fee must be within the
+    /// venue's perp cap and within what the account approved for the builder.
+    /// The refusals are the venue's envelope text (`err` response).
+    pub(crate) fn authorize_builder(
+        &self,
+        address: Address,
+        builder: Address,
+        f: u64,
+    ) -> Result<order::BuilderFee> {
+        if f > order::MAX_PERP_BUILDER_FEE {
+            return Err(Error::bad_request(format!(
+                "venue-sim: the builder fee {f} exceeds the perp builder fee cap of {} \
+                 tenths of a basis point (0.1%).",
+                order::MAX_PERP_BUILDER_FEE
+            )));
+        }
+        match self.max_builder_fee(address, builder)?.unwrap_or(0) {
+            0 => Err(Error::bad_request("Builder fee has not been approved.")),
+            max if f > max => Err(Error::bad_request(format!(
+                "venue-sim: the builder fee {f} exceeds the {max} tenths of a basis point \
+                 the account approved for builder {builder}."
+            ))),
+            _ => Ok(order::BuilderFee { builder, f }),
+        }
+    }
+
+    /// Set the account's abstraction mode (CoreWriter action 16, and the signed
+    /// `userSetAbstraction` / `agentSetAbstraction`). Portfolio margin is
+    /// refused by name (see `account::refuse_unmodeled_mode`). Switching to
+    /// `unifiedAccount` merges the perp ledgers into spot first
+    /// ([`Account::fold_ledgers_into_spot`]); `feed` names each dex's
+    /// collateral token.
     pub(crate) fn set_mode(
         &self,
         address: Address,
         mode: crate::wire::UserAbstraction,
+        feed: &MarketFeed,
     ) -> Result<()> {
         account::refuse_unmodeled_mode(mode)?;
         self.mutate_account(address, |account| {
+            // The switch to unified is a one-way merge of the perp ledgers into
+            // spot (the venue's behavior); switching back splits nothing.
+            if mode == crate::wire::UserAbstraction::UnifiedAccount
+                && account.mode != crate::wire::UserAbstraction::UnifiedAccount
+            {
+                account.fold_ledgers_into_spot(feed)?;
+            }
             account.mode = mode;
             Ok(())
         })
@@ -659,6 +957,9 @@ impl Sim {
             state.liq_cooldown_until.clear();
             state.waterfall_retry_after.clear();
             state.prev_marks.clear();
+            state.activated.clear();
+            state.activation_owed.clear();
+            state.transfer_ledger.clear();
             state.next_oid = 0;
             state.clock_offset_ms = 0;
             state.epoch += 1;
@@ -730,7 +1031,8 @@ impl Sim {
         ntli: i64,
         feed: &MarketFeed,
     ) -> Result<()> {
-        let meta = feed.meta();
+        let meta = feed.meta_for_coin(coin);
+        let dex = crate::feed::dex::dex_of_coin(coin);
         let delta = Decimal::from(ntli) / Decimal::from(1_000_000);
         if delta < Decimal::ZERO && account::strict_isolated(coin, meta.as_ref()) {
             return Err(crate::error::Error::bad_request(
@@ -764,7 +1066,7 @@ impl Sim {
                     )));
                 }
             }
-            account.perp_balance = account::sub(account.perp_balance, delta, "isolated margin move")?;
+            account::credit_ledger(&mut account.perps, dex, -delta, "isolated margin move")?;
             p.isolated_margin = next;
             p.leverage = crate::wire::LeverageType::Isolated;
             if !next.is_zero() {
@@ -866,8 +1168,11 @@ pub(crate) struct AdvanceOutcome {
 /// First touch of an account establishes its funding baseline (an account
 /// created by the bridge must not inherit funding from the epoch's start).
 fn stamp_funding_baseline(account: &mut Account, clock: u64) {
-    if account.funded_at_ms == 0 {
-        account.funded_at_ms = clock;
+    for dex in account.dexs_with_activity() {
+        let ledger = account.ledger_mut(&dex);
+        if ledger.funded_at_ms == 0 {
+            ledger.funded_at_ms = clock;
+        }
     }
 }
 
@@ -880,6 +1185,15 @@ pub(crate) fn feed_with(marks: &[(&str, &str, &str)]) -> MarketFeed {
     for (coin, mark, oracle) in marks {
         feed.put_ctx(coin.to_string(), crate::wire::test_ctx(mark, oracle), 1);
     }
+    feed
+}
+
+/// [`feed_with`] plus the default dex's meta (the account math reads the
+/// meta from the feed: maintenance tiers, leverage bounds).
+#[cfg(test)]
+pub(crate) fn feed_with_meta(marks: &[(&str, &str, &str)], meta: crate::wire::Meta) -> MarketFeed {
+    let feed = feed_with(marks);
+    feed.put_meta(meta, crate::now_ms());
     feed
 }
 
@@ -909,6 +1223,7 @@ pub(crate) fn meta_of(assets: &[(&str, u32)]) -> crate::wire::Meta {
             only_isolated: None,
             is_delisted: None,
             margin_mode: None,
+            ..Default::default()
         });
     }
     m
@@ -933,6 +1248,7 @@ pub(crate) fn meta_with_table(coin: &str, max_leverage: u32) -> crate::wire::Met
             only_isolated: None,
             is_delisted: None,
             margin_mode: None,
+            ..Default::default()
         }],
         margin_tables: vec![(
             50,
@@ -951,143 +1267,148 @@ pub(crate) fn meta_with_table(coin: &str, max_leverage: u32) -> crate::wire::Met
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloy_primitives::address;
 
-    /// The unified account's USD-class transfer is bounded by the docs'
-    /// transfer rule (the margin floor — `withdrawable`), not by the perp
-    /// view's cash: the unified USDC is ONE pool and the class transfer
-    /// re-splits its **views**, so the whole account (`accountValue + spot`)
-    /// is unchanged by the move while the perp view and its `withdrawable`
-    /// both fall. This is the R5 recall shape (run 2026-10-31 11:40Z): the
-    /// note lands on the spot side, the perp view holds only the trading cash,
-    /// and the venue's own rule allows withdrawing up to `withdrawable` — the
-    /// old perp-cash bound refused a legal recall and stranded the recovery
-    /// sweep.
+    /// A unified account's **sim-level** class transfer applies: this function is
+    /// the CoreWriter action 7 path — the margin agent contract's own
+    /// `transferUsdClass`, which is how a unified agent recalls its perp-class
+    /// cash (realized PnL) to spot for the Core→EVM bridge. The *user-signed* API
+    /// action is what is disabled ("Action disabled when unified account is
+    /// active", measured on testnet 2026-11-18), and that refusal lives at the API
+    /// layer (`user_actions::refuse_on_unified`), pinned by the exchange tests.
+    /// Refusing here stranded the agent's realized PnL: measured 2026-11-22, a
+    /// unified book's recall asked for spot 43.328106 + perp cash 0.287176 against
+    /// a 43.328106 available, the class leg was refused, and the close deferred
+    /// forever — every earlier close had a *negative* perp ledger, which is why it
+    /// never showed. It is an `Applied`, never an `Err`, because an error would
+    /// stall the bridge's block scan.
+    /// Scenario time is a first-class, reversible fact: the offset that
+    /// `/control/advance` accumulates can be read and returned to zero without
+    /// `/control/reset` (which would blank the venue). Measured live
+    /// 2026-11-22: a persisted +1,991,000 ms jump had every funding boundary
+    /// firing 33 minutes early with no read route and no way back.
+    /// **The name is the agent binding**: re-approving a name rotates it, and
+    /// the superseded wallet's authority dies. The enforcement's revocation
+    /// re-points each tracked name at `DEAD_ADDRESS`; deduplicating by wallet
+    /// kept the revoked key authenticating after the full waterfall (measured
+    /// 2026-11-23).
     #[test]
-    #[allow(clippy::too_many_lines)]
-    fn unified_class_transfer_is_bounded_by_the_transfer_rule_not_the_perp_view() {
+    fn reapproving_a_name_rotates_the_agent_binding() {
+        let sim = Sim::memory();
+        let account = Address::new([7u8; 20]);
+        let agent_a = Address::new([1u8; 20]);
+        let dead = address!("000000000000000000000000000000000000dEAD");
+        sim.note_agent(account, agent_a, "trading").unwrap();
+        assert_eq!(sim.agents_of(account), vec![(agent_a, "trading".to_string())]);
+        // The venue's signer lookup resolves the live agent...
+        assert_eq!(sim.signer_account(agent_a).unwrap(), Some(account));
+        // ...the rotation retires it...
+        sim.note_agent(account, dead, "trading").unwrap();
+        assert_eq!(sim.agents_of(account), vec![(dead, "trading".to_string())]);
+        assert_eq!(sim.signer_account(agent_a).unwrap(), None, "the superseded wallet's authority died with its row");
+        // ...and the dead binding itself still reads (nobody holds its key).
+        assert_eq!(sim.signer_account(dead).unwrap(), Some(account));
+    }
+
+    /// A state file the wallet-dedup era wrote carries both rows (the agent and
+    /// the revocation's dead binding) under one name; the load folds them to
+    /// the last binding per name.
+    #[test]
+    fn the_load_folds_superseded_agent_rows_to_the_last_binding() {
+        let account = Address::new([7u8; 20]);
+        let agent_a = Address::new([1u8; 20]);
+        let dead = address!("000000000000000000000000000000000000dEAD");
+        let mut state = SimState::default();
+        let entry = state.accounts.entry(account).or_default();
+        entry.agents = vec![
+            account::AgentWallet { wallet: agent_a, name: "trading".to_string() },
+            account::AgentWallet { wallet: dead, name: "trading".to_string() },
+        ];
+        state.migrate();
+        assert_eq!(
+            state.accounts[&account].agents,
+            vec![account::AgentWallet { wallet: dead, name: "trading".to_string() }],
+            "the last row per name is the newest binding"
+        );
+    }
+
+    #[test]
+    fn the_scenario_clock_offset_is_readable_and_settable() {
+        let sim = Sim::memory();
+        assert_eq!(sim.clock_offset().unwrap(), 0);
+        sim.set_clock_offset(1_991_000).unwrap();
+        assert_eq!(sim.clock_offset().unwrap(), 1_991_000);
+        let wall = 1_795_352_400_000u64;
+        assert_eq!(sim.clock(wall).unwrap(), wall + 1_991_000);
+        sim.set_clock_offset(0).unwrap();
+        assert_eq!(sim.clock(wall).unwrap(), wall);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // one scenario: fund, transfer, and the identity measured in one body
+    fn a_unified_account_class_transfers_at_the_sim_level() {
         let feed = feed_with(&[("HYPE", "87.87", "87.87")]);
-        let meta = meta_with_table("HYPE", 10);
-        // The account plane's maintenance reads the live meta; the fixture's
-        // feed carries it (a warming feed would fail closed by design).
-        feed.put_meta(meta.clone(), crate::now_ms());
         let sim = Sim::memory();
         let a = Address::repeat_byte(0xb0);
-        // The R5 fixture shape: a unified account short −0.08 HYPE @ 87.87
-        // (cross 10×, margin 0.1×positionValue), the note (7.865) on the spot
-        // side, the perp view funded by the deal (7.82 − 7.0296 = 0.7904).
-        let seed: AccountSeed = serde_json::from_str(
-            r#"{"userAbstraction": "unifiedAccount",
-                "marginSummary": {"accountValue": "-7.0296", "totalNtlPos": "7.0296", "totalRawUsd": "0", "totalMarginUsed": "0.70296"},
-                "assetPositions": [{"type": "oneWay", "position": {"coin": "HYPE", "entryPx": "87.87",
-                    "leverage": {"type": "cross", "value": 10}, "marginUsed": "0.70296", "maxLeverage": 10,
-                    "positionValue": "7.0296", "returnOnEquity": "0", "szi": "-0.08", "unrealizedPnl": "0",
-                    "cumFunding": {"allTime": "0", "sinceOpen": "0", "sinceChange": "0"}}}]}"#,
-        )
-        .unwrap();
-        sim.set_account(a, seed).unwrap();
+        let usdc = TokenRef {
+            index: account::COLLATERAL_TOKEN,
+            coin: "USDC",
+        };
         sim.deal(
             &feed,
             &Deal {
                 address: a,
                 class: DealClass::Perp,
                 coin: None,
-                amount: "7.82".parse().unwrap(),
+                dex: None,
+                amount: "10".parse().unwrap(),
             },
         )
         .unwrap();
-        sim.credit_spot(
-            a,
-            TokenRef {
-                index: account::COLLATERAL_TOKEN,
-                coin: "USDC",
-            },
-            "7.865".parse().unwrap(),
-        )
-        .unwrap();
+        sim.credit_spot(a, usdc, "5".parse().unwrap()).unwrap();
+        sim.set_mode(a, crate::wire::UserAbstraction::UnifiedAccount, &feed)
+            .unwrap();
+        // The switch merged the perp cash into spot: 15 on one balance.
+        let before = sim.account(a).unwrap().unwrap();
+        assert_eq!(before.spot[&0].total, Decimal::from(15));
 
-        let acct = sim
-            .account(a)
-            .unwrap()
-            .expect("the seed registers the account");
-        let before = account::clearinghouse(&acct, &feed, Some(&meta), 1).unwrap();
-        // The perp view: raw 7.82 (deal 7.82 − the short's cost basis),
-        // accountValue 0.7904 (raw − 7.0296 positionValue). The 7.865 note is
-        // a separate spot ledger; the whole account is 8.6554.
-        assert_eq!(
-            before.margin_summary.account_value,
-            "0.7904".parse::<Decimal>().unwrap()
-        );
-        assert_eq!(
-            before.margin_summary.total_raw_usd,
-            "7.82".parse::<Decimal>().unwrap()
-        );
-        let spot_before = acct
-            .spot
-            .get(&account::COLLATERAL_TOKEN)
-            .expect("the note is on spot")
-            .total;
-        assert_eq!(
-            before.margin_summary.account_value + spot_before,
-            "8.6554".parse::<Decimal>().unwrap(),
-            "the whole account is the perp view plus spot"
-        );
-        let withdrawable = before.withdrawable;
-        let transfer = |amount: Decimal| ClassTransfer {
-            token: TokenRef {
-                index: account::COLLATERAL_TOKEN,
-                coin: "USDC",
-            },
-            amount,
-            direction: Direction::ToSpot,
-        };
-
-        // The recall's clamped figure (the venue's own withdrawable) moves —
-        // the perp view goes negative while the pool's cash is unchanged.
+        // The fixture merged the perp cash into spot (15 on one balance, perp 0),
+        // so the deposit leg runs first: spot funds the perp class.
         let applied = sim
-            .usd_class_transfer(a, &transfer(withdrawable), &feed)
+            .usd_class_transfer(
+                a,
+                &ClassTransfer {
+                    token: usdc,
+                    amount: Decimal::ONE,
+                    direction: Direction::ToPerp,
+                },
+                &feed,
+            )
             .unwrap();
-        assert!(
-            matches!(applied, Applied::Applied),
-            "the venue's own rule allows the move"
-        );
-        let acct = sim.account(a).unwrap().unwrap();
-        let after = account::clearinghouse(&acct, &feed, Some(&meta), 1).unwrap();
-        let spot_after = acct
-            .spot
-            .get(&account::COLLATERAL_TOKEN)
-            .expect("the note is on spot")
-            .total;
+        assert!(matches!(applied, Applied::Applied), "the deposit leg applies");
         assert_eq!(
-            after.margin_summary.account_value + spot_after,
-            before.margin_summary.account_value + spot_before,
-            "the whole account is view-invariant"
+            sim.account(a).unwrap().unwrap().spot[&0].total,
+            Decimal::from(14)
         );
-        assert_eq!(
-            after.margin_summary.account_value,
-            before.margin_summary.account_value - withdrawable,
-            "the perp view fell by the moved amount"
-        );
-        assert_eq!(
-            after.withdrawable,
-            Decimal::ZERO,
-            "the floor consumed the perp view"
-        );
-        assert_eq!(
-            spot_after,
-            spot_before + withdrawable,
-            "the spot view rose by the moved amount"
-        );
-        assert!(
-            account::identity_holds(&after),
-            "the identity survives the re-split"
-        );
-
-        // More than the rule allows is refused — the venue never pays out
-        // past its transfer floor.
-        let refused = sim
-            .usd_class_transfer(a, &transfer(withdrawable + Decimal::ONE), &feed)
+        // ToSpot: the agent's recall leg — the perp class's cash returns to the
+        // one spot pool, which is the leg the Core→EVM bridge needs.
+        let applied = sim
+            .usd_class_transfer(
+                a,
+                &ClassTransfer {
+                    token: usdc,
+                    amount: Decimal::ONE,
+                    direction: Direction::ToSpot,
+                },
+                &feed,
+            )
             .unwrap();
-        assert!(matches!(refused, Applied::Refused));
+        assert!(matches!(applied, Applied::Applied), "the recall leg applies");
+        assert_eq!(
+            sim.account(a).unwrap().unwrap().spot[&0].total,
+            Decimal::from(15),
+            "the two legs round-trip"
+        );
     }
 
     /// A *standard* account keeps its two ledgers: the perp side's cash bounds
@@ -1104,6 +1425,7 @@ mod tests {
                 address: a,
                 class: DealClass::Perp,
                 coin: None,
+                dex: None,
                 amount: "0.79".parse().unwrap(),
             },
         )
@@ -1158,13 +1480,13 @@ mod tests {
             )
             .unwrap();
             sim.spot_send(
-                a,
-                Address::repeat_byte(0xbb),
+                (a, Address::repeat_byte(0xbb)),
                 TokenRef {
                     index: 0,
                     coin: "USDC",
                 },
                 Decimal::ONE,
+                (fees::RowKind::SpotTransfer, &feed),
             )
             .unwrap();
             let _ = &feed;
@@ -1190,6 +1512,7 @@ mod tests {
                     address: a,
                     class: DealClass::Perp,
                     coin: None,
+                    dex: None,
                     amount: "100.5".parse().unwrap(),
                 },
             )
@@ -1202,6 +1525,7 @@ mod tests {
                     address: a,
                     class: DealClass::Perp,
                     coin: None,
+                    dex: None,
                     amount: "0.5".parse().unwrap(),
                 },
             )
@@ -1248,6 +1572,7 @@ mod tests {
                 address: a,
                 class: DealClass::Perp,
                 coin: None,
+                dex: None,
                 amount: max,
             },
         )
@@ -1259,6 +1584,7 @@ mod tests {
                     address: a,
                     class: DealClass::Perp,
                     coin: None,
+                    dex: None,
                     amount: Decimal::ONE,
                 },
             )
@@ -1266,7 +1592,7 @@ mod tests {
         assert!(matches!(err, Error::Overflow { .. }), "{err}");
         // The state is intact and readable (no poison).
         assert!(!sim.is_poisoned());
-        assert_eq!(sim.account(a).unwrap().unwrap().perp_balance, max);
+        assert_eq!(sim.account(a).unwrap().unwrap().perp_balance(""), max);
         let err = sim
             .deal(
                 &feed,
@@ -1274,6 +1600,7 @@ mod tests {
                     address: a,
                     class: DealClass::Spot,
                     coin: Some("USDC".into()),
+                    dex: None,
                     amount: max,
                 },
             )
@@ -1286,6 +1613,7 @@ mod tests {
                     address: a,
                     class: DealClass::Spot,
                     coin: Some("USDC".into()),
+                    dex: None,
                     amount: Decimal::ONE,
                 },
             )
@@ -1320,6 +1648,7 @@ mod tests {
             address: a,
             class: DealClass::Spot,
             coin: Some("USDC".into()),
+            dex: None,
             amount: amount.parse().unwrap(),
         };
 
@@ -1355,25 +1684,30 @@ mod tests {
         );
     }
 
-    /// The served `time` never lags wall, the sim clock (`advance`), or the
-    /// venue chain's clock (their harness jumps every chain forward).
+    /// The served `time` is wall even after `advance` or a chain-clock jump:
+    /// it is the read's freshness, not the scenario's timeline. The internal
+    /// clock still advances for funding/liquidation.
     #[test]
-    fn served_time_never_lags() {
+    fn served_time_is_wall_not_scenario_time() {
         let feed = MarketFeed::memory(vec![]);
         let sim = Sim::memory();
-        assert_eq!(sim.served_time(1_000).unwrap(), 1_000);
+        assert_eq!(Sim::served_time(1_000), 1_000);
         sim.advance(&feed, 60, 1).unwrap();
-        assert_eq!(sim.served_time(1_000).unwrap(), 61_000, "advance wins");
         assert_eq!(
-            sim.served_time(500_000).unwrap(),
-            560_000,
-            "the sim clock tracks wall + offset"
+            Sim::served_time(1_000),
+            1_000,
+            "advance must not future-stamp the observation"
+        );
+        assert_eq!(
+            sim.clock(1_000).unwrap(),
+            61_000,
+            "the internal scenario clock still advances"
         );
         sim.observe_chain_time(700_000);
         assert_eq!(
-            sim.served_time(500_000).unwrap(),
-            700_000,
-            "the venue chain wins when it is ahead"
+            Sim::served_time(500_000),
+            500_000,
+            "the wire time is wall; the venue chain clock is a separate fact"
         );
     }
 
@@ -1417,6 +1751,7 @@ mod tests {
                 address: a,
                 class: DealClass::Spot,
                 coin: Some("USDC".into()),
+                dex: None,
                 amount: Decimal::from(250),
             },
         )
@@ -1433,7 +1768,7 @@ mod tests {
         .unwrap();
         let account = sim.account(a).unwrap().unwrap();
         assert_eq!(
-            account.perp_balance,
+            account.perp_balance(""),
             Decimal::from(100),
             "the named summary landed"
         );
@@ -1471,13 +1806,13 @@ mod tests {
         )
         .unwrap();
         let account = sim.account(a).unwrap().unwrap();
-        let served = super::account::clearinghouse(&account, &feed, None, 1).unwrap();
+        let served = super::account::clearinghouse(&account, &feed, "", 1).unwrap();
         assert!(served.control_owned, "a balance patch is a control write");
         assert_eq!(served.margin_summary.total_raw_usd, "0.5".parse().unwrap());
 
         assert!(sim.clear_control_fixture(a).unwrap());
         let account = sim.account(a).unwrap().unwrap();
-        let served = super::account::clearinghouse(&account, &feed, None, 1).unwrap();
+        let served = super::account::clearinghouse(&account, &feed, "", 1).unwrap();
         assert!(
             !served.control_owned,
             "an explicit fixture clear restores market provenance"
@@ -1503,11 +1838,65 @@ mod tests {
         )
         .unwrap();
         let account = sim.account(a).unwrap().unwrap();
-        let served = super::account::clearinghouse(&account, &feed, None, 1).unwrap();
+        let served = super::account::clearinghouse(&account, &feed, "", 1).unwrap();
         assert!(
             !served.control_owned,
             "a mode-only patch keeps market provenance"
         );
+    }
+
+    /// The account plane follows the held price's posture: a short priced
+    /// from a market-posture hold is served at the held mark and without
+    /// `controlOwned` (the consumer's venue term reads it as a market); the
+    /// same hold in the default posture marks the account owned, as before.
+    #[test]
+    fn an_account_priced_from_a_market_posture_hold_is_served_as_a_market() {
+        use crate::feed::hold::{Hold, Posture, Scope};
+        let feed = feed_with(&[("HYPE", "100", "100")]);
+        feed.put_meta(meta_with_table("HYPE", 10), 1);
+        let sim = Sim::memory();
+        let a = Address::repeat_byte(0xde);
+        sim.set_account(
+            a,
+            serde_json::from_str(
+                r#"{
+                    "marginSummary": {"accountValue": "20", "totalNtlPos": "100", "totalRawUsd": "120", "totalMarginUsed": "10"},
+                    "assetPositions": [{
+                        "type": "oneWay",
+                        "position": {
+                            "coin": "HYPE", "entryPx": "100", "leverage": {"type": "cross", "value": 10},
+                            "marginUsed": "10", "maxLeverage": 10, "positionValue": "100",
+                            "returnOnEquity": "0", "szi": "-1", "unrealizedPnl": "0",
+                            "cumFunding": {"allTime": "0", "sinceOpen": "0", "sinceChange": "0"}
+                        }
+                    }]
+                }"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        sim.clear_control_fixture(a).unwrap();
+        let at_88 = crate::feed::PriceOverride {
+            mark: Decimal::from(88),
+            oracle: Decimal::from(88),
+        };
+        let hold = |posture| Hold {
+            posture,
+            scope: Scope::Asset,
+            since_ms: 1,
+            reason: "make price ASSET=WHYPE PCT=-12 MODE=market".into(),
+            book: false,
+        };
+        feed.hold_price("HYPE", at_88, hold(Posture::Market)).unwrap();
+        let account = sim.account(a).unwrap().unwrap();
+        let served = super::account::clearinghouse(&account, &feed, "", 1).unwrap();
+        assert!(!served.control_owned, "a market-posture hold is served as a market");
+        let position = &served.asset_positions[0].position;
+        assert_eq!(position.unrealized_pnl, Decimal::from(12), "the short is priced at the held mark");
+
+        feed.hold_price("HYPE", at_88, hold(Posture::Owned)).unwrap();
+        let served = super::account::clearinghouse(&account, &feed, "", 1).unwrap();
+        assert!(served.control_owned, "the owned posture marks the account, as before");
     }
 
     /// The waterfall must not turn a control-plane balance patch into a venue
@@ -1564,6 +1953,7 @@ mod tests {
                 address: a,
                 class: DealClass::Perp,
                 coin: None,
+                dex: None,
                 amount: Decimal::ONE,
             },
         )
@@ -1598,10 +1988,10 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let before = sim.account(a).unwrap().unwrap().perp_balance;
+        let before = sim.account(a).unwrap().unwrap().perp_balance("");
         let outcome = sim.advance(&feed, 3600, 1).unwrap();
         assert_eq!(outcome.advanced_ms, 3_600_000);
-        let after = sim.account(a).unwrap().unwrap().perp_balance;
+        let after = sim.account(a).unwrap().unwrap().perp_balance("");
         // One hour of funding at rate 1.25e-5 on oracle 100, long 1.0: paid.
         assert_eq!(before - after, Decimal::new(125, 5));
     }
@@ -1612,8 +2002,9 @@ mod tests {
     #[test]
     fn portfolio_margin_is_refused_by_name() {
         let sim = Sim::memory();
+        let feed = MarketFeed::memory(Vec::new());
         let a = Address::repeat_byte(0xaa);
-        let refused = sim.set_mode(a, crate::wire::UserAbstraction::PortfolioMargin);
+        let refused = sim.set_mode(a, crate::wire::UserAbstraction::PortfolioMargin, &feed);
         assert!(refused.is_err(), "portfolio margin is not modeled");
         assert!(refused
             .unwrap_err()
@@ -1624,7 +2015,7 @@ mod tests {
             None,
             "nothing entered the state"
         );
-        sim.set_mode(a, crate::wire::UserAbstraction::UnifiedAccount)
+        sim.set_mode(a, crate::wire::UserAbstraction::UnifiedAccount, &feed)
             .unwrap();
         assert_eq!(
             sim.account(a).unwrap().unwrap().mode,
@@ -1691,5 +2082,53 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sim.save_if_dirty().unwrap(), Flushed::Written);
+    }
+
+    /// The `/exchange` signer rule: an account resolves to itself, an API
+    /// wallet to the account that registered it, an unknown address to
+    /// nothing, and a wallet two accounts registered is refused by name.
+    #[test]
+    fn the_recovered_signer_resolves_to_its_owner() {
+        let feed = feed_with(&[("ETH", "100", "100")]);
+        let sim = Sim::memory();
+        let owner = Address::repeat_byte(0xa1);
+        let agent = Address::repeat_byte(0xa2);
+        assert_eq!(sim.signer_account(owner).unwrap(), None, "untouched");
+        sim.deal(
+            &feed,
+            &Deal {
+                address: owner,
+                class: DealClass::Perp,
+                coin: None,
+                dex: None,
+                amount: Decimal::ONE,
+            },
+        )
+        .unwrap();
+        assert_eq!(sim.signer_account(owner).unwrap(), Some(owner));
+        assert_eq!(sim.signer_account(agent).unwrap(), None);
+        sim.note_agent(owner, agent, "bot").unwrap();
+        assert_eq!(sim.signer_account(agent).unwrap(), Some(owner));
+
+        // A second account registering the same wallet is ambiguous: refused
+        // rather than guessed.
+        let other = Address::repeat_byte(0xa3);
+        sim.deal(
+            &feed,
+            &Deal {
+                address: other,
+                class: DealClass::Perp,
+                coin: None,
+                dex: None,
+                amount: Decimal::ONE,
+            },
+        )
+        .unwrap();
+        sim.note_agent(other, agent, "bot").unwrap();
+        let err = sim.signer_account(agent).unwrap_err();
+        assert!(
+            err.to_string().contains("registered by more than one account"),
+            "{err}"
+        );
     }
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The venue order-lane proof (the market-impact axiom): a devnet
-# order fills against the *real* book and its consequences are preserved.
+# The venue order-lane proof (the market-impact axiom): an order fills
+# against the *real* book and its consequences are preserved.
 #
 #   A. the fill walks the served book - a scripted base makes the walk
 #      deterministic: two levels, the size-weighted average, the fully
@@ -18,17 +18,31 @@
 #   F. the owned mark is never moved - with the mark owned by a crash, a fill
 #      leaves it identical (I3), and the hand-back clears the consumptions
 #   G. the noop action            - the venue's no-data success envelope; an
-#      order without `user` refuses by name (the field is optional so the
-#      SDK's noop, which carries none, parses)
+#      order without `user` refuses by name (the signature recovers no key,
+#      the devnet has no keys of its own)
 #   H. the freshness gate         - a stalled live plane refuses by name and
 #      answers readyz 503; the hand-back restores both (the shared window;
 #      this leg sleeps past it, ~31 s)
 #
 # Run from the repo root:
-#   make venue-order-proof
-#   ENGINE_URL=http://127.0.0.1:18681 SIM_INFO=http://127.0.0.1:18790 \
-#     SIM_CTRL=http://127.0.0.1:18791 ./scripts/venue-order-proof.sh
+#   ./scripts/venue-order-proof.sh                 # boots its own local stack
+#   SIM_INFO=http://127.0.0.1:18790 SIM_CTRL=http://127.0.0.1:18791 \
+#     ./scripts/venue-order-proof.sh               # against a running sim
 set -euo pipefail
+
+# The transport is chosen once the sim's doors are known: without a sim to
+# talk to, boot the local stack (the real diorama-venue-sim over a 127.0.0.1
+# upstream mock — see scripts/venue-sim-stack.sh) and tear it down when the
+# proof ends, whatever its verdict. lib-venue.sh is sourced after, so its
+# direct/cluster choice reads the booted doors.
+STACK=""
+if [ -z "${SIM_INFO:-}" ]; then
+  STACK="$(mktemp -d /tmp/opencode/venue-order-proof.XXXXXX)"
+  bash "$(dirname "${BASH_SOURCE[0]}")/venue-sim-stack.sh" up "$STACK"
+  # shellcheck disable=SC1090
+  source "$STACK/stack.env"
+  trap 'bash "$(dirname "${BASH_SOURCE[0]}")/venue-sim-stack.sh" down "$STACK"' EXIT
+fi
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib-venue.sh"
 
@@ -69,6 +83,18 @@ except (InvalidOperation, ValueError):
 print("ok" if abs(a - b) < Decimal("0.000000001") else f"{a} != {b}")
 PY
 }
+touch() { # the live ask touch, scaled by a decimal factor (the tick rule)
+  python3 -c "
+from decimal import Decimal
+import sys
+print((Decimal(sys.argv[1]) * Decimal(sys.argv[2])).normalize())" "$1" "$2"
+}
+sig5() { # the venue's own order-price format: at most 5 significant figures
+  python3 -c "
+from decimal import Context, Decimal
+import sys
+print(Context(prec=5).create_decimal(Decimal(sys.argv[1])).normalize())" "$1"
+}
 echo "== venue order-lane proof =="
 
 echo "-- preconditions"
@@ -87,11 +113,12 @@ spost /control/deal "{\"address\":\"$ORDER_ACCT\",\"class\":\"perp\",\"amount\":
 ok "scenario state cleared, the actor flattened; $FUNDS perp USDC dealt"
 
 echo "-- A. the fill walks the served book (scripted base: deterministic)"
+# Own the mark first (the I3 check is strict: a live mark legitimately moves
+# with the market between two reads — an owned one cannot), then script the
+# book: the scripted base owns the coin from here on.
+spost /control/crash "{\"coin\":\"$COIN\",\"pct\":\"0.01\"}" > /dev/null
 spost /control/set_book "{\"coin\":\"$COIN\",\"levels\":[[{\"px\":\"3000\",\"sz\":\"5\",\"n\":1}],[{\"px\":\"3001\",\"sz\":\"2\",\"n\":1},{\"px\":\"3002\",\"sz\":\"1\",\"n\":1}]]}" > /dev/null
 pruned0=$(metric venue_sim_owned_pruned_total)
-# Own the mark so the I3 check is strict: a live mark legitimately moves with
-# the market between two reads — an owned one cannot.
-spost /control/crash "{\"coin\":\"$COIN\",\"pct\":\"0.01\"}" > /dev/null
 mark0=$(mark)
 fill=$(spost /control/order "{\"address\":\"$ORDER_ACCT\",\"coin\":\"$COIN\",\"is_buy\":true,\"size\":\"2.5\"}")
 sz=$(echo "$fill" | json 'd["totalSz"]')
@@ -105,14 +132,13 @@ cons=$(echo "$fill" | json '[(c["side"], c["price"], c["size"]) for c in d["cons
 served=$(book)
 asks=$(echo "$served" | json '[(l["px"], l["sz"]) for l in d["levels"][1]]')
 bids=$(echo "$served" | json '[(l["px"], l["sz"]) for l in d["levels"][0]]')
-[ "$asks" = "[('3002', '0.5')]" ] \
+[ "$asks" = "[('3002.0', '0.5')]" ] \
   && ok "the fully consumed level left the book; the partial serves the remainder" \
   || bad "asks=$asks"
-[ "$bids" = "[('3000', '5')]" ] \
+[ "$bids" = "[('3000.0', '5.0')]" ] \
   && ok "the untouched bid side stays verbatim" || bad "bids=$bids"
 mark1=$(mark)
 [ "$mark1" = "$mark0" ] && ok "I3: the mark never moved ($mark0)" || bad "mark moved $mark0 -> $mark1"
-spost /control/crash "{\"coin\":\"$COIN\"}" > /dev/null
 own=$(metric venue_sim_owned_levels)
 [ "$own" = "2" ] && ok "two owned levels (the distinct consumed prices)" || bad "owned_levels=$own"
 fill2=$(spost /control/order "{\"address\":\"$ORDER_ACCT\",\"coin\":\"$COIN\",\"is_buy\":true,\"size\":\"0.5\"}")
@@ -152,10 +178,18 @@ pruned1=$(metric venue_sim_owned_pruned_total)
   || bad "owned_pruned moved $pruned0 -> $pruned1"
 
 echo "-- D. the /exchange door (the venue's own envelope)"
+# The scripted base hands back first: the price and the book (the move owned
+# the whole perp market, so its hand-back releases all of it).
+spost /control/crash "{\"coin\":\"$COIN\"}" | json 'd["owned"]' | grep -q False \
+  && ok "the scripted base handed back to the live plane" || bad "hand-back failed"
 # The venue's nonce rule: the 100 highest per signer, window
 # (T − 2 d, T + 1 d) — so a fixture nonce must be a fresh millisecond stamp.
 nonce=$(date +%s%3N)
-x=$(sipost /exchange "{\"action\":{\"type\":\"order\",\"orders\":[{\"a\":$idx,\"b\":false,\"p\":\"3000\",\"s\":\"0.2\",\"t\":{\"limit\":{\"tif\":\"Ioc\"}}}]},\"user\":\"$ORDER_ACCT\",\"nonce\":$nonce,\"signature\":{\"r\":\"0x01\",\"s\":\"0x02\",\"v\":27}}")
+# An IOC buy priced at the live ask plus 1% walks the served book to the
+# 0.2 size; a fixture price ("3000") would answer the venue's own
+# `Order price too far from oracle` guard on a live venue.
+ioc_px=$(sig5 "$(touch "$(book | json 'd["levels"][1][0]["px"]')" "1.01")")
+x=$(sipost /exchange "{\"action\":{\"type\":\"order\",\"orders\":[{\"a\":$idx,\"b\":true,\"p\":\"$ioc_px\",\"s\":\"0.2\",\"t\":{\"limit\":{\"tif\":\"Ioc\"}}}]},\"user\":\"$ORDER_ACCT\",\"nonce\":$nonce,\"signature\":{\"r\":\"0x01\",\"s\":\"0x02\",\"v\":27}}")
 st=$(echo "$x" | json 'd["response"]["data"]["statuses"][0].get("filled",{}).get("totalSz")')
 [ "$st" = "0.2" ] && ok "the compact order filled through /exchange (totalSz 0.2)" || bad "exchange: $x"
 # A resting tif needs its own price: the venue never walks a Gtc as a market
@@ -165,8 +199,11 @@ err=$(echo "$x" | json 'd["response"]["data"]["statuses"][0].get("error","")')
 [ "$err" = "Order has invalid price." ] && ok "a price-less Gtc refuses by name" \
   || bad "gtc: $x"
 # The resting lane: a priced Gtc rests, openOrders serves it, cancel closes it,
-# orderStatus reports the terminal state.
-px=$(book | json 'float(d["levels"][0][0]["px"]) * 0.95')
+# orderStatus reports the terminal state. The price is the live mark scaled
+# down **and rounded to the venue's own 5-significant-figure rule** — an
+# unrounded factor failed that guard on a live venue (measured: `1558.9025`
+# answered `Order price has more than 5 significant figures.`).
+px=$(sig5 "$(touch "$(mark)" "0.95")")
 x=$(sipost /exchange "{\"action\":{\"type\":\"order\",\"orders\":[{\"a\":$idx,\"b\":true,\"p\":\"$px\",\"s\":\"0.1\",\"t\":{\"limit\":{\"tif\":\"Gtc\"}}}]},\"user\":\"$ORDER_ACCT\",\"nonce\":$(date +%s%3N)}")
 oid=$(echo "$x" | json 'd["response"]["data"]["statuses"][0].get("resting",{}).get("oid")')
 [ -n "$oid" ] && [ "$oid" != "None" ] && ok "a priced Gtc rests (oid $oid)" || bad "rest: $x"
@@ -218,13 +255,13 @@ filled1=$(metric venue_sim_orders_filled_total)
 [ "$filled1" -gt "$filled0" ] && ok "the fill counter moved ($filled0 -> $filled1)" || bad "orders_filled=$filled1"
 
 echo "-- G. the noop action (the venue's no-data success)"
-x=$(sipost /exchange "{\"action\":{\"type\":\"noop\"},\"nonce\":$(date +%s%3N),\"signature\":{\"r\":\"0x01\",\"s\":\"0x02\",\"v\":27}}")
+x=$(sipost /exchange "{\"action\":{\"type\":\"noop\"},\"user\":\"$ORDER_ACCT\",\"nonce\":$(date +%s%3N),\"signature\":{\"r\":\"0x01\",\"s\":\"0x02\",\"v\":27}}")
 [ "$(echo "$x" | json 'd.get("status")')" = "ok" ] && [ "$(echo "$x" | json 'd["response"]["type"]')" = "default" ] \
-  && ok "noop answers the venue's default envelope (no user field needed)" || bad "noop: $x"
-x=$(sipost /exchange "{\"action\":{\"type\":\"order\",\"orders\":[{\"a\":$idx,\"b\":true,\"s\":\"0.01\"}]},\"nonce\":1705234567891}")
+  && ok "noop answers the venue's default envelope" || bad "noop: $x"
+x=$(sipost /exchange "{\"action\":{\"type\":\"order\",\"orders\":[{\"a\":$idx,\"b\":true,\"s\":\"0.01\"}]},\"nonce\":1705234567891,\"signature\":{\"r\":\"0x01\",\"s\":\"0x02\",\"v\":27}}")
 echo "$x" | json 'd.get("status")' | grep -q err \
-  && echo "$x" | json 'd["response"]' | grep -q "must name the acting account" \
-  && ok "an order without \`user\` refuses by name (the devnet has no keys)" || bad "user-less order: $x"
+  && echo "$x" | json 'd["response"]' | grep -q "does not exist" \
+  && ok "an order without \`user\` refuses by name (the signature recovers no account)" || bad "user-less order: $x"
 
 echo "-- H. the freshness gate (a stalled live plane refuses by name)"
 x=$(spost /control/stall '{"seconds":45}')

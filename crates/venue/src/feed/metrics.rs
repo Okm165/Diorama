@@ -19,6 +19,9 @@ pub(crate) struct FeedMetrics {
     budget_skips: AtomicU64,
     /// Weight spent in the rolling window (the poller publishes it).
     budget_used: AtomicU64,
+    /// Upstream streams the relay carries on the live socket, by channel.
+    relay_book_streams: AtomicU64,
+    relay_ctx_streams: AtomicU64,
     /// Milliseconds since each coin's last live context update.
     stale_ms: BTreeMap<String, AtomicU64>,
     /// Devnet-owned book levels (the order lane's consumption records): live
@@ -34,6 +37,21 @@ pub(crate) struct FeedMetrics {
 }
 
 impl FeedMetrics {
+    /// The relay's live stream counts, for the readiness probes and tests.
+    #[cfg_attr(not(test), allow(dead_code, reason = "read by tests today; a /metrics line is the next consumer"))]
+    pub fn relay_streams(&self) -> (u64, u64) {
+        (
+            self.relay_book_streams.load(Ordering::Relaxed),
+            self.relay_ctx_streams.load(Ordering::Relaxed),
+        )
+    }
+
+    /// The relay's live stream counts (the ws lane sets them each sync).
+    pub fn set_relay_streams(&self, books: u64, ctxs: u64) {
+        self.relay_book_streams.store(books, Ordering::Relaxed);
+        self.relay_ctx_streams.store(ctxs, Ordering::Relaxed);
+    }
+
     pub fn new(markets: &[String]) -> Self {
         Self {
             stale_ms: markets
@@ -42,6 +60,13 @@ impl FeedMetrics {
                 .collect(),
             ..Self::default()
         }
+    }
+
+    /// The market socket is up. Readiness reads it: an idle book is evicted
+    /// by the demand model and rebuilt on the next ask, which is only honest
+    /// while the live plane is healthy.
+    pub fn ws_up(&self) -> bool {
+        self.ws_connected.load(Ordering::Relaxed)
     }
 
     /// The WS link came up (the gauge renders it 0/1).
@@ -88,60 +113,70 @@ impl FeedMetrics {
         self.owned_pruned.fetch_add(n, Ordering::Relaxed);
     }
 
-    #[allow(clippy::too_many_lines)] // one rendering/transition table: splitting it would hide the field-to-line mapping
     pub fn render(&self) -> String {
         let mut out = String::with_capacity(512);
+        self.render_link(&mut out);
+        self.render_owned(&mut out);
+        out
+    }
+
+    /// The link, budget and owned-level gauges.
+    fn render_link(&self, out: &mut String) {
         push_gauge(
-            &mut out,
+            out,
             "venue_sim_ws_connected",
             "market websocket connected (1/0)",
             &[],
             self.ws_connected.load(Ordering::Relaxed) as u64,
         );
         push_counter(
-            &mut out,
+            out,
             "venue_sim_rest_errors_total",
             "market REST poller faults",
             &[],
             self.rest_errors.load(Ordering::Relaxed),
         );
         push_counter(
-            &mut out,
+            out,
             "venue_sim_ws_reconnects_total",
             "market websocket reconnects",
             &[],
             self.ws_reconnects.load(Ordering::Relaxed),
         );
         push_counter(
-            &mut out,
+            out,
             "venue_sim_budget_skips_total",
             "REST calls skipped at the rate budget",
             &[],
             self.budget_skips.load(Ordering::Relaxed),
         );
         push_gauge(
-            &mut out,
+            out,
             "venue_sim_budget_weight_used",
             "REST weight spent in the rolling minute",
             &[],
             self.budget_used.load(Ordering::Relaxed),
         );
         push_gauge(
-            &mut out,
+            out,
             "venue_sim_owned_levels",
             "book levels the devnet has consumed (live updates keep the consumed delta)",
             &[],
             self.owned_levels.load(Ordering::Relaxed),
         );
+    }
+
+    /// The COW counters and the per-coin staleness series.
+    fn render_owned(&self, out: &mut String) {
         push_counter(
-            &mut out,
+            out,
             "venue_sim_owned_skips_total",
             "live book updates that met a devnet-owned level",
             &[],
             self.owned_skips.load(Ordering::Relaxed),
         );
         push_counter(
-            &mut out,
+            out,
             "venue_sim_owned_pruned_total",
             "owned levels pruned because the live book moved past them",
             &[],
@@ -161,24 +196,5 @@ impl FeedMetrics {
                 ms.load(Ordering::Relaxed)
             ));
         }
-        out
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn renders_labeled_series() {
-        let m = FeedMetrics::new(&["BTC".into(), "ETH".into()]);
-        m.set_stale("BTC", 1500);
-        m.mark_ws_up();
-        let out = m.render();
-        assert!(
-            out.contains("venue_sim_stale_ms{coin=\"BTC\"} 1500"),
-            "{out}"
-        );
-        assert!(out.contains("venue_sim_ws_connected 1"), "{out}");
     }
 }

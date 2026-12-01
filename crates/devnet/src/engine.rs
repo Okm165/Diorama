@@ -104,6 +104,15 @@ pub trait Engine: Send + Sync + Sized + 'static {
     /// The mirror's `/status` document.
     fn status(&self) -> BoxFuture<'_, crate::Result<Self::Status, Self::Error>>;
 
+    /// Whether a scenario holds `feed` through the mirror's named-feed routes
+    /// (`/admin/feed/override`, `/pause`). The silent `POST /admin/feed`
+    /// control refuses a held feed: its unscripted writer comes through that
+    /// door and must not fight a scenario or end an outage.
+    fn scenario_holds_feed(&self, feed: alloy_primitives::Address) -> bool {
+        let _ = feed;
+        false
+    }
+
     /// The chain tag facts and the status carry ("t" | "v").
     fn label(&self) -> &'static str {
         self.mirror().label()
@@ -282,13 +291,12 @@ pub fn source_pool(
 /// mainnet's 1697). `applied` counts the mirror's own unit: parent blocks
 /// (T), composed windows (V).
 /// The source's short identity for the steady lines: the URL's host without
-/// the scheme or port (`reth` for the mainnet's local node, the venue's live
+/// the scheme or port (the mainnet's local node, the venue's live
 /// RPC host) — a heartbeat's reader should never have to guess which chain
-/// the numbers describe.
+/// the numbers describe. The userinfo, the path and the query never reach it
+/// ([`diorama_anvil::endpoint_host`]): the URL can carry a key in any of them.
 pub fn source_host(url: &str) -> &str {
-    let no_scheme = url.split("://").nth(1).unwrap_or(url);
-    let host_port = no_scheme.split('/').next().unwrap_or(no_scheme);
-    host_port.split(':').next().unwrap_or(host_port)
+    diorama_anvil::endpoint_host(url)
 }
 
 pub struct FollowStatus<'a> {
@@ -359,24 +367,75 @@ pub async fn halt_gate<E: Engine>(ctx: &E, poll: std::time::Duration) -> bool {
     }
 }
 
+/// The config-declared source capabilities: the union of the pool's endpoint
+/// specs' roles parsed through the config vocabulary. A role that names no
+/// source capability (`batch`, the market planes) maps to `None` and is
+/// skipped — those gate admission, not the composer.
+pub fn config_declared_capabilities(
+    pool: &diorama_anvil::EndpointPool,
+) -> Vec<diorama_config::Capability> {
+    let mut out = Vec::new();
+    for spec in pool.specs() {
+        for role in &spec.roles {
+            if let Some(cap) = diorama_config::Capability::parse(role) {
+                if !out.contains(&cap) {
+                    out.push(cap);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The boot's two chain identities, which are different numbers: the devnet
+/// chain answers its wire id (`target`, the instance's `evm_chain_id`, the
+/// mirror rule's `900_000_000 + N`), while the source it follows is the real
+/// chain N (`source`, a code fact).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainIds {
+    pub target: u64,
+    pub source: u64,
+}
+
 pub async fn boot_prefix<E: Engine>(
     ctx: &E,
     anvil: &'static str,
-    chain_id: u64,
+    ids: ChainIds,
     wait: std::time::Duration,
     source_what: &str,
 ) -> crate::Result<(), E::Error> {
-    assert_chain(ctx, anvil, chain_id, wait).await?;
+    assert_chain(ctx, anvil, ids.target, wait).await?;
     // The target assert above is not enough: a wrong-chain *source* endpoint
     // would answer every read with the wrong state. Assert the whole pool
     // before the first window is composed.
-    ctx.source_rpc().verify_chain(chain_id).await?;
-    crate::source::audit_capabilities(
-        source_what,
-        ctx.mirror().follow_source().capabilities(),
-        ctx.source_rpc(),
-    )
-    .await?;
+    ctx.source_rpc().verify_chain(ids.source).await?;
+    let declared = ctx.mirror().follow_source().capabilities();
+    // The config↔profile cross-check, in the operationally meaningful
+    // direction: every capability the composer *needs* must be claimed by at
+    // least one endpoint in the pool. The inverse (a claimed capability the
+    // composer does not use) is a per-endpoint fact, not an error — the pool
+    // may legitimately carry richer endpoints than this profile consumes.
+    let measured = declared.names();
+    if !measured.is_empty() {
+        let claimed: Vec<crate::source::Capability> =
+            config_declared_capabilities(ctx.source_rpc().pool())
+                .into_iter()
+                .filter_map(crate::source::Capability::from_config)
+                .collect();
+        let unclaimed: Vec<&str> = measured
+            .iter()
+            .filter(|need| !claimed.contains(need))
+            .map(|need| need.name())
+            .collect();
+        if !unclaimed.is_empty() {
+            tracing::warn!(
+                unclaimed = %unclaimed.join(","),
+                "the composer needs capabilities no pool endpoint claims — add them to the \
+                 [endpoints] entries or expect follow failures"
+            );
+        }
+    }
+    crate::source::audit_capabilities(source_what, declared.clone(), ctx.source_rpc()).await?;
     Ok(())
 }
 
@@ -650,8 +709,16 @@ mod tests {
             super::source_host("https://rpc.hyperliquid.xyz/evm"),
             "rpc.hyperliquid.xyz"
         );
-        // A bare host passes through (the helper never panics on odd input).
-        assert_eq!(super::source_host("reth"), "reth");
+        // A key in the userinfo is not the host.
+        assert_eq!(
+            super::source_host("https://k3yK3yk3yK3y@rpc.hyperliquid.xyz/evm"),
+            "rpc.hyperliquid.xyz"
+        );
+        // A value that is not a URL is never echoed.
+        assert_eq!(
+            super::source_host("reth"),
+            diorama_anvil::UNREADABLE_ENDPOINT
+        );
     }
 
     #[derive(Debug, thiserror::Error)]

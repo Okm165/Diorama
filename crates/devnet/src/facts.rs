@@ -68,9 +68,32 @@ pub enum Fact {
         empty: u64,
         shadowed: u64,
     },
+    /// The feed bridge wrote a source round onto the devnet aggregator.
+    ///
+    /// This is the fact a price consumer follows: the write has landed on T
+    /// (it is a cheatcode write, there is no transaction to wait for), the
+    /// answer and the source round's own stamp travel with it, and the target
+    /// names the mirror aggregator the devnet's oracles read.
+    FeedPublished {
+        chain: &'static str,
+        feed: String,
+        target: Address,
+        answer: i128,
+        source_stamp: u64,
+    },
+    /// The bridge paused a feed because a scenario (or an operator) owns its
+    /// value. The `found` answer is the diverging target value the bridge saw.
+    FeedPaused {
+        chain: &'static str,
+        feed: String,
+        target: Address,
+        found: i128,
+    },
     /// The top-up loop delivered payloads to reth (mainnet-only).
     TopUpDelivered { delivered: usize },
-    /// The faucet wrote a key and marked it devnet-owned.
+    /// A scenario control wrote a devnet-owned value at `address`: the
+    /// faucet's deal, or an on-chain oracle's answer (`/admin/feed`). The
+    /// wire shape stays `deal_applied` — consumers key on the address.
     DealApplied {
         chain: &'static str,
         address: Address,

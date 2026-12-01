@@ -8,8 +8,9 @@
 //!   - `reth_last_hash` detects upstream reorgs between consecutive blocks.
 use crate::error::Result;
 use crate::store;
-use alloy_primitives::B256;
+use alloy_primitives::{Address, B256};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +39,14 @@ pub struct Persisted {
     /// Height of the last processed source block (continuity check guard).
     #[serde(default, alias = "reth_last_block")]
     pub source_last_block: Option<u64>,
+    /// The highest source block a mirrored state read was answered at, on a
+    /// source that serves only its latest state (the venue's follow; a source
+    /// that serves history reads each window at its own block and leaves this
+    /// absent). It runs ahead of `source_last_block` — the window's logs end
+    /// at one block, the state is whatever head answered — and no later read
+    /// may be answered from a head behind it.
+    #[serde(default)]
+    pub source_state_block: Option<u64>,
     /// Fork pin of the current epoch (anvil forkBlockNumber). A change starts
     /// a new epoch: the shadow registry is cleared (marks *and* values - the
     /// old base's derivations must not be replayed onto the moved base) and
@@ -49,6 +58,13 @@ pub struct Persisted {
     /// time-dependent contracts see a clock behind their own state.
     #[serde(default)]
     pub time_offset_seconds: Option<u64>,
+    /// The watched accounts whose every source change since the fork pin is
+    /// on the devnet up to the cursor (the mainnet applier's record; see
+    /// [`crate::adopt`]). A watched account outside it was added to a running
+    /// mirror and is adopted before it joins. Absent in a state file written
+    /// before the record existed: no account is known to be covered.
+    #[serde(default)]
+    pub covered: Option<BTreeSet<Address>>,
 }
 
 pub struct StateFile {
@@ -66,9 +82,20 @@ impl StateFile {
         let data = store::load(&path, crate::CURSOR_ARTIFACT)?.unwrap_or_default();
         Ok(Self { path, data })
     }
+}
 
+impl crate::shared::Shared<StateFile> {
+    /// Save the cursor file. The bytes are encoded under the lock and written
+    /// after it is released ([`crate::shared::Shared::save_with`]): `/status`
+    /// reads the cursor under the same lock and must not wait for the disk.
     pub fn save(&self) -> Result<()> {
-        store::save(&self.path, &self.data, crate::CURSOR_ARTIFACT)
+        self.save_with(
+            |file| {
+                let bytes = store::encode(&file.data, crate::CURSOR_ARTIFACT)?;
+                Ok((file.path.clone(), bytes))
+            },
+            |(path, bytes)| store::save_bytes(&path, &bytes, crate::CURSOR_ARTIFACT),
+        )
     }
 }
 
@@ -118,6 +145,28 @@ impl crate::shared::Shared<StateFile> {
         Ok(())
     }
 
+    /// The highest source block a state read was answered at (absent until
+    /// the first anchor): the floor of every later read.
+    pub fn source_state_block(&self) -> Result<Option<u64>> {
+        Ok(self.lock()?.data.source_state_block)
+    }
+
+    /// The devnet's base *is* the source's state at `n` (the anchor at a fork
+    /// pin): the floor starts there, whatever an earlier epoch read.
+    pub fn set_source_state_block(&self, n: u64) -> Result<()> {
+        self.lock()?.data.source_state_block = Some(n);
+        Ok(())
+    }
+
+    /// A state read was answered at `n`: the floor rises to it and never
+    /// falls. Returns the floor now in force.
+    pub fn raise_source_state_block(&self, n: u64) -> Result<u64> {
+        let mut state = self.lock()?;
+        let floor = state.data.source_state_block.map_or(n, |at| at.max(n));
+        state.data.source_state_block = Some(floor);
+        Ok(floor)
+    }
+
     /// Forget the follow-marker pair (a detected reorg: the recorded source
     /// block no longer belongs to this chain's branch).
     pub fn clear_source_last(&self) -> Result<()> {
@@ -141,6 +190,16 @@ impl crate::shared::Shared<StateFile> {
     /// The devnet's clock offset (seconds ahead of the parent, persisted).
     pub fn set_time_offset_seconds(&self, seconds: u64) -> Result<()> {
         self.lock()?.data.time_offset_seconds = Some(seconds);
+        Ok(())
+    }
+
+    /// The watched accounts the cursor's history covers (absent: no record).
+    pub fn covered(&self) -> Result<Option<BTreeSet<Address>>> {
+        Ok(self.lock()?.data.covered.clone())
+    }
+
+    pub fn set_covered(&self, covered: BTreeSet<Address>) -> Result<()> {
+        self.lock()?.data.covered = Some(covered);
         Ok(())
     }
 }
@@ -171,7 +230,7 @@ pub fn advance_cursor(
         .unwrap_or(first_fallback);
     let cursor = cursor_from(block, first_block);
     state.set_cursor(cursor.clone())?;
-    state.lock()?.save()?;
+    state.save()?;
     Ok(cursor)
 }
 

@@ -148,6 +148,40 @@ where
     })
 }
 
+/// Run a call that may wait on the disk (or on a lock another thread holds
+/// while it waits on the disk) without taking the runtime's I/O with it.
+///
+/// A worker of the multi-thread runtime that returns from the I/O driver with
+/// one ready task runs it without waking another worker, so while that task
+/// blocks in a syscall nothing polls the driver: no connection is accepted, no
+/// response is read and no timer fires, on any task, until the syscall
+/// returns. Measured 2026-11-26 on the mirror node under build load: in 363
+/// saves over 7 minutes an `fsync` of a 2 KiB file took up to 3.3 s and the
+/// directory `fsync` after it up to 3.9 s (medians 34 ms and 11 ms), and each
+/// engine's `/livez` — a handler that returns a constant — answered in up to
+/// 12.3 s, with one thread in uninterruptible disk wait for the whole of every
+/// stall. With no thread in disk wait every answer came within 65 ms. The
+/// kubelet read the stalls as a dead process and restarted the chain-1 block
+/// producer.
+///
+/// `block_in_place` hands the worker's run queue and its turn at the driver to
+/// another thread before the call and takes a worker back after it, so the
+/// caller still waits for the disk and every other task keeps running. On the
+/// service's own thread (the `block_on` in [`run_main`]), inside another
+/// `off_worker`, or outside a runtime it is the plain call. A current-thread
+/// runtime (the unit tests) has no second thread to hand to, so the call runs
+/// where it is.
+pub fn off_worker<T>(blocking: impl FnOnce() -> T) -> T {
+    let multi_thread = tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
+        runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    });
+    if multi_thread {
+        tokio::task::block_in_place(blocking)
+    } else {
+        blocking()
+    }
+}
+
 /// Wait for a shutdown signal: SIGINT (Ctrl-C) **or SIGTERM**.
 ///
 /// Kubernetes sends SIGTERM on pod termination (then SIGKILL after the grace
@@ -215,5 +249,77 @@ mod tests {
         let root = Layer(None);
         let outer = Layer(Some(Box::new(root)));
         report_error(&outer);
+    }
+
+    /// When the timer of the short sleep fired, measured from the start, and
+    /// when the blocking call returned: one task sleeps `BLOCK_AFTER` and then
+    /// blocks its thread for `BLOCK_FOR` through `block`, another sleeps
+    /// `TIMER_DUE`, which falls inside the first one's blocking call.
+    fn timer_during_a_blocking_call(
+        block: fn(Box<dyn FnOnce() + Send>),
+    ) -> (std::time::Duration, std::time::Duration) {
+        const BLOCK_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
+        const TIMER_DUE: std::time::Duration = std::time::Duration::from_millis(150);
+        const BLOCK_FOR: std::time::Duration = std::time::Duration::from_millis(600);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let start = std::time::Instant::now();
+            let blocker = tokio::spawn(async move {
+                // The wake comes from the driver and is the only ready task,
+                // which is how the engine's apply loop is woken by its RPC.
+                tokio::time::sleep(BLOCK_AFTER).await;
+                block(Box::new(move || std::thread::sleep(BLOCK_FOR)));
+                start.elapsed()
+            });
+            let timer = tokio::spawn(async move {
+                tokio::time::sleep(TIMER_DUE).await;
+                start.elapsed()
+            });
+            (timer.await.unwrap(), blocker.await.unwrap())
+        })
+    }
+
+    /// The defect this module's `off_worker` exists for, and its fix, on the
+    /// runtime the services run on. A blocking call made directly on a worker
+    /// holds every timer (and every socket) of the runtime until it returns;
+    /// the same call through `off_worker` holds only its caller.
+    #[test]
+    fn a_blocking_call_through_off_worker_does_not_hold_the_runtime() {
+        let (fired, returned) = timer_during_a_blocking_call(off_worker);
+        assert!(
+            fired < returned,
+            "the 150 ms timer fired at {fired:?}, after the blocking call returned at {returned:?}: \
+             the runtime's driver was not polled while the call blocked"
+        );
+    }
+
+    #[test]
+    fn off_worker_is_the_plain_call_where_there_is_no_worker_to_hand_to() {
+        // Outside a runtime.
+        assert_eq!(off_worker(|| 7), 7);
+        // On a current-thread runtime, where `block_in_place` would panic.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        assert_eq!(runtime.block_on(async { off_worker(|| 7) }), 7);
+        // On the multi-thread runtime's own `block_on` thread, and nested.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+        assert_eq!(
+            runtime.block_on(async { off_worker(|| off_worker(|| 7)) }),
+            7
+        );
+        let nested = runtime.block_on(async {
+            tokio::spawn(async { off_worker(|| off_worker(|| 7)) })
+                .await
+                .unwrap()
+        });
+        assert_eq!(nested, 7);
     }
 }

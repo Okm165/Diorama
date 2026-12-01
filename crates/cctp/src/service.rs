@@ -127,7 +127,14 @@ fn print_topology(
             chain.name,
             chain.chain_id,
             chain.domain,
-            chain.rpc.urls().join(",")
+            // Labels, not URLs: this goes to the pod's stdout.
+            chain
+                .rpc
+                .urls()
+                .iter()
+                .map(|url| diorama_anvil::endpoint_label(url))
+                .collect::<Vec<_>>()
+                .join(",")
         );
     }
     for lane in &lanes {
@@ -174,11 +181,15 @@ fn load_wiring(
         .unwrap_or_default();
     let section = cfg.take_cctp()?;
     let state_dir = section.state_dir.to_string_lossy().to_string();
-    let mut values: Vec<&str> = vec![&state_dir, &section.relay_key, &section.attester_seed];
-    if let Some(t_url) = &section.t_url {
+    let mut values: Vec<&str> = vec![
+        &state_dir,
+        &section.signer.relay_key,
+        &section.signer.attester_seed,
+    ];
+    if let Some(t_url) = &section.legacy.t_url {
         values.push(t_url);
     }
-    if let Some(v_url) = &section.v_url {
+    if let Some(v_url) = &section.legacy.v_url {
         values.push(v_url);
     }
     for chain in &section.chains {
@@ -212,20 +223,20 @@ async fn boot_bridge(
     let lanes = build_lanes(&section, &chains)?;
     let min_fees = verify_wiring(&chains, &lanes).await?;
     let attester = Arc::new(crate::attester::Attester::from_seed(
-        &section.attester_seed,
+        &section.signer.attester_seed,
     )?);
     install_attester(
         &chains,
         &attester,
         receipt_timeout,
         receipt_poll,
-        section.balance_low_wei,
+        section.gas.balance_low_wei,
     )
     .await?;
 
-    let wallet = Wallet::from_secret(&section.relay_key)?;
+    let wallet = Wallet::from_secret(&section.signer.relay_key)?;
     tracing::info!(relayer = %wallet.address(), "cctp relay wallet loaded");
-    if let Err(e) = fund_relayer(&chains, wallet.address(), section.balance_low_wei).await {
+    if let Err(e) = fund_relayer(&chains, wallet.address(), section.gas.balance_low_wei).await {
         tracing::error!(error = %e, "relay wallet top-up failed; the gas alerts stay on");
     }
     let sender = Arc::new(TxSender::new(wallet));
@@ -343,8 +354,8 @@ impl Bridge {
             sender: self.sender.clone(),
             metrics: self.metrics.clone(),
             mode: self.section.relayer,
-            balance_low: self.section.balance_low_wei,
-            balance_critical: self.section.balance_critical_wei,
+            balance_low: self.section.gas.balance_low_wei,
+            balance_critical: self.section.gas.balance_critical_wei,
             receipt_timeout: self.receipt_timeout,
             receipt_poll: self.receipt_poll,
             max_send_attempts: self.section.max_send_attempts,
@@ -359,7 +370,7 @@ impl Bridge {
         relayer
     }
 
-    /// Two listeners: the Iris API daloc's relay reads (8095), the control
+    /// Two listeners: the Iris API the consumer relay reads (8095), the control
     /// API tests drive (8096).
     fn spawn_apis(
         &self,
@@ -369,7 +380,10 @@ impl Bridge {
         tokio::task::JoinHandle<crate::Result<()>>,
         tokio::task::JoinHandle<crate::Result<()>>,
     ) {
-        let iris_addr = format!("{}:{}", self.section.iris.addr, self.section.iris.port);
+        let iris_addr = format!(
+            "{}:{}",
+            self.section.iris.iris.addr, self.section.iris.iris.port
+        );
         let control_addr = format!(
             "{}:{}",
             self.section.control.addr, self.section.control.port
@@ -380,7 +394,7 @@ impl Bridge {
             chains: self.chains.clone(),
             lanes: self.lanes.clone(),
             expiration_blocks: self.section.expiration_blocks,
-            fast_burn_allowance: self.section.fast_burn_allowance,
+            fast_burn_allowance: self.section.iris.fast_burn_allowance,
         });
         let control_state = Arc::new(crate::control::ControlState {
             store: self.store.clone(),
@@ -435,6 +449,7 @@ fn build_chains(
             .collect();
     }
     let t_url = section
+        .legacy
         .t_url
         .as_deref()
         .ok_or_else(|| crate::Error::Wiring {
@@ -444,6 +459,7 @@ fn build_chains(
             want: "a legacy two-chain URL".into(),
         })?;
     let v_url = section
+        .legacy
         .v_url
         .as_deref()
         .ok_or_else(|| crate::Error::Wiring {
@@ -453,9 +469,9 @@ fn build_chains(
             want: "a legacy two-chain URL".into(),
         })?;
     let mut t = Chain::ethereum(t_url, timeout, policy)?;
-    t.start_block = section.t_start_block.unwrap_or(0);
+    t.start_block = section.start.t_start_block;
     let mut v = Chain::hyper_evm(v_url, timeout, policy)?;
-    v.start_block = section.v_start_block.unwrap_or(0);
+    v.start_block = section.start.v_start_block;
     Ok(vec![t, v])
 }
 
@@ -791,10 +807,24 @@ async fn install_attester(
     Ok(())
 }
 
-/// Top the relay wallet up to the configured low threshold when it falls
-/// below it (§15.4's boot funding; `anvil_setBalance` on both chains). The
-/// threshold is the deployment's own value — the same one the gas alert
-/// reads — so the top-up has no second, hardcoded amount to drift from.
+/// How many low thresholds a top-up writes. A top-up to exactly the threshold
+/// put the wallet back under it after one transaction (measured 2026-11-25
+/// 12:28:18: the chain-1 wrapper deploy left 0.0984 ETH under the 0.1 ETH
+/// floor, and the next tick warned again); ten floors leave nine floors of gas
+/// before the next top-up (0.9 ETH with the defaults, hundreds of relays).
+const STIPEND_FLOORS: u64 = 10;
+
+/// The balance a top-up writes, or `None` while the wallet is at or above the
+/// low threshold: [`STIPEND_FLOORS`] times the threshold.
+fn stipend(balance: U256, low: U256) -> Option<U256> {
+    (balance < low).then(|| low.saturating_mul(U256::from(STIPEND_FLOORS)))
+}
+
+/// Top the relay wallet up when it falls below the configured low threshold
+/// (§15.4's boot funding; `anvil_setBalance` on both chains), to
+/// [`STIPEND_FLOORS`] times that threshold. The threshold is the deployment's
+/// own value — the same one the gas alert reads — so the top-up has no second
+/// amount to drift from.
 pub(crate) async fn fund_relayer(
     chains: &[Chain],
     wallet: crate::Address,
@@ -802,13 +832,14 @@ pub(crate) async fn fund_relayer(
 ) -> crate::Result<()> {
     for chain in chains {
         let balance = chain.native_balance(wallet).await?;
-        if balance < low {
-            chain.fund_native(wallet, low).await?;
-            tracing::warn!(
+        if let Some(amount) = stipend(balance, low) {
+            chain.fund_native(wallet, amount).await?;
+            tracing::info!(
                 chain = chain.name,
                 relayer = %wallet,
                 was = %balance,
-                "relay wallet below the low threshold; devnet stipend set"
+                now = %amount,
+                "relay wallet was below the low threshold; devnet stipend set"
             );
         }
     }
@@ -820,6 +851,25 @@ mod tests {
     use super::*;
     use crate::chains::DOMAIN_ETHEREUM;
     use crate::transfer::tests_support::sample_wallet;
+
+    /// CC-07: after a top-up, the transaction that followed it on 2026-11-25
+    /// (the chain-1 wrapper deploy, 0.001612151147705452 ETH of gas) leaves
+    /// the wallet above the low threshold; a wallet at or above it is left
+    /// alone.
+    #[test]
+    fn a_top_up_survives_the_next_transaction() {
+        let low = U256::from(100_000_000_000_000_000_u64);
+        let topped = stipend(U256::ZERO, low).expect("an empty wallet is topped up");
+        assert_eq!(topped, U256::from(1_000_000_000_000_000_000_u64));
+        let after_deploy = topped - U256::from(1_612_151_147_705_452_u64);
+        assert_eq!(
+            stipend(after_deploy, low),
+            None,
+            "one transaction must not re-trigger it"
+        );
+        assert_eq!(stipend(low, low), None);
+        assert_eq!(stipend(low - U256::from(1), low), Some(topped));
+    }
 
     /// A recorded wrapper is reused only after the chain answers: a read fault
     /// must not read as "no wrapper" and deploy a second one while messages

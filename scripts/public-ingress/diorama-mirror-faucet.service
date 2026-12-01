@@ -1,0 +1,15 @@
+[Unit]
+Description=Diorama mirror self-serve faucet (127.0.0.1:31560, served publicly under the venue Funnel's /faucet)
+# Both upstreams (the anvils and the engines) are reached through the API Service
+# proxy, which survives pod replacement; no pod-pinned port-forward is involved.
+After=network-online.target diorama-mirror-kube-proxy.service
+Wants=diorama-mirror-kube-proxy.service
+
+[Service]
+ExecStart=/usr/bin/python3 -I %h/workshop/daloc/Diorama/scripts/mirror-faucet.py --listen 127.0.0.1:31560 --config %h/workshop/daloc/Diorama/config/faucet.toml
+StateDirectory=diorama-mirror-faucet
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

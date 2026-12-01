@@ -16,6 +16,8 @@ const VENUE_ENGINE_REQUIRED: &str = "profile \"venue\" requires [services.engine
 const MAINNET_CHAIN_REQUIRED: &str = "profile \"mainnet\" requires [chains.l1]";
 const MAINNET_ENGINE_REQUIRED: &str = "profile \"mainnet\" requires [services.engine]";
 
+use crate::chain_id::{mirror_chain_id, mirrored_chain_id, CHAIN_ID_ETHEREUM, CHAIN_ID_HYPER_EVM};
+
 /// One mirror deployment: identity, chains, watchlist, service sections.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -30,6 +32,10 @@ pub struct Instance {
     /// Every lane — JSON-RPC, REST, WS, beacon — reads this one table.
     #[serde(default)]
     pub endpoint_defaults: diorama_anvil::PoolPolicy,
+    /// Extra client-facing environment values. The exporter renders these
+    /// after the generated endpoint block; a duplicate key is a config error.
+    #[serde(default)]
+    pub client: ClientSection,
     /// The watched addresses: the parent-diff scope on the mainnet profile,
     /// and the account-field scope of the venue's poll follow (both mirrors
     /// follow their parent; the mechanisms differ — see
@@ -37,6 +43,16 @@ pub struct Instance {
     #[serde(default)]
     pub watchlist: Vec<WatchEntry>,
     pub services: Services,
+}
+
+/// The client-facing export's extra values: a product specialization can add
+/// the env pairs its consumer needs without teaching the loader a new key.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ClientSection {
+    /// `KEY = "VALUE"` pairs rendered by `export-env --section client`.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -72,12 +88,19 @@ pub struct Chains {
     pub venue: Option<ChainVenue>,
 }
 
-/// `[chains.l1]`: the Ethereum source. `kind` only - the chain id, CCTP
-/// domain and canonical addresses are code facts.
+/// `[chains.l1]`: the Ethereum source. The real chain id (1), CCTP domain
+/// and canonical addresses are code facts; the id T answers on the wire is
+/// `evm_chain_id`.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ChainL1 {
     pub kind: ChainKind,
+    /// The id T answers to `eth_chainId` (anvil `--chain-id`): the mirror rule's
+    /// `900_000_000 + 1`, checked in code. T forks chain 1's state but must
+    /// never share its wire identity, so nothing signed on T replays on
+    /// Ethereum. The anvil pod reads it from this file and refuses to start
+    /// without it; the engine's boot assert pins it.
+    pub evm_chain_id: u64,
     /// The Ethereum source's read endpoints, in preference order. A single
     /// string (`source_url = "${RETH_URL}"`) and a list are both accepted;
     /// the primary (first) is the one anvil forks from and `/admin/epoch`
@@ -89,17 +112,27 @@ pub struct ChainL1 {
     /// Blocks between the follow head and the fork base; the single home of
     /// the offset (anvil init containers read it via `diorama-config get`).
     pub fork_offset: u64,
+    /// The explicit fork base. `None` resolves a fresh pin at start-up; a
+    /// configured pin preserves the deployment epoch across restarts and is
+    /// the single home of the re-pin decision (the anvil init containers read
+    /// it from the mounted specialization).
+    #[serde(default)]
+    pub fork_pin: Option<u64>,
 }
 
-/// `[chains.venue]`: the venue's fork source and public API. `kind` only -
-/// chain id 999, CCTP domain 19 and the canonical HyperEVM addresses are code
-/// facts. V pins at the source's `latest` (or an explicit block chosen at
+/// `[chains.venue]`: the venue's fork source and public API. The real chain
+/// id (999), CCTP domain 19 and the canonical HyperEVM addresses are code
+/// facts; the id V answers on the wire is `evm_chain_id`. V pins at the source's `latest` (or an explicit block chosen at
 /// deploy time by the anvil init container), so there is no follow/offset
 /// policy here: the source is archive-deep (measured: ≥5M blocks).
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ChainVenue {
     pub kind: ChainKind,
+    /// The id V answers to `eth_chainId` (anvil `--chain-id`): the mirror rule's
+    /// `900_000_000 + 999`, checked in code. The anvil pod reads it from this
+    /// file and refuses to start without it; the engine's boot assert pins it.
+    pub evm_chain_id: u64,
     /// The HyperEVM read endpoints, in preference order. The engine's source
     /// client fans out over all of them (random start, next-on-failure); the
     /// primary (first) is the one anvil V forks from and `/admin/epoch`
@@ -114,6 +147,27 @@ pub struct ChainVenue {
     /// single `ws_url` is the one-endpoint form.
     #[serde(alias = "ws_url")]
     pub ws_urls: WsEndpoints,
+    /// The explicit fork base. `None` resolves a fresh pin at start-up; a
+    /// configured pin preserves the deployment epoch across restarts and is
+    /// the single home of the re-pin decision (the anvil init containers read
+    /// it from the mounted specialization).
+    #[serde(default)]
+    pub fork_pin: Option<u64>,
+    /// The fork source anvil V forks from. Its own key, deliberately not a
+    /// member of the `@evm` read pool: the measured archive plane (keyed,
+    /// single-call) refuses the pool's batched calls, so the fork target and
+    /// the read pool are different endpoints by measurement. The anvil pod's
+    /// init container reads it from the mounted specialization file.
+    #[serde(default)]
+    pub fork_url: Option<String>,
+    /// Further fork sources behind `fork_url`, in preference order: the
+    /// instance's `fork-source` forwarder fails over to them when the
+    /// primary does not answer. Every one must serve **pinned** state (a read
+    /// by block hash far below its head returns that block's value, not the
+    /// latest): a latest-only endpoint answers the same calls and silently
+    /// poisons a fork.
+    #[serde(default)]
+    pub fork_fallback_urls: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -158,6 +212,87 @@ pub const RETH_STATE_WINDOW_BLOCKS: u64 = 10_064;
 /// The safe-head lag the pin must clear (~32-64 blocks, measured).
 const MIN_FORK_OFFSET_BLOCKS: u64 = 64;
 
+/// The attributes one endpoint group or nested entry declares for its URLs:
+/// the capability set, the chain the endpoint must answer, its pool weight
+/// and its `eth_getLogs` cap.
+type Attributes = (
+    std::collections::BTreeSet<String>,
+    Option<u64>,
+    u32,
+    Option<u64>,
+);
+
+/// The one cross-group conflict check, shared by flat URLs and nested
+/// entries: a URL declared twice must carry the same capabilities, chain,
+/// weight and log cap, or the pool's admission would depend on which
+/// declaration the loader happened to expand first.
+fn check_seen(
+    seen: &mut BTreeMap<String, Attributes>,
+    key: &str,
+    url: &str,
+    attributes: &Attributes,
+    issues: &mut Vec<String>,
+) {
+    match seen.get(url) {
+        None => {
+            seen.insert(url.to_string(), attributes.clone());
+        }
+        Some(known) if known == attributes => {}
+        Some(_) => issues.push(format!(
+            "{key}: {} is also declared in another endpoint group with \
+             different capabilities/chain_id/weight/max_log_range",
+            diorama_anvil::endpoint_label(url)
+        )),
+    }
+}
+
+/// One nested entry: its capability names must parse through the typed
+/// vocabulary, its URLs must carry a valid scheme, and its attribute tuple
+/// participates in the same cross-group conflict check as flat URLs.
+fn check_endpoint_entry(
+    key: &str,
+    group: &EndpointGroup,
+    entry: &crate::endpoints::EndpointEntry,
+    seen: &mut BTreeMap<String, Attributes>,
+    issues: &mut Vec<String>,
+) {
+    if let Err(why) = group.capabilities_for(&entry.url) {
+        issues.push(format!("{key}: {why}"));
+    }
+    let entry_attributes = (
+        entry.capabilities.iter().cloned().collect(),
+        entry.chain_id,
+        entry.weight,
+        entry.max_log_range,
+    );
+    for url in [Some(&entry.url), entry.ws.as_ref()] {
+        let Some(url) = url else { continue };
+        if !url.starts_with("http://")
+            && !url.starts_with("https://")
+            && !url.starts_with("ws://")
+            && !url.starts_with("wss://")
+        {
+            issues.push(format!(
+                "{key}: entry {} is not an http(s)/ws(s) URL",
+                diorama_anvil::endpoint_label(url)
+            ));
+        }
+        check_seen(seen, key, url, &entry_attributes, issues);
+    }
+    if entry.weight == 0 {
+        issues.push(format!(
+            "{key}: entry {} weight must be >= 1",
+            diorama_anvil::endpoint_label(&entry.url)
+        ));
+    }
+    if entry.max_log_range == Some(0) {
+        issues.push(format!(
+            "{key}: entry {} max_log_range must be > 0",
+            diorama_anvil::endpoint_label(&entry.url)
+        ));
+    }
+}
+
 impl Instance {
     /// The watched addresses, as the engine's COW scope.
     pub fn watch_set(&self) -> HashSet<Address> {
@@ -169,14 +304,67 @@ impl Instance {
     /// so every consumer sees concrete URL lists and the group table stays
     /// the single home of the deployment's endpoints.
     pub fn resolve_endpoints(&mut self) -> Result<(), ConfigError> {
-        let groups = self.endpoints.clone();
         let mut issues = Vec::new();
+        self.bind_target_chain_id(&mut issues);
+        let groups = self.endpoints.clone();
         self.resolve_chain_endpoints(&groups, &mut issues);
         self.resolve_service_endpoints(&groups, &mut issues);
         if issues.is_empty() {
             Ok(())
         } else {
             Err(ConfigError::Invalid { issues })
+        }
+    }
+
+    /// The id the profile's devnet chain answers on the wire: `[chains.l1]`'s
+    /// or `[chains.venue]`'s `evm_chain_id`. `None` on the cctp profile, which
+    /// carries no chain of its own.
+    pub fn evm_chain_id(&self) -> Option<u64> {
+        match self.instance.profile {
+            Profile::Mainnet => self.chains.l1.as_ref().map(|l1| l1.evm_chain_id),
+            Profile::Venue => self.chains.venue.as_ref().map(|venue| venue.evm_chain_id),
+            Profile::Cctp => None,
+        }
+    }
+
+    /// The devnet chain's endpoint group takes its chain id from the knob, so
+    /// the id is stated once: every `@name` the engine's target and the
+    /// simulator's anvil URL name gets `chain_id = evm_chain_id`, and the
+    /// pool's per-endpoint chain assert pins the remapped id. A group that
+    /// declares a different id is a config error, never a silent override.
+    fn bind_target_chain_id(&mut self, issues: &mut Vec<String>) {
+        let Some(evm_chain_id) = self.evm_chain_id() else {
+            return;
+        };
+        let references = [
+            self.services
+                .engine
+                .as_ref()
+                .and_then(|engine| engine.anvil.target_url.clone()),
+            self.services
+                .venue_sim
+                .as_ref()
+                .and_then(|sim| sim.anvil_url.clone()),
+        ];
+        let mut bound = HashSet::new();
+        for reference in references.into_iter().flatten() {
+            let Some(name) = reference.strip_prefix('@') else {
+                continue;
+            };
+            if !bound.insert(name.to_string()) {
+                continue;
+            }
+            let Some(group) = self.endpoints.get_mut(name) else {
+                continue; // the expansion names the unknown group
+            };
+            match group.chain_id {
+                None => group.chain_id = Some(evm_chain_id),
+                Some(declared) if declared == evm_chain_id => {}
+                Some(declared) => issues.push(format!(
+                    "endpoints.{name}.chain_id {declared} disagrees with the devnet chain's \
+                     evm_chain_id {evm_chain_id}; drop it (the knob is its single home)"
+                )),
+            }
         }
     }
 
@@ -195,22 +383,37 @@ impl Instance {
             .map(|url| {
                 let group = self.endpoints.values().find(|group| {
                     group
-                        .http
+                        .http_all()
                         .iter()
-                        .chain(group.ws.iter())
+                        .chain(group.ws_all().iter())
                         .flat_map(|value| value.split(','))
                         .any(|value| value.trim().trim_end_matches('/') == url)
                 });
                 match group {
-                    Some(group) => diorama_anvil::EndpointSpec {
-                        url: url.clone(),
-                        roles: group.roles.iter().cloned().collect(),
-                        chain_id: group.chain_id,
-                        weight: group.weight,
-                        max_log_range: group
-                            .max_log_range
-                            .unwrap_or(diorama_anvil::DEFAULT_MAX_LOG_RANGE_BLOCKS),
-                    },
+                    Some(group) => {
+                        // Nested entries carry per-URL capabilities, weight
+                        // and log cap; flat-list URLs ride the group-level
+                        // attributes. The capability names are parsed here so
+                        // a config typo is a load error, not a silent
+                        // unclaimed capability at admission time.
+                        let capabilities = group
+                            .capabilities_for(url)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|cap| cap.as_str().to_string())
+                            .collect();
+                        let entry = group.entry_attrs(url);
+                        diorama_anvil::EndpointSpec {
+                            url: url.clone(),
+                            roles: capabilities,
+                            chain_id: entry.and_then(|e| e.chain_id).or(group.chain_id),
+                            weight: entry.map(|e| e.weight).unwrap_or(group.weight),
+                            max_log_range: entry
+                                .and_then(|e| e.max_log_range)
+                                .or(group.max_log_range)
+                                .unwrap_or(diorama_anvil::DEFAULT_MAX_LOG_RANGE_BLOCKS),
+                        }
+                    }
                     None => diorama_anvil::EndpointSpec::url(url.clone()),
                 }
             })
@@ -282,10 +485,10 @@ impl Instance {
             );
         }
         if let Some(cctp) = &mut self.services.cctp_bridge {
-            if let Some(t_url) = &mut cctp.t_url {
+            if let Some(t_url) = &mut cctp.legacy.t_url {
                 expand_http("services.cctp_bridge.t_url", t_url, groups, issues);
             }
-            if let Some(v_url) = &mut cctp.v_url {
+            if let Some(v_url) = &mut cctp.legacy.v_url {
                 expand_http("services.cctp_bridge.v_url", v_url, groups, issues);
             }
             for (index, chain) in cctp.chains.iter_mut().enumerate() {
@@ -383,16 +586,24 @@ impl Instance {
             }
             if l1.fork_offset >= RETH_STATE_WINDOW_BLOCKS {
                 issues.push(format!(
-                    "chains.l1.fork_offset {} is outside reth's {}-block state window",
+                    "chains.l1.fork_offset {} is outside the source's {}-block state window",
                     l1.fork_offset, RETH_STATE_WINDOW_BLOCKS
                 ));
             }
+            if l1.fork_pin == Some(0) {
+                issues.push("chains.l1.fork_pin must be a positive block number".into());
+            }
+            check_evm_chain_id("chains.l1", l1.evm_chain_id, CHAIN_ID_ETHEREUM, issues);
             check_http_urls("chains.l1.source_urls", &l1.source_urls, issues);
         }
         if let Some(venue) = &self.chains.venue {
             if venue.kind != ChainKind::Hyperliquid {
                 issues.push("chains.venue.kind must be \"hyperliquid\"".into());
             }
+            if venue.fork_pin == Some(0) {
+                issues.push("chains.venue.fork_pin must be a positive block number".into());
+            }
+            check_evm_chain_id("chains.venue", venue.evm_chain_id, CHAIN_ID_HYPER_EVM, issues);
             check_http_urls("chains.venue.source_urls", &venue.source_urls, issues);
             check_http_urls("chains.venue.api_urls", &venue.api_urls, issues);
             check_ws_urls("chains.venue.ws_urls", &venue.ws_urls, issues);
@@ -426,12 +637,6 @@ impl Instance {
     /// loader expands a URL list before the pool sees it, so a conflicting
     /// duplicate across groups would otherwise be resolved by group order.
     fn check_endpoint_groups(&self, issues: &mut Vec<String>) {
-        type Attributes = (
-            std::collections::BTreeSet<String>,
-            Option<u64>,
-            u32,
-            Option<u64>,
-        );
         let mut seen: BTreeMap<String, Attributes> = BTreeMap::new();
         for (name, group) in &self.endpoints {
             let key = format!("endpoints.{name}");
@@ -447,22 +652,16 @@ impl Instance {
                 group.weight,
                 group.max_log_range,
             );
+            for entry in &group.entries {
+                check_endpoint_entry(&key, group, entry, &mut seen, issues);
+            }
             for url in group.http.iter().chain(group.ws.iter()) {
                 for part in url.split(',') {
                     let part = part.trim().trim_end_matches('/');
                     if part.is_empty() {
                         continue;
                     }
-                    match seen.get(part) {
-                        None => {
-                            seen.insert(part.to_string(), attributes.clone());
-                        }
-                        Some(known) if known == &attributes => {}
-                        Some(_) => issues.push(format!(
-                            "{key}: {part:?} is also declared in another endpoint group with \
-                             different roles/chain_id/weight/max_log_range"
-                        )),
-                    }
+                    check_seen(&mut seen, &key, part, &attributes, issues);
                 }
             }
         }
@@ -490,6 +689,26 @@ impl Instance {
             self.services.engine.take(),
             MAINNET_ENGINE_REQUIRED,
         )
+    }
+
+    /// The fork sources the anvil of this instance reads through its
+    /// `fork-source` forwarder, in preference order: chain 1's source group,
+    /// or the venue's `fork_url` and its fallbacks. Empty when the instance
+    /// has no mirror chain.
+    pub fn fork_upstreams(&self) -> Vec<String> {
+        if let Some(l1) = &self.chains.l1 {
+            return l1.source_urls.as_slice().to_vec();
+        }
+        let Some(venue) = &self.chains.venue else {
+            return Vec::new();
+        };
+        let primary = venue
+            .fork_url
+            .clone()
+            .unwrap_or_else(|| venue.source_urls.primary().to_owned());
+        std::iter::once(primary)
+            .chain(venue.fork_fallback_urls.iter().cloned())
+            .collect()
     }
 
     /// The venue profile's sections, moved out for the run path.
@@ -574,7 +793,7 @@ impl Instance {
     }
 
     /// Shell-ready `KEY=VALUE` lines for one section. The anvil pods' init
-    /// containers resolve their pin with `FORK_OFFSET` from here.
+    /// containers resolve their pin with `FORK_OFFSET`/`FORK_PIN` from here.
     pub fn export_env(&self, section: &str) -> Result<Vec<String>, ConfigError> {
         match section {
             "anvil" => {
@@ -582,9 +801,16 @@ impl Instance {
                     self.chains.l1.as_ref(),
                     "export-env anvil requires [chains.l1]",
                 )?;
-                Ok(vec![format!("FORK_OFFSET={}", l1.fork_offset)])
+                let mut vars = vec![
+                    format!("FORK_OFFSET={}", l1.fork_offset),
+                    format!("EVM_CHAIN_ID={}", l1.evm_chain_id),
+                ];
+                if let Some(pin) = l1.fork_pin {
+                    vars.push(format!("FORK_PIN={pin}"));
+                }
+                Ok(vars)
             }
-            "client" | "daloc" => self.client_env(),
+            "client" => self.client_env(),
             other => Err(ConfigError::Invalid {
                 issues: vec![format!("unknown section `{other}` (known: anvil, client)")],
             }),
@@ -593,40 +819,54 @@ impl Instance {
 
     /// The client-facing endpoint block: our values under
     /// their names — we provide values, never rename their interface. The
-    /// keys are **exactly** the `test-endpoints` ConfigMaps' spellings
-    /// (`k8s/base/nodeports.yaml` for the first chain,
-    /// `k8s/overlays/diorama-venue/nodeports.yaml` for the venue's
-    /// `CHAIN_1_`-prefixed block): one fact, one spelling, whichever surface
-    /// renders it. The chain URL is the deployment wiring (the same env the
-    /// pods read); the service URLs are in-cluster DNS built from the
-    /// instance's own ports, under the manifests' Service names (`engine`,
-    /// `venue-sim`, `cctp-bridge` — `k8s/base/engine.yaml`, `base/venue/`).
+    /// keys are the consumer harness's spellings (`CHAIN_1_*` on the
+    /// mainnet, `CHAIN_999_*`/`VENUE_*`/`HL_INFO_API_URL` on the venue —
+    /// `make endpoints` renders the block; the loopback forwards come from
+    /// the instance's `harness.env`). One fact, one spelling, whichever
+    /// surface renders it. The chain URL is the deployment wiring (the same
+    /// env the pods read); the service URLs are in-cluster DNS built from
+    /// the instance's own ports, under the manifests' Service names
+    /// (`engine`, `venue-sim`, `cctp-bridge`).
     fn client_env(&self) -> Result<Vec<String>, ConfigError> {
-        match self.instance.profile {
-            Profile::Mainnet => self.client_env_mainnet(),
-            Profile::Venue => self.client_env_venue(),
-            Profile::Cctp => self.client_env_cctp(),
+        let mut vars = match self.instance.profile {
+            Profile::Mainnet => self.client_env_mainnet()?,
+            Profile::Venue => self.client_env_venue()?,
+            Profile::Cctp => self.client_env_cctp()?,
+        };
+        for (key, value) in &self.client.env {
+            validate_client_env(key, value, &vars)?;
+            vars.push(format!("{key}={value}"));
         }
+        Ok(vars)
     }
 
-    /// The bridge's client block: the Iris base the DALOC relay points at
+    /// The bridge's client block: the Iris base the consumer relay points at
     /// (the relay appends `/v2/messages/...` itself). The export is consumed
-    /// from the *client's* namespace, so the short service DNS name is
+    /// from the *consumer's* namespace, so the short service DNS name is
     /// qualified with this instance's namespace.
     fn client_env_cctp(&self) -> Result<Vec<String>, ConfigError> {
         let cctp = self.services.cctp_bridge.as_ref().ok_or_else(|| {
             mismatch("export-env client (cctp profile) requires [services.cctp_bridge]")
         })?;
-        Ok(vec![format!(
-            "IRIS_API_URL={}",
-            cluster_url(
-                &format!("http://cctp-bridge:{}", cctp.iris.port),
-                &self.instance.namespace
-            )
-        )])
+        Ok(vec![
+            format!(
+                "IRIS_API_URL={}",
+                cluster_url(
+                    &format!("http://cctp-bridge:{}", cctp.iris.iris.port),
+                    &self.instance.namespace
+                )
+            ),
+            format!(
+                "CCTP_BRIDGE_HEALTH_URL={}",
+                cluster_url(
+                    &format!("http://cctp-bridge:{}/health", cctp.control.port),
+                    &self.instance.namespace
+                )
+            ),
+        ])
     }
 
-    /// The mainnet profile's client block: the first chain's keys.
+    /// The mainnet profile's client block: chain 1's canonical keys.
     fn client_env_mainnet(&self) -> Result<Vec<String>, ConfigError> {
         let engine = self.services.engine.as_ref().ok_or_else(|| {
             mismatch("export-env client (mainnet profile) requires [services.engine]")
@@ -636,21 +876,29 @@ impl Instance {
                 "export-env client (mainnet profile) requires [services.engine.anvil].target_url",
             )
         })?;
-        let t = resolved("ANVIL_T_URL", t_url)?;
+        let t = resolved("TARGET_RPC_URL", t_url)?;
         let t = cluster_url(&t, &self.instance.namespace);
         let admin = cluster_url(
             &format!("http://engine:{}", engine.http.port),
             &self.instance.namespace,
         );
+        let l1 = self.chains.l1.as_ref().ok_or_else(|| {
+            mismatch("export-env client (mainnet profile) requires [chains.l1]")
+        })?;
         Ok(vec![
-            format!("CHAIN_RPC_URL={t}"),
-            format!("CHAIN_WS_URL={}", ws_of(&t)),
+            format!("CHAIN_1_CHAIN_ID={CHAIN_ID_ETHEREUM}"),
+            // The wire id under its own key: the consumer keys every fact on the
+            // real id (`CHAIN_1_*`) and reads the remapped one only where the
+            // wire needs it.
+            format!("CHAIN_1_EVM_CHAIN_ID={}", l1.evm_chain_id),
+            format!("CHAIN_1_RPC_URL={t}"),
+            format!("CHAIN_1_WS_URL={}", ws_of(&t)),
             format!("DIORAMA_ADMIN_URL={admin}"),
         ])
     }
 
-    /// The venue profile's client block: the `CHAIN_1_`-prefixed second-chain
-    /// keys and the simulator's URLs.
+    /// The venue profile's client block: chain 999's canonical keys and the
+    /// simulator's URLs.
     fn client_env_venue(&self) -> Result<Vec<String>, ConfigError> {
         let engine = self.services.engine.as_ref().ok_or_else(|| {
             mismatch("export-env client (venue profile) requires [services.engine]")
@@ -660,7 +908,7 @@ impl Instance {
                 "export-env client (venue profile) requires [services.engine.anvil].target_url",
             )
         })?;
-        let v = resolved("ANVIL_V_URL", v_url)?;
+        let v = resolved("TARGET_RPC_URL", v_url)?;
         let v = cluster_url(&v, &self.instance.namespace);
         let sim = self.services.venue_sim.as_ref().ok_or_else(|| {
             mismatch("export-env client (venue profile) requires [services.venue_sim]")
@@ -677,17 +925,65 @@ impl Instance {
             &format!("http://engine:{}", engine.http.port),
             &self.instance.namespace,
         );
+        let venue = self.chains.venue.as_ref().ok_or_else(|| {
+            mismatch("export-env client (venue profile) requires [chains.venue]")
+        })?;
         Ok(vec![
-            format!("CHAIN_1_CHAIN_RPC_URL={v}"),
-            format!("CHAIN_1_CHAIN_WS_URL={}", ws_of(&v)),
+            format!("CHAIN_999_CHAIN_ID={CHAIN_ID_HYPER_EVM}"),
+            format!("CHAIN_999_EVM_CHAIN_ID={}", venue.evm_chain_id),
+            format!("CHAIN_999_RPC_URL={v}"),
+            format!("CHAIN_999_WS_URL={}", ws_of(&v)),
             format!("HL_INFO_API_URL={info}"),
             format!("VENUE_CONTROL_URL={control}"),
-            // DALOC's `VENUE_ACCOUNT_FEEDS` / `VENUE_RATE_FEEDS` are JSON
-            // arrays, not URLs. Emitting URLs under those names poisoned a
-            // consumer that sourced this block; the base URL has its own key.
+            // Feed shapes (`VENUE_ACCOUNT_FEEDS`, `VENUE_RATE_FEEDS`, ...) are
+            // product values: the specialization adds them through
+            // `[client.env]`, never as a URL under those names.
             format!("VENUE_ADMIN_URL={admin}"),
         ])
     }
+}
+
+/// Validate one extra client env pair: an uppercase shell name, one concrete
+/// line, and no collision with the generated block.
+fn validate_client_env(key: &str, value: &str, generated: &[String]) -> Result<(), ConfigError> {
+    let valid_key = !key.is_empty()
+        && key
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && key
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_uppercase() || c == '_');
+    if !valid_key {
+        return Err(ConfigError::Invalid {
+            issues: vec![format!(
+                "client.env key `{key}` must be an uppercase shell name"
+            )],
+        });
+    }
+    if value.contains("${") {
+        return Err(ConfigError::Invalid {
+            issues: vec![format!(
+                "client.env `{key}` is not resolved (deployment wiring)"
+            )],
+        });
+    }
+    if value.contains('\n') || value.contains('\r') {
+        return Err(ConfigError::Invalid {
+            issues: vec![format!("client.env `{key}` must be one line")],
+        });
+    }
+    if generated
+        .iter()
+        .any(|line| line.starts_with(&format!("{key}=")))
+    {
+        return Err(ConfigError::Invalid {
+            issues: vec![format!(
+                "client.env `{key}` duplicates a generated export key"
+            )],
+        });
+    }
+    Ok(())
 }
 
 /// A value that must be concrete for the export: a lingering `${VAR}`
@@ -809,6 +1105,7 @@ fn check_cctp_chain_list(
         if !chain_ids.insert(chain.chain_id) {
             issues.push(format!("{key}.chain_id {} is duplicated", chain.chain_id));
         }
+        check_cctp_mirror_id(&key, chain.chain_id, issues);
         if chain.rpc_urls.is_empty() {
             issues.push(format!("{key}.rpc_urls must not be empty"));
         }
@@ -882,7 +1179,11 @@ fn check_cctp_lanes(
 /// a path), the deterministic attester seed, and ordered gas thresholds.
 fn check_cctp(cctp: &CctpSection, issues: &mut Vec<String>) {
     require_path(&cctp.state_dir, "services.cctp_bridge.state_dir", issues);
-    match (&cctp.t_url, &cctp.v_url, cctp.chains.is_empty()) {
+    match (
+        &cctp.legacy.t_url,
+        &cctp.legacy.v_url,
+        cctp.chains.is_empty(),
+    ) {
         (Some(t_url), Some(v_url), true) => {
             check_http_url("services.cctp_bridge.t_url", t_url, issues);
             check_http_url("services.cctp_bridge.v_url", v_url, issues);
@@ -910,21 +1211,21 @@ fn check_cctp(cctp: &CctpSection, issues: &mut Vec<String>) {
     }
     // After `${VAR}` expansion the value must be the 32-byte hex key; a raw
     // reference is checked once the deployment expands it.
-    if !cctp.relay_key.contains("${") && !looks_like_secret(&cctp.relay_key) {
+    if !cctp.signer.relay_key.contains("${") && !looks_like_secret(&cctp.signer.relay_key) {
         issues.push(
             "services.cctp_bridge.relay_key must be a 32-byte hex key (or a ${VAR} reference), \
              never a path"
                 .into(),
         );
     }
-    if cctp.attester_seed.trim().is_empty() {
+    if cctp.signer.attester_seed.trim().is_empty() {
         issues.push("services.cctp_bridge.attester_seed must not be empty".into());
     }
     if cctp.scan_chunk_blocks == 0 {
         issues.push("services.cctp_bridge.scan_chunk_blocks must be > 0".into());
     }
     check_cctp_timing(cctp, issues);
-    if cctp.balance_critical_wei >= cctp.balance_low_wei {
+    if cctp.gas.balance_critical_wei >= cctp.gas.balance_low_wei {
         issues
             .push("services.cctp_bridge.balance_critical_wei must be below balance_low_wei".into());
     }
@@ -963,6 +1264,31 @@ fn check_cctp_timing(cctp: &CctpSection, issues: &mut Vec<String>) {
 
 /// A section's path must be set: one rule, four sites (the message names the
 /// section's field).
+/// The bridge speaks to mirrors: each chain's id is what its node answers on
+/// the wire, the mirror rule's id, never the real chain's.
+fn check_cctp_mirror_id(key: &str, chain_id: u64, issues: &mut Vec<String>) {
+    if mirrored_chain_id(chain_id).is_none() {
+        issues.push(format!(
+            "{key}.chain_id {chain_id} is not a mirror id: a mirror of chain N answers {} + N \
+             (Ethereum {}, HyperEVM {})",
+            crate::chain_id::MIRROR_CHAIN_ID_OFFSET,
+            mirror_chain_id(CHAIN_ID_ETHEREUM),
+            mirror_chain_id(CHAIN_ID_HYPER_EVM),
+        ));
+    }
+}
+
+/// One chain section's wire id against the mirror rule.
+fn check_evm_chain_id(key: &str, evm_chain_id: u64, real: u64, issues: &mut Vec<String>) {
+    let want = mirror_chain_id(real);
+    if evm_chain_id != want {
+        issues.push(format!(
+            "{key}.evm_chain_id {evm_chain_id} breaks the mirror rule: a mirror of chain {real} \
+             answers {want} (900_000_000 + {real}), never the real id"
+        ));
+    }
+}
+
 fn require_path(path: &std::path::Path, field: &str, issues: &mut Vec<String>) {
     if path.as_os_str().is_empty() {
         issues.push(format!("{field} must not be empty"));
@@ -1003,7 +1329,7 @@ fn expand_http(
         return;
     };
     let mut urls = Vec::new();
-    for url in &group.http {
+    for url in group.http_all() {
         for part in url.split(',') {
             push_url(&mut urls, part);
         }
@@ -1030,7 +1356,7 @@ fn push_url(out: &mut Vec<String>, value: &str) {
 
 /// Append a group's HTTP entries (each may itself be comma-separated).
 fn append_group_http(out: &mut Vec<String>, group: &EndpointGroup) {
-    for url in &group.http {
+    for url in group.http_all() {
         for part in url.split(',') {
             push_url(out, part);
         }
@@ -1055,7 +1381,7 @@ fn expand_http_list(
                 }
             }
             Some(name) => match groups.get(name) {
-                Some(group) if !group.http.is_empty() => append_group_http(&mut out, group),
+                Some(group) if !group.http_all().is_empty() => append_group_http(&mut out, group),
                 _ => issues.push(format!("{key}: unknown or empty endpoint group @{name}")),
             },
         }
@@ -1102,14 +1428,19 @@ fn check_url(key: &str, value: &str, schemes: [&str; 2], what: &str, issues: &mu
     }
     if value.contains(',') {
         issues.push(format!(
-            "{key} \"{value}\" is a comma-separated list; a single {what} URL is required here"
+            "{key} is a comma-separated list; a single {what} URL is required here"
         ));
         return;
     }
     let host = schemes.iter().find_map(|s| value.strip_prefix(s));
     let ok = matches!(host, Some(h) if !h.is_empty() && !h.starts_with('/') && !h.contains(char::is_whitespace));
     if !ok {
-        issues.push(format!("{key} \"{value}\" is not a {what} URL with a host"));
+        // The entry is named by its key and its label, never its text: a
+        // malformed URL is as likely to hold a key as a valid one.
+        issues.push(format!(
+            "{key} ({}) is not a {what} URL with a host",
+            diorama_anvil::endpoint_label(value)
+        ));
     }
 }
 
@@ -1136,6 +1467,52 @@ fn check_engine_bounds(eng: &EngineSection, issues: &mut Vec<String>) {
     }
     if eng.drift_rotate_bytes == 0 {
         issues.push("services.engine.drift_rotate_bytes must be > 0".into());
+    }
+    if eng.scripted_feed_heartbeat_secs == 0 {
+        issues.push("services.engine.scripted_feed_heartbeat_secs must be > 0".into());
+    }
+    check_oracle_words(eng, issues);
+    let fork = &eng.fork_source;
+    if fork.point_read_timeouts_ms.is_empty() || fork.other_timeouts_ms.is_empty() {
+        issues.push("services.engine.fork_source: each timeout list needs at least one attempt".into());
+    }
+    // anvil gives up on a fork request after its own --timeout (20 s in the
+    // manifests): the forwarder must have answered before that.
+    for (name, list) in [
+        ("point_read_timeouts_ms", &fork.point_read_timeouts_ms),
+        ("other_timeouts_ms", &fork.other_timeouts_ms),
+    ] {
+        if list.contains(&0) || list.iter().sum::<u64>() > 18_000 {
+            issues.push(format!(
+                "services.engine.fork_source.{name}: every attempt needs a budget and the attempts must sum to at most 18000 ms (anvil stops waiting at 20 s)"
+            ));
+        }
+    }
+}
+
+/// The named oracle words: unique names, and every word is one the follow
+/// mirrors (a fixed closure of its adapter). A word the follow does not write
+/// would be listed as following its source while nothing wrote it.
+fn check_oracle_words(eng: &EngineSection, issues: &mut Vec<String>) {
+    let mut names = HashSet::new();
+    for (i, word) in eng.oracle_words.iter().enumerate() {
+        if word.name.is_empty() || !names.insert(word.name.as_str()) {
+            issues.push(format!(
+                "services.engine.oracle_words[{i}].name `{}` must be non-empty and unique",
+                word.name
+            ));
+        }
+        let mirrored = eng
+            .closures
+            .fixed
+            .iter()
+            .any(|fixed| fixed.contract == word.adapter && fixed.slots.contains(&word.slot));
+        if !mirrored {
+            issues.push(format!(
+                "services.engine.oracle_words[{i}] `{}`: its slot is not in a [[services.engine.closures.fixed]] of adapter {}, so the follow would never write it",
+                word.name, word.adapter
+            ));
+        }
     }
 }
 
@@ -1193,15 +1570,10 @@ fn check_engine(eng: &EngineSection, issues: &mut Vec<String>) {
     }
 }
 
-/// One feed bridge: cadence coherence, at least one feed, unique names.
+/// One feed bridge: a cadence, at least one feed, unique names.
 fn check_feed_bridge(fb: &FeedBridgeSection, issues: &mut Vec<String>) {
     if fb.poll_interval_ms == 0 {
         issues.push("services.engine.feed_bridge.poll_interval_ms must be > 0".into());
-    }
-    if fb.confirm_window_ms < fb.poll_interval_ms {
-        issues.push(
-            "services.engine.feed_bridge.confirm_window_ms must be >= poll_interval_ms".into(),
-        );
     }
     if fb.feeds.is_empty() {
         issues.push("services.engine.feed_bridge.feeds must not be empty".into());
@@ -1261,20 +1633,5 @@ fn check_venue_sim(sim: &VenueSimSection, issues: &mut Vec<String>) {
     }
     if let Some(url) = &sim.anvil_url {
         check_http_url("services.venue_sim.anvil_url", url, issues);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::FollowHead;
-
-    /// The follow-head tags are the config's own spelling: the mainnet
-    /// engine's `follow_tag()` delegates to this mapping (one home; the test
-    /// moved here from the engine's ctx, where it pinned nothing of its own).
-    #[test]
-    fn the_follow_head_tags_are_the_configs_spelling() {
-        assert_eq!(FollowHead::Safe.tag(), "safe");
-        assert_eq!(FollowHead::Latest.tag(), "latest");
-        assert_eq!(FollowHead::Finalized.tag(), "finalized");
     }
 }

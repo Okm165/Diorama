@@ -69,13 +69,19 @@ pub fn call(method: &'static str, params: impl Serialize) -> Result<Call> {
     Ok(Request::new(method, Id::None, params))
 }
 
-/// The batch's sub-chunk concurrency: one request in flight. The batching's
+/// The batch's sub-chunk concurrency: four bodies in flight. The batching's
 /// win is the request *count* (a wide window is a handful of bodies, not one
-/// per block), and the public HyperEVM RPC's burst limiter refused concurrent
-/// bodies while one-at-a-time traffic — the pre-batching era's own pattern —
-/// passed (measured live). Sequential sub-batches keep the follow inside that
-/// proven-safe shape.
-const BATCH_CONCURRENCY: usize = 1;
+/// per block), and the follow's 900-block window is dominated by the
+/// system-tx read (45 twenty-item bodies at the public endpoint's item cap).
+/// Sequential sub-batches made that window 35-65 s (measured live 2026-11-10),
+/// which is slower than the source's own cadence and is what kept the replay
+/// latch closed. Four concurrent bodies answer in the same per-body latency as
+/// one (measured against all three configured endpoints: 2, 4 and 8 concurrent
+/// bodies each completed in ~0.3-0.9 s), so the window's wall time falls by
+/// roughly the concurrency. The pool still owns throttling: a body the endpoint
+/// rate-limits cools that endpoint and is retried on another, so a burst cannot
+/// silently exceed the measured budget.
+const BATCH_CONCURRENCY: usize = 4;
 
 /// Whether a block read carries its transactions' bodies: the RPC's own
 /// `full` flag, named (a bare `true` at a call site says nothing).
@@ -140,6 +146,12 @@ fn is_retryable(text: &str) -> bool {
                 && !message
                     .to_ascii_lowercase()
                     .contains("invalid block height"))
+            // The public HyperEVM RPC's transient server-side execution
+            // timeout (`-32000 execution aborted (timeout = 5s)`). It is an
+            // endpoint fault: another endpoint may answer, and the composer
+            // narrows the range. A deterministic `-32000` (a revert) is not
+            // matched.
+            || (code == -32000 && message.to_ascii_lowercase().contains("timeout"))
     };
     let trimmed = text.trim_start();
     if trimmed.starts_with('[') {
@@ -228,25 +240,45 @@ fn endpoint_policy_refusal(text: &str) -> bool {
 /// endpoint. These messages are provider capability, not a deterministic
 /// revert: a revert (`execution reverted`) stays the node's answer and is
 /// never failed over.
+/// The measured `-32000` spellings of "this endpoint cannot serve that
+/// block": each needle was answered for a request another pool member served,
+/// never guessed from docs.
+const CAPABILITY_REFUSALS: [&str; 9] = [
+    "unsupported block number",
+    "pruned history unavailable",
+    "missing trie node",
+    "header not found",
+    "block not found",
+    "requested block is not available",
+    "historical state",
+    "archive",
+    "state is not available",
+];
+
 fn endpoint_capability_refusal(text: &str) -> bool {
-    let capability = |message: &str| {
+    fn refusal(code: i64, message: &str) -> bool {
         let message = message.to_ascii_lowercase();
-        [
-            "unsupported block number",
-            "pruned history unavailable",
-            "missing trie node",
-            "header not found",
-            "block not found",
-            "requested block is not available",
-            "historical state",
-            "archive",
-            "state is not available",
-        ]
-        .iter()
-        .any(|needle| message.contains(needle))
-    };
+        let needle = |n: &str| message.contains(n);
+        (code == -32000 && CAPABILITY_REFUSALS.iter().any(|n| needle(n)))
+            // Measured 2026-11-12: hyperliquid.api.pocket.network refuses
+            // `eth_getLogs` ranges the other pool members serve (`-32602
+            // invalid block range`) — its per-request result cap sits below
+            // the pool's declared 900, and the same window composed fine via
+            // the official endpoint. A range refusal is the endpoint's
+            // difference, not the call's answer: fail over and cool it.
+            || (code == -32602 && needle("invalid block range"))
+            // Measured 2026-11-24: pocket.network also refuses an
+            // address-less filter (`-32602 missing required field 'address'
+            // for log filter`) — the driver's whole-block `logs(n)` read that
+            // every other pool member serves. 30 driver passes in 30 minutes
+            // failed on this answer instead of failing over.
+            || (code == -32602 && needle("missing required field 'address'"))
+    }
+
     let trimmed = text.trim_start();
     if trimmed.starts_with('[') {
+        // A batch: any item carrying a capability refusal means this endpoint
+        // cannot serve the body; another endpoint can.
         return serde_json::from_str::<Vec<serde_json::Value>>(trimmed)
             .map(|items| {
                 items.iter().any(|item| {
@@ -258,7 +290,7 @@ fn endpoint_capability_refusal(text: &str) -> bool {
                         .and_then(serde_json::Value::as_i64)
                         .unwrap_or(0);
                     let message = error.get("message").and_then(|m| m.as_str()).unwrap_or("");
-                    code == -32000 && capability(message)
+                    refusal(code, message)
                 })
             })
             .unwrap_or(false);
@@ -277,7 +309,7 @@ fn endpoint_capability_refusal(text: &str) -> bool {
         .and_then(serde_json::Value::as_i64)
         .unwrap_or(0);
     let message = error.get("message").and_then(|m| m.as_str()).unwrap_or("");
-    code == -32000 && capability(message)
+    refusal(code, message)
 }
 
 /// Whether an HTTP answer is an endpoint fault rather than the node's own
@@ -459,15 +491,17 @@ impl Rpc {
 
     fn transport(endpoint: &str, method: &str, source: reqwest::Error) -> Error {
         Error::Transport {
-            endpoint: endpoint.to_string(),
+            endpoint: endpoint.into(),
             method: method.to_string(),
-            source,
+            // reqwest prints the request URL in its own message; the endpoint
+            // is already named by its label.
+            source: source.without_url(),
         }
     }
 
     fn status(endpoint: &str, method: &str, status: u16, body: &str) -> Error {
         Error::Status {
-            endpoint: endpoint.to_string(),
+            endpoint: endpoint.into(),
             method: method.to_string(),
             status,
             body: truncate(body, 300).to_string(),
@@ -476,7 +510,7 @@ impl Rpc {
 
     fn rpc(endpoint: &str, method: &str, payload: RpcError) -> Error {
         Error::Rpc {
-            endpoint: endpoint.to_string(),
+            endpoint: endpoint.into(),
             method: method.to_string(),
             payload,
         }
@@ -484,7 +518,7 @@ impl Rpc {
 
     fn decode(endpoint: &str, method: &str, source: serde_json::Error) -> Error {
         Error::Decode {
-            endpoint: endpoint.to_string(),
+            endpoint: endpoint.into(),
             method: method.to_string(),
             source,
         }
@@ -492,7 +526,7 @@ impl Rpc {
 
     fn encode(endpoint: &str, method: &str, source: serde_json::Error) -> Error {
         Error::Encode {
-            method: format!("{method} ({endpoint})"),
+            method: format!("{method} ({})", crate::endpoint_label(endpoint)),
             source,
         }
     }
@@ -545,6 +579,40 @@ impl Rpc {
     ///
     /// A fault is a transport error, a retryable JSON-RPC refusal (`-32005`
     /// throttle / `-32603` internal), an endpoint-level HTTP refusal (auth,
+    /// The capabilities a JSON-RPC method requires from the endpoint that
+    /// serves it — the client's half of the capability map. A method not
+    /// listed is unqualified (any endpoint serves it); `system_txs` is the
+    /// one gated method today (the follow pool's measured gate: only some
+    /// public endpoints answer `eth_getSystemTxsByBlockNumber`).
+    fn required_capabilities(method: &str) -> &'static [&'static str] {
+        match method {
+            "eth_getSystemTxsByBlockNumber" => &["system_txs"],
+            _ => &[],
+        }
+    }
+
+    /// The admission requirement of a **batch**, as a set: the transport
+    /// capability it needs (`batch` — providers exist that refuse batch
+    /// bodies outright) plus the union of its items' method requirements.
+    ///
+    /// The union is the part that was missing: one body carries many methods,
+    /// and an endpoint that serves batch transport but not one of the methods
+    /// answers the whole body with a refusal for that item. Measured live
+    /// 2026-11-12: the venue follow's four-item `eth_getSystemTxsByBlockNumber`
+    /// batch rotated onto a pool member that claimed `batch` but not
+    /// `system_txs`, and every such pass failed.
+    fn batch_capabilities(calls: &[Call]) -> Vec<&'static str> {
+        let mut required: Vec<&'static str> = vec!["batch"];
+        for call in calls {
+            for cap in Self::required_capabilities(call.meta.method.as_ref()) {
+                if !required.contains(cap) {
+                    required.push(*cap);
+                }
+            }
+        }
+        required
+    }
+
     /// wrong path, 413, 429, 5xx), or a 2xx body that is not JSON-RPC (a
     /// gateway page). A valid JSON-RPC error on any status is the node's
     /// answer and is **not** failed over: it is the same answer every
@@ -557,25 +625,24 @@ impl Rpc {
         &self,
         method: &str,
         body: &RawValue,
-    ) -> Result<(String, reqwest::StatusCode, String)> {
+        required: &[&'static str],
+        witness: Option<HeadWitness>,
+    ) -> Result<(String, ResponsePacket)> {
         // A single endpoint has no failover: one attempt, and its body is the
         // node's answer whatever it is (the caller's `answer` classifies a
         // throttle/refusal). This preserves the write client's semantics and
         // avoids turning one node's retryable refusal into a pool outage.
         if self.pool.len() == 1 {
-            return self.post_raw_once(method, body).await;
+            return self.post_raw_once(method, body, witness).await;
         }
         let attempt = RpcAttempt {
             rpc: self,
             method,
             body,
+            witness,
         };
-        match self.pool.execute(&attempt, &[]).await {
-            Ok(served) => Ok((
-                self.pool.url(served.index).to_string(),
-                served.value.0,
-                served.value.1,
-            )),
+        match self.pool.execute(&attempt, required).await {
+            Ok(served) => Ok((self.pool.url(served.index).to_string(), served.value)),
             Err(error) => {
                 let typed = pool_error(error);
                 if typed.is_block_unavailable() {
@@ -605,60 +672,155 @@ impl Rpc {
         &self,
         method: &str,
         body: &RawValue,
-    ) -> Result<(String, reqwest::StatusCode, String)> {
+        witness: Option<HeadWitness>,
+    ) -> Result<(String, ResponsePacket)> {
         let endpoint = self.pool.url(0);
         self.pool.record_attempt(0);
-        match self.post_raw_at(endpoint, method, body).await {
-            Ok((status, text)) => {
-                if endpoint_fault(status, &text) {
-                    self.pool.record_failure(0, now_ms());
-                } else {
-                    self.pool.record_success(0, now_ms());
-                }
-                Ok((endpoint.to_string(), status, text))
-            }
-            Err(fault) => {
-                self.pool.record_failure(0, now_ms());
-                Err(fault)
-            }
+        let classified = self.attempt_admitted(0, method, body, witness).await;
+        match &classified {
+            Ok(_) => self.pool.record_success(0, now_ms()),
+            Err(_) => self.pool.record_failure(0, now_ms()),
         }
+        Ok((endpoint.to_string(), classified?))
+    }
+
+    /// One endpoint's attempt, admitted: a body that carries a head witness
+    /// is this endpoint's answer only when the endpoint has reached the
+    /// witness's floor. An endpoint behind it is a fault like any other — the
+    /// pool cools it and the next endpoint is asked.
+    async fn attempt_admitted(
+        &self,
+        index: usize,
+        method: &str,
+        body: &RawValue,
+        witness: Option<HeadWitness>,
+    ) -> Result<ResponsePacket> {
+        let packet = self.attempt_endpoint(index, method, body).await?;
+        if let Some(witness) = witness {
+            witness.admit(self.pool.url(index), &packet)?;
+        }
+        Ok(packet)
     }
 
     /// One endpoint's attempt for the shared executor: the pool records the
     /// health and owns the rotation; this owns one try and its classification.
+    ///
+    /// **The JSON-RPC boundary is inside the attempt.** A body that is not a
+    /// JSON-RPC answer is *this endpoint's* fault and must fail over, not a
+    /// decode fault on an already-admitted body — measured live 2026-11-12:
+    /// one HyperEVM provider answers an unsupported method with **both**
+    /// `result` and `error`, which no client can parse, and the venue's log
+    /// read failed the whole pass instead of trying the next endpoint.
     async fn attempt_endpoint(
         &self,
         index: usize,
         method: &str,
         body: &RawValue,
-    ) -> Result<(reqwest::StatusCode, String)> {
+    ) -> Result<ResponsePacket> {
         let endpoint = self.pool.url(index);
-        match self.post_raw_at(endpoint, method, body).await {
-            Ok((status, text)) if !endpoint_fault(status, &text) => Ok((status, text)),
-            Ok((status, text)) => {
-                tracing::debug!(
-                    endpoint = %endpoint,
-                    method,
-                    status = status.as_u16(),
-                    "endpoint fault; cooling it down and trying the next endpoint"
-                );
-                Err(Error::EndpointFault {
-                    endpoint: endpoint.to_string(),
-                    method: method.to_string(),
-                    detail: format!("HTTP {}: {}", status.as_u16(), truncate(&text, 300)),
-                })
-            }
+        let (status, text) = match self.post_raw_at(endpoint, method, body).await {
+            Ok(answer) => answer,
             Err(fault) => {
                 tracing::debug!(
-                    endpoint = %endpoint,
+                    endpoint = %crate::endpoint_label(endpoint),
                     method,
                     error = %fault,
                     "endpoint transport fault; cooling it down and trying the next endpoint"
                 );
-                Err(fault)
+                return Err(fault);
+            }
+        };
+        if endpoint_fault(status, &text) {
+            tracing::debug!(
+                endpoint = %crate::endpoint_label(endpoint),
+                method,
+                status = status.as_u16(),
+                "endpoint fault; cooling it down and trying the next endpoint"
+            );
+            return Err(Error::EndpointFault {
+                endpoint: endpoint.into(),
+                method: method.to_string(),
+                detail: format!("HTTP {}: {}", status.as_u16(), truncate(&text, 300)),
+            });
+        }
+        match Self::classify(endpoint, method, status, &text) {
+            Ok(packet) => Ok(packet),
+            Err(fault) => {
+                tracing::debug!(
+                    endpoint = %crate::endpoint_label(endpoint),
+                    method,
+                    error = %fault,
+                    "endpoint answered a body that is not JSON-RPC; cooling it down and trying \
+                     the next endpoint"
+                );
+                Err(Error::EndpointFault {
+                    endpoint: endpoint.into(),
+                    method: method.to_string(),
+                    detail: format!("HTTP {}: {fault}", status.as_u16()),
+                })
             }
         }
     }
+}
+
+/// The method a head witness asks: the answering node's own head.
+const BLOCK_NUMBER: &str = "eth_blockNumber";
+
+/// A body's head witness: the two `eth_blockNumber` items that bracket its
+/// reads, and the block the answering endpoint must have reached.
+///
+/// A pool's members do not share a head, and a state read names no block the
+/// caller can trust: measured 2026-11-25 on the public HyperEVM pool, two of
+/// six members ignore the block parameter and answer from their own latest
+/// state, one of them 363 blocks (six minutes) behind the others, and it
+/// answers a block it does not have with that state instead of an error. The
+/// only statement about a read's block that every member makes truthfully is
+/// its own head, so the body asks for it on both sides of the reads: every
+/// read in the body was answered between the two.
+#[derive(Debug, Clone, Copy)]
+struct HeadWitness {
+    first: u64,
+    last: u64,
+    floor: u64,
+}
+
+impl HeadWitness {
+    /// Admit the body only from an endpoint whose head has reached the floor.
+    /// A witness the endpoint did not answer proves nothing, so it is refused
+    /// the same way.
+    fn admit(&self, endpoint: &str, packet: &ResponsePacket) -> Result<()> {
+        // A single answer to a batch is the endpoint's refusal of the whole
+        // body; `post_batch` names it.
+        let ResponsePacket::Batch(responses) = packet else {
+            return Ok(());
+        };
+        for id in [self.first, self.last] {
+            let head = responses
+                .iter()
+                .find(|response| response.id == Id::Number(id))
+                .and_then(|response| match &response.payload {
+                    ResponsePayload::Success(raw) => serde_json::from_str::<U64>(raw.get()).ok(),
+                    ResponsePayload::Failure(_) => None,
+                });
+            if head.is_none_or(|head| head.to::<u64>() < self.floor) {
+                return Err(Error::BlockMissing {
+                    endpoint: endpoint.into(),
+                    n: self.floor,
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A read plan's answer from the pool's heads: the values, and the highest
+/// head any of them was read at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadRead {
+    pub values: Vec<Value>,
+    /// No value was read at a block above this one. A later read whose floor
+    /// is this block cannot be older than any value here.
+    pub head: u64,
 }
 
 /// One JSON-RPC request against one endpoint, for the shared pool executor.
@@ -666,16 +828,17 @@ struct RpcAttempt<'a> {
     rpc: &'a Rpc,
     method: &'a str,
     body: &'a RawValue,
+    witness: Option<HeadWitness>,
 }
 
 impl Attempt for RpcAttempt<'_> {
-    type Output = (reqwest::StatusCode, String);
+    type Output = ResponsePacket;
     type Fault = Error;
 
     async fn attempt(&self, index: usize) -> AttemptOutcome<Self::Output, Self::Fault> {
         match self
             .rpc
-            .attempt_endpoint(index, self.method, self.body)
+            .attempt_admitted(index, self.method, self.body, self.witness)
             .await
         {
             Ok(answer) => AttemptOutcome::Served(answer),
@@ -726,14 +889,29 @@ impl Rpc {
         }
     }
 
-    /// One call's answer: exactly one `Response` (a batch body here is corrupt).
+    /// One call's answer, from a body: its classification plus
+    /// [`Self::answer_packet`] (the single-endpoint and test path).
     fn answer(
         endpoint: &str,
         method: &str,
         status: reqwest::StatusCode,
         text: &str,
     ) -> Result<Box<RawValue>> {
-        match Self::classify(endpoint, method, status, text)? {
+        Self::answer_packet(
+            endpoint,
+            method,
+            Self::classify(endpoint, method, status, text)?,
+        )
+    }
+
+    /// One call's answer, from an already-classified packet: exactly one
+    /// `Response` (a batch body here is corrupt).
+    fn answer_packet(
+        endpoint: &str,
+        method: &str,
+        packet: ResponsePacket,
+    ) -> Result<Box<RawValue>> {
+        match packet {
             ResponsePacket::Single(response) => Self::response_result(response)
                 .map_err(|payload| Self::rpc(endpoint, method, payload)),
             ResponsePacket::Batch(_) => Err(Self::decode(
@@ -754,10 +932,51 @@ impl Rpc {
         })?;
         self.check_log_range(method, &value)?;
         let request = self.request(self.url(), method, params)?;
-        let (endpoint, status, text) = self
-            .post_raw_throttled(method, &request.take_request())
+        let required = Self::required_capabilities(method);
+        let (endpoint, packet) = self
+            .post_raw_throttled(method, &request.take_request(), required, None)
             .await?;
-        Self::answer(&endpoint, method, status, &text)
+        let answer = Self::answer_packet(&endpoint, method, packet);
+        match &answer {
+            Err(error) if error.is_method_not_found() && !required.is_empty() => {
+                self.retire_capabilities(&endpoint, required);
+            }
+            _ => {}
+        }
+        answer
+    }
+
+    /// Retire the capability claims an endpoint has just disproved. A
+    /// method-gated call that answers `-32601` did not merely fail: the
+    /// endpoint's declared claim is false under load, and every later pass
+    /// that rotates the gated method onto it would fail the same way.
+    /// Retiring the claim moves the method to a member that answers it;
+    /// unqualified calls still use this endpoint.
+    fn retire_capabilities(&self, endpoint: &str, roles: &[&str]) {
+        for role in self.pool.retire_capabilities(endpoint, roles) {
+            tracing::warn!(
+                endpoint = %crate::endpoint_label(endpoint),
+                capability = %role,
+                "endpoint refused a capability-gated method (-32601); its claim is retired for \
+                 this process and the pool stops admitting it for that capability"
+            );
+        }
+    }
+
+    /// Retire one declared role of one endpoint (the capability audit's
+    /// verdict, and the pooled path's `-32601` verdict share this seam).
+    /// `true` means this call made the transition; a repeat is silent.
+    pub fn retire_capability(&self, url: &str, role: &str) -> bool {
+        let retired = self.pool.retire_capability(url, role);
+        if retired {
+            tracing::warn!(
+                endpoint = %crate::endpoint_label(url),
+                capability = role,
+                "endpoint refused a capability-gated method (-32601); its claim is retired for \
+                 this process and the pool stops admitting it for that capability"
+            );
+        }
+        retired
     }
 
     /// Refuse an over-cap `eth_getLogs` before it reaches an endpoint. A
@@ -877,17 +1096,37 @@ impl Rpc {
             ranges.push(start..end);
             start = end;
         }
-        let mut results: Vec<Option<Result<ChunkAnswers>>> =
-            (0..ranges.len()).map(|_| None).collect();
+        let chunks: Vec<Vec<Call>> = ranges
+            .into_iter()
+            .map(|range| calls[range].to_vec())
+            .collect();
+        let answers = self
+            .in_flight(chunks, |me, chunk| async move {
+                me.batch_once(&chunk, None).await
+            })
+            .await?;
+        Ok(answers.into_iter().flatten().collect())
+    }
+
+    /// Run one request per body with [`BATCH_CONCURRENCY`] in flight; the
+    /// answers keep the bodies' order, and the first failed body (in that
+    /// order) is the call's error.
+    async fn in_flight<B, T, F, Fut>(&self, bodies: Vec<B>, send: F) -> Result<Vec<T>>
+    where
+        T: Send + 'static,
+        F: Fn(Self, B) -> Fut,
+        Fut: std::future::Future<Output = Result<T>> + Send + 'static,
+    {
+        let mut results: Vec<Option<Result<T>>> = bodies.iter().map(|_| None).collect();
+        let mut bodies = bodies.into_iter().enumerate();
         let mut set = tokio::task::JoinSet::new();
-        let mut next = 0usize;
-        while next < ranges.len() || !set.is_empty() {
-            while set.len() < BATCH_CONCURRENCY && next < ranges.len() {
-                let me = self.clone();
-                let chunk = calls[ranges[next].clone()].to_vec();
-                let idx = next;
-                set.spawn(async move { (idx, me.batch_once(&chunk).await) });
-                next += 1;
+        loop {
+            while set.len() < BATCH_CONCURRENCY {
+                let Some((idx, body)) = bodies.next() else {
+                    break;
+                };
+                let task = send(self.clone(), body);
+                set.spawn(async move { (idx, task.await) });
             }
             match set.join_next().await {
                 Some(Ok((idx, r))) => results[idx] = Some(r),
@@ -895,19 +1134,15 @@ impl Rpc {
                 None => break,
             }
         }
-        let mut out = Vec::with_capacity(calls.len());
-        for (idx, r) in results.into_iter().enumerate() {
-            let chunk = match r {
-                Some(r) => r?,
-                None => {
-                    return Err(
-                        self.batch_task_error_text(format!("batch chunk {idx} never completed"))
-                    )
-                }
-            };
-            out.extend(chunk);
-        }
-        Ok(out)
+        results
+            .into_iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                r.unwrap_or_else(|| {
+                    Err(self.batch_task_error_text(format!("batch chunk {idx} never completed")))
+                })
+            })
+            .collect()
     }
 
     /// A spawned chunk task's failure as the crate's typed error (the code
@@ -918,7 +1153,7 @@ impl Rpc {
 
     fn batch_task_error_text(&self, message: String) -> Error {
         Error::Rpc {
-            endpoint: self.url().to_string(),
+            endpoint: self.url().into(),
             method: "batch".to_string(),
             payload: RpcError {
                 code: -1,
@@ -928,17 +1163,45 @@ impl Rpc {
         }
     }
 
+    /// One body. With a `floor`, the body's first and last calls are its head
+    /// witnesses ([`Self::head_body`] stages them) and only an endpoint whose
+    /// head has reached the floor answers it.
     async fn batch_once(
         &self,
         calls: &[Call],
+        floor: Option<u64>,
     ) -> Result<Vec<std::result::Result<Box<RawValue>, RpcError>>> {
         let (ids, body) = self.batch_request(calls)?;
-        let mut by_id = Self::index_by_id(self.post_batch(&body).await?);
+        let witness = floor.and_then(|floor| {
+            Some(HeadWitness {
+                first: *ids.first()?,
+                last: *ids.last()?,
+                floor,
+            })
+        });
+        // Admission is the union of the items' requirements: the whole body
+        // lands on one endpoint, so it must serve every method in it.
+        let required = Self::batch_capabilities(calls);
+        let (endpoint, responses) = self.post_batch(&body, &required, witness).await?;
+        let mut by_id = Self::index_by_id(responses);
         let mut out = Vec::with_capacity(calls.len());
-        for id in ids {
-            match by_id.remove(&id) {
-                Some(response) => out.push(Self::response_result(response)),
-                None => out.push(Err(missing_from_batch(id))),
+        for (id, call) in ids.iter().zip(calls) {
+            match by_id.remove(id) {
+                Some(response) => {
+                    let answer = Self::response_result(response);
+                    // A method-gated item refused with `-32601` is a retired
+                    // claim, exactly as on the single-call path: the whole
+                    // batch landed on this endpoint, so the endpoint is the
+                    // one that lied.
+                    if let Err(payload) = &answer {
+                        let caps = Self::required_capabilities(call.meta.method.as_ref());
+                        if payload.code == METHOD_NOT_FOUND && !caps.is_empty() {
+                            self.retire_capabilities(&endpoint, caps);
+                        }
+                    }
+                    out.push(answer);
+                }
+                None => out.push(Err(missing_from_batch(*id))),
             }
         }
         Ok(out)
@@ -1010,7 +1273,7 @@ impl Rpc {
                 ),
                 Err(payload) => {
                     return Err(Error::Rpc {
-                        endpoint: self.url().to_string(),
+                        endpoint: self.url().into(),
                         method: "batch".to_string(),
                         payload,
                     })
@@ -1031,7 +1294,7 @@ impl Rpc {
             Ok(raw) => serde_json::from_str::<Option<T>>(raw.get())
                 .map_err(|source| Self::decode(self.url(), method, source)),
             Err(payload) => Err(Error::Rpc {
-                endpoint: self.url().to_string(),
+                endpoint: self.url().into(),
                 method: method.to_string(),
                 payload,
             }),
@@ -1062,32 +1325,28 @@ impl Rpc {
     /// `answer` (a body that parses as answers *is* the answers, whatever the
     /// HTTP status); a body that does not is a `BatchDecode` naming the
     /// request text, and a single answer to a batch call is corrupt.
-    async fn post_batch(&self, body: &RawValue) -> Result<Vec<Response>> {
-        let (endpoint, status, text) = self.post_raw_throttled("batch", body).await?;
-        let packet = match Self::classify(&endpoint, "batch", status, &text) {
-            Ok(packet) => packet,
-            Err(Error::Decode { source, .. }) => {
-                return Err(Error::BatchDecode {
-                    endpoint,
-                    request: truncate(body.get(), 600).to_string(),
-                    source,
-                })
-            }
-            Err(e) => return Err(e),
-        };
+    async fn post_batch(
+        &self,
+        body: &RawValue,
+        required: &[&'static str],
+        witness: Option<HeadWitness>,
+    ) -> Result<(String, Vec<Response>)> {
+        let (endpoint, packet) = self
+            .post_raw_throttled("batch", body, required, witness)
+            .await?;
         match packet {
-            ResponsePacket::Batch(responses) => Ok(responses),
+            ResponsePacket::Batch(responses) => Ok((endpoint, responses)),
             // A single answer to a batch: an *error* is the node's refusal
             // (a throttled batch is answered with one error object) —
             // surfaced as such, never as a decode fault; a single *success*
             // is a server that mishandled the batch.
             ResponsePacket::Single(response) => match Self::response_result(response) {
                 Err(payload) => Err(Self::rpc(&endpoint, "batch", payload)),
-                Ok(_) => Err(Self::decode(
-                    &endpoint,
-                    "batch",
-                    serde_json::Error::custom("a single answer to a batch call"),
-                )),
+                Ok(_) => Err(Error::BatchDecode {
+                    endpoint: endpoint.into(),
+                    request: truncate(body.get(), 600).to_string(),
+                    source: serde_json::Error::custom("a single success answer to a batch call"),
+                }),
             },
         }
     }
@@ -1109,7 +1368,7 @@ impl Rpc {
     // ---- eth namespace -------------------------------------------------
 
     pub async fn block_number(&self) -> Result<u64> {
-        let quantity: U64 = self.call("eth_blockNumber", NO_PARAMS).await?;
+        let quantity: U64 = self.call(BLOCK_NUMBER, NO_PARAMS).await?;
         Ok(quantity.to::<u64>())
     }
 
@@ -1154,15 +1413,24 @@ impl Rpc {
         Ok(quantity.to::<u64>())
     }
 
-    /// `eth_chainId` against **one** endpoint, outside the pool's rotation:
-    /// the boot identity assert must name the provider that answered wrong,
-    /// not whichever endpoint the rotation picked.
-    pub async fn chain_id_at(&self, index: usize) -> Result<u64> {
+    /// One endpoint's answer to one method, **outside** the pool's rotation.
+    ///
+    /// The per-endpoint primitive behind the boot asserts: an identity check
+    /// must name the provider that answered wrong, and a capability claim is a
+    /// per-provider fact — a pooled probe would attribute one provider's answer
+    /// to another. The pool's bookkeeping still applies, so a fault here cools
+    /// that endpoint for the process.
+    pub async fn call_endpoint<T: DeserializeOwned>(
+        &self,
+        index: usize,
+        method: &'static str,
+        params: impl Serialize,
+    ) -> Result<T> {
         let endpoint = self.pool.url(index);
-        let request = self.request(endpoint, "eth_chainId", NO_PARAMS)?;
+        let request = self.request(endpoint, method, params)?;
         self.pool.record_attempt(index);
         let (status, text) = match self
-            .post_raw_at(endpoint, "eth_chainId", &request.take_request())
+            .post_raw_at(endpoint, method, &request.take_request())
             .await
         {
             Ok(answer) => answer,
@@ -1173,18 +1441,30 @@ impl Rpc {
                 return Err(fault);
             }
         };
-        match Self::answer(endpoint, "eth_chainId", status, &text) {
+        match Self::answer(endpoint, method, status, &text) {
             Ok(value) => {
-                let quantity: U64 = serde_json::from_str(value.get())
-                    .map_err(|source| Self::decode(endpoint, "eth_chainId", source))?;
+                let decoded = serde_json::from_str(value.get())
+                    .map_err(|source| Self::decode(endpoint, method, source))?;
                 self.pool.record_success(index, now_ms());
-                Ok(quantity.to::<u64>())
+                Ok(decoded)
             }
             Err(fault) => {
                 self.pool.record_failure(index, now_ms());
+                let caps = Self::required_capabilities(method);
+                if fault.is_method_not_found() && !caps.is_empty() {
+                    self.retire_capabilities(endpoint, caps);
+                }
                 Err(fault)
             }
         }
+    }
+
+    /// `eth_chainId` against **one** endpoint, outside the pool's rotation:
+    /// the boot identity assert must name the provider that answered wrong,
+    /// not whichever endpoint the rotation picked.
+    pub async fn chain_id_at(&self, index: usize) -> Result<u64> {
+        let quantity: U64 = self.call_endpoint(index, "eth_chainId", NO_PARAMS).await?;
+        Ok(quantity.to::<u64>())
     }
 
     /// Assert the pool's reachable endpoints are `expected`. A wrong-chain
@@ -1204,7 +1484,7 @@ impl Rpc {
                 Ok(got) if got == expected => verified += 1,
                 Ok(got) => {
                     return Err(Error::WrongChain {
-                        endpoint: self.pool.url(index).to_string(),
+                        endpoint: self.pool.url(index).into(),
                         got,
                         want: expected,
                     });
@@ -1222,7 +1502,7 @@ impl Rpc {
         self.call_opt(BLOCK_BY_NUMBER, (U64::from(n), txs.full()))
             .await?
             .ok_or_else(|| Error::BlockMissing {
-                endpoint: self.url().to_string(),
+                endpoint: self.url().into(),
                 n,
             })
     }
@@ -1238,7 +1518,7 @@ impl Rpc {
     /// forms.
     pub async fn head_and_block(&self, n: u64) -> Result<(u64, Block)> {
         let calls = [
-            call("eth_blockNumber", NO_PARAMS)?,
+            call(BLOCK_NUMBER, NO_PARAMS)?,
             call(BLOCK_BY_NUMBER, (U64::from(n), false))?,
         ];
         let mut answers = self.batch_raw(&calls).await?.into_iter();
@@ -1247,7 +1527,7 @@ impl Rpc {
             .next()
             .flatten()
             .ok_or_else(|| Error::BlockMissing {
-                endpoint: self.url().to_string(),
+                endpoint: self.url().into(),
                 n,
             })
             .and_then(|raw| self.decode_item("head_and_block", Some(raw)))?;
@@ -1313,7 +1593,11 @@ impl Rpc {
                 what: "eth_getSystemTxsByBlockNumber",
                 detail: format!("block {n} answered null, not a list"),
             }),
-            Err(e) if e.is_method_not_found() => Ok(Vec::new()),
+            // No silent-empty on method-not-found: the capability gate routed
+            // this call to an endpoint that *claimed* `system_txs`, so a
+            // `-32601` is a claim/endpoint disagreement (or the measured
+            // system-tx index lag) and must surface as an error, never as
+            // "this block had no system transactions".
             Err(e) => Err(e),
         }
     }
@@ -1387,6 +1671,16 @@ impl Rpc {
             .await
     }
 
+    /// The native balance at the node's latest state. The block parameter `0`
+    /// names the fork's genesis-era block, not "latest" (the same measured
+    /// rule as [`Self::storage_at_latest`]): a funding check read at `0` saw
+    /// the source's empty genesis balance and clobbered the writer's balance
+    /// on every pass.
+    pub async fn balance_latest(&self, addr: Address) -> Result<U256> {
+        self.call(crate::ETH_GET_BALANCE, (addr, BlockNumberOrTag::Latest))
+            .await
+    }
+
     pub async fn storage_at(&self, addr: Address, slot: U256, block: u64) -> Result<B256> {
         self.call("eth_getStorageAt", (addr, slot, U64::from(block)))
             .await
@@ -1439,20 +1733,75 @@ impl Rpc {
         Ok(out)
     }
 
+    /// The read plan against a pool that serves only its members' latest
+    /// state: every body is read at `latest` between two head witnesses, and
+    /// only a member whose head has reached `floor` answers it (a member
+    /// behind it is cooled and the next one is asked; when every member is
+    /// behind, the call is the pool's block-unavailable wait). The answer
+    /// names the highest head a value was read at — the floor the caller's
+    /// next read must carry so that no key is ever read at an older block
+    /// than it was read at before.
+    ///
+    /// One body is one endpoint's answer: the witnesses bound the reads only
+    /// when one node answers the whole body, which is what a JSON-RPC batch
+    /// is on every node. A gateway that splits a batch across its own nodes
+    /// cannot be told apart from here and does not belong in such a pool.
+    pub async fn read_keys_at_head(&self, keys: &[Key], floor: u64) -> Result<HeadRead> {
+        let bodies: Vec<Vec<Key>> = keys
+            .chunks(BATCH_MAX_ITEMS - 2)
+            .map(<[Key]>::to_vec)
+            .collect();
+        let answers = self
+            .in_flight(bodies, move |me, keys| async move {
+                me.head_body(&keys, floor).await
+            })
+            .await?;
+        let mut read = HeadRead {
+            values: Vec::with_capacity(keys.len()),
+            head: floor,
+        };
+        for (values, head) in answers {
+            read.values.extend(values);
+            read.head = read.head.max(head);
+        }
+        Ok(read)
+    }
+
+    /// One body of [`Self::read_keys_at_head`]: the keys at `latest` between
+    /// the two witnesses; the values and the higher of the two heads.
+    async fn head_body(&self, keys: &[Key], floor: u64) -> Result<(Vec<Value>, u64)> {
+        let mut calls = vec![call(BLOCK_NUMBER, NO_PARAMS)?];
+        calls.extend(Self::key_calls_at(keys, BlockNumberOrTag::Latest)?);
+        calls.push(call(BLOCK_NUMBER, NO_PARAMS)?);
+        let mut answers = self.batch_once(&calls, Some(floor)).await?.into_iter();
+        let mut head = floor;
+        for witness in [answers.next(), answers.next_back()].into_iter().flatten() {
+            let quantity: Option<U64> = self.decode_batch_item(BLOCK_NUMBER, witness)?;
+            head = head.max(quantity.ok_or_else(|| self.null_key_read())?.to::<u64>());
+        }
+        let mut values = Vec::with_capacity(keys.len());
+        for (key, answer) in keys.iter().zip(answers) {
+            let raw: Option<Box<RawValue>> = self.decode_batch_item("batch", answer)?;
+            values.push(self.decode_key(key, &raw.ok_or_else(|| self.null_key_read())?)?);
+        }
+        Ok((values, head))
+    }
+
     /// The wire calls for a set of key reads — the mapping [`Self::read_keys`]
     /// rides, public so a caller that needs per-item tolerance composes its
     /// own [`Self::batch`] instead of duplicating it.
     pub fn key_calls(keys: &[Key], block: u64) -> Result<Vec<Call>> {
+        Self::key_calls_at(keys, BlockNumberOrTag::Number(block))
+    }
+
+    /// The key reads at one block parameter (a height or `latest`).
+    fn key_calls_at(keys: &[Key], at: BlockNumberOrTag) -> Result<Vec<Call>> {
         keys.iter()
             .map(|key| match key {
-                Key::Storage { address, slot } => {
-                    call("eth_getStorageAt", (*address, *slot, U64::from(block)))
-                }
-                Key::Balance(address) => call(crate::ETH_GET_BALANCE, (*address, U64::from(block))),
-                Key::Nonce(address) => {
-                    call("eth_getTransactionCount", (*address, U64::from(block)))
-                }
-                Key::Code(address) => call("eth_getCode", (*address, U64::from(block))),
+                Key::Storage { address, slot } => call("eth_getStorageAt", (*address, *slot, at)),
+                Key::Balance(address) => call(crate::ETH_GET_BALANCE, (*address, at)),
+                Key::Nonce(address) => call("eth_getTransactionCount", (*address, at)),
+                Key::Code(address) => call("eth_getCode", (*address, at)),
             })
             .collect()
     }
@@ -1691,6 +2040,58 @@ impl Rpc {
         self.ensure_write()?;
 
         self.call("eth_sendTransaction", (tx,)).await
+    }
+
+    /// Send, then WAIT FOR THE RECEIPT and demand a success status.
+    ///
+    /// `send_transaction` proves admission; on an interval-mining anvil a tx
+    /// that reverts still mines with status `0x0`, so the hash alone cannot
+    /// tell "landed" from "reverted". Every write whose caller draws a
+    /// conclusion from its success (the feed bridge's pending state, the
+    /// venue projection cache, the CCTP attester's cursor) goes through
+    /// this, so a revert surfaces as a named error instead of a state
+    /// machine quietly running on a value the chain refused.
+    ///
+    /// The wait bound also catches pool displacement: a same-nonce sender
+    /// replaces our tx, the pool mines *theirs*, and our hash never gets a
+    /// receipt — exactly the measured shape that used to wedge a feed's
+    /// `pending` forever. A timeout names the tx; the caller may retry.
+    pub async fn send_transaction_confirmed(
+        &self,
+        tx: TransactionRequest,
+    ) -> Result<TransactionReceipt> {
+        // The wait bound must exceed the target chain's block cadence: the
+        // mirror's is 11-14 s (the engine composes on the source's windows),
+        // so a 10 s bound timed out on every feed publish structurally
+        // (measured 2026-11-19: 37 of 151 failures in 11 minutes were this,
+        // not a chain refusal). 30 s covers two mirror blocks and still sits
+        // well inside the feed bridge's 120 s confirm window.
+        const WAIT_MS: u64 = 30_000;
+        const POLL_MS: u64 = 250;
+        let hash = self.send_transaction(tx).await?;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(WAIT_MS);
+        loop {
+            if let Some(receipt) = self
+                .call_opt::<TransactionReceipt>("eth_getTransactionReceipt", (hash,))
+                .await?
+            {
+                // The receipt's status is the only on-chain verdict; 0x0 is
+                // a mined revert, not a landed write.
+                if receipt.status() {
+                    return Ok(receipt);
+                }
+                return Err(Error::WriteReverted {
+                    tx: hash.to_string(),
+                });
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Error::WriteUnmined {
+                    tx: hash.to_string(),
+                    timeout_ms: WAIT_MS,
+                });
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(POLL_MS)).await;
+        }
     }
 
     /// One storage word, silently (the venue driver's chain-instance canary;
@@ -2017,6 +2418,17 @@ mod tests {
         assert!(!endpoint_capability_refusal(
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"method not found"}}"#
         ));
+        // Measured 2026-11-12: pocket.network refuses ranges the other pool
+        // members serve — the endpoint's difference, not the call's answer.
+        assert!(endpoint_capability_refusal(
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid block range"}}"#
+        ));
+        assert!(endpoint_capability_refusal(
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid argument 0: missing required field 'address' for log filter"}}"#
+        ));
+        assert!(!endpoint_capability_refusal(
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid params: expected a string"}}"#
+        ));
         assert!(endpoint_fault(
             reqwest::StatusCode::OK,
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"unsupported block number"}}"#
@@ -2046,6 +2458,51 @@ mod tests {
         assert_eq!(value.to::<u64>(), 42);
         first.join().expect("the refusing server exits");
         second.join().expect("the live server exits");
+    }
+
+    /// A capability claim is retired by the endpoint's own answer: a
+    /// method-gated call that answers `-32601` stops being admitted to that
+    /// endpoint, while unqualified calls keep using it. This is the live
+    /// HyperEVM follow's failure class (the official RPC serves
+    /// `eth_getSystemTxsByBlockNumber` cold and refuses it under load).
+    #[tokio::test]
+    async fn a_refused_capability_is_retired_by_the_endpoints_own_answer() {
+        let (liar, liar_handle) = serve_once(
+            r#"{"id":1,"jsonrpc":"2.0","error":{"code":-32601,"message":"method not found"}}"#,
+        );
+        let (honest, honest_handle) = serve_once(r#"{"id":1,"jsonrpc":"2.0","result":[]}"#);
+        let mut first = crate::pool::EndpointSpec::url(liar);
+        first.roles.insert("system_txs".into());
+        let mut second = crate::pool::EndpointSpec::url(honest);
+        second.roles.insert("system_txs".into());
+        let pool = EndpointPool::from_specs([first, second], Scheme::Http, PoolPolicy::default())
+            .expect("a valid pool");
+        let rpc = Rpc::with_pool(pool, Duration::from_secs(2)).expect("a valid client");
+
+        let error = rpc
+            .call_endpoint::<Vec<Transaction>>(0, "eth_getSystemTxsByBlockNumber", (U64::from(1),))
+            .await
+            .expect_err("the endpoint refuses the gated method");
+        assert!(error.is_method_not_found(), "{error}");
+
+        let snapshot = rpc.pool().snapshot();
+        assert_eq!(
+            snapshot[0].retired_roles,
+            vec!["system_txs".to_string()],
+            "the refusal retires the claim"
+        );
+        assert_eq!(
+            rpc.pool().admit(u64::MAX, &["system_txs"]).indices,
+            vec![1],
+            "the gated method moves to the member that answers it"
+        );
+        assert!(
+            rpc.pool().admit(u64::MAX, &[]).indices.contains(&0),
+            "unqualified calls still use the endpoint"
+        );
+
+        liar_handle.join().expect("the liar exits");
+        honest_handle.join().expect("the honest server exits");
     }
 
     /// One HTTP request's answer, on a std thread: the smallest server that
@@ -2088,6 +2545,68 @@ mod tests {
         (format!("http://{address}"), handle)
     }
 
+    /// Everything a fault can print: its message, its `Debug`, and every
+    /// source down the chain (what a fatal error logs).
+    fn every_printing_of(error: &Error) -> String {
+        use std::error::Error as _;
+        let mut printed = format!("{error} | {error:?}");
+        let mut source = error.source();
+        while let Some(cause) = source {
+            printed.push_str(&format!(" | {cause} | {cause:?}"));
+            source = cause.source();
+        }
+        printed
+    }
+
+    /// An endpoint URL can carry its provider's key in the userinfo, the path
+    /// or the query. No fault of a call to it prints the key: not the
+    /// transport fault of a closed port (reqwest's own message names the
+    /// request URL), not a JSON-RPC refusal, not an unparsable answer.
+    #[tokio::test]
+    async fn no_fault_prints_the_endpoint_url() {
+        const KEY: &str = "k3yK3yk3yK3yk3yK3yk3yK3y";
+        let keyed = |base: &str| {
+            let address = base.trim_start_matches("http://");
+            format!("http://user:{KEY}@{address}/node/v1/{KEY}?apikey={KEY}")
+        };
+
+        // A closed port: bound, read, and released before the call.
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            format!("http://{}", listener.local_addr().expect("local address"))
+        };
+        let rpc = Rpc::new(&keyed(&closed), Duration::from_secs(5)).unwrap();
+        let error = rpc
+            .call_raw("eth_blockNumber", crate::NO_PARAMS)
+            .await
+            .expect_err("nothing listens");
+        let printed = every_printing_of(&error);
+        assert!(!printed.contains(KEY), "{printed}");
+        assert!(
+            printed.contains(&closed),
+            "the label names the endpoint: {printed}"
+        );
+
+        for body in [
+            r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32000,"message":"execution reverted"}}"#,
+            "<html>not json-rpc</html>",
+        ] {
+            let (base, server) = serve_once(body);
+            let rpc = Rpc::new(&keyed(&base), Duration::from_secs(5)).unwrap();
+            let error = rpc
+                .call_raw("eth_call", crate::NO_PARAMS)
+                .await
+                .expect_err("a refusal or an unparsable answer");
+            server.join().unwrap();
+            let printed = every_printing_of(&error);
+            assert!(!printed.contains(KEY), "{printed}");
+            assert!(
+                printed.contains(&base),
+                "the label names the endpoint: {printed}"
+            );
+        }
+    }
+
     /// A node's `invalid block height` answer is not a retryable internal
     /// fault: the capability audit's future-block probe must not cool every
     /// endpoint (and log a pool-exhaustion WARN) just for asking.
@@ -2105,6 +2624,126 @@ mod tests {
         assert!(!is_retryable(
             r#"[{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"invalid block height: 50047695"}}]"#
         ));
+    }
+
+    /// The public HyperEVM RPC's `-32000 execution aborted (timeout = 5s)`
+    /// is a transient endpoint fault: the pool must fail over instead of
+    /// surfacing the same endpoint's timeout on every pass. A deterministic
+    /// `-32000` remains the node's answer.
+    #[test]
+    fn an_execution_timeout_is_a_retryable_fault() {
+        assert!(is_retryable(
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"execution aborted (timeout = 5s)"}}"#
+        ));
+        assert!(is_retryable(
+            r#"[{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"request timeout"}}]"#
+        ));
+        assert!(!is_retryable(
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"execution reverted"}}"#
+        ));
+    }
+
+    /// A pool fails over past the transient execution timeout to the live
+    /// endpoint, so a loaded public RPC does not stall the follow.
+    #[tokio::test]
+    async fn a_pool_fails_over_past_an_execution_timeout() {
+        let (timed_out, first) = serve_once(
+            r#"{"id":1,"jsonrpc":"2.0","error":{"code":-32000,"message":"execution aborted (timeout = 5s)"}}"#,
+        );
+        let (live, second) = serve_once(r#"{"id":1,"jsonrpc":"2.0","result":"0x2a"}"#);
+        let pool =
+            Rpc::with_urls(&[timed_out, live], Duration::from_secs(2)).expect("a valid pool");
+        let value: U64 = pool
+            .call("eth_getLogs", NO_PARAMS)
+            .await
+            .expect("the live endpoint answers");
+        assert_eq!(value.to::<u64>(), 42);
+        first.join().expect("the timed-out server exits");
+        second.join().expect("the live server exits");
+    }
+
+    /// One key's head body as a member answers it: the two witnesses (ids 1
+    /// and 3) around the storage read (id 2).
+    const BEHIND: &str = r#"[{"id":1,"jsonrpc":"2.0","result":"0x64"},{"id":2,"jsonrpc":"2.0","result":"0x000000000000000000000000000000000000000000000000000000000000000a"},{"id":3,"jsonrpc":"2.0","result":"0x64"}]"#;
+    const CURRENT: &str = r#"[{"id":1,"jsonrpc":"2.0","result":"0xc8"},{"id":2,"jsonrpc":"2.0","result":"0x000000000000000000000000000000000000000000000000000000000000000b"},{"id":3,"jsonrpc":"2.0","result":"0xc9"}]"#;
+
+    fn word_key() -> Key {
+        Key::Storage {
+            address: Address::repeat_byte(0xe4),
+            slot: U256::from(7),
+        }
+    }
+
+    /// A member whose head is behind the floor does not answer a head read,
+    /// however readily it serves the word: measured 2026-11-25, one public
+    /// HyperEVM endpoint ran six minutes behind the pool and answered state
+    /// reads from there, and its word was written over a newer one on V.
+    /// Alone, it is a block the source does not have yet (the follow's wait).
+    #[tokio::test]
+    async fn a_member_behind_the_floor_does_not_answer_a_head_read() {
+        let (behind, server) = serve_once(BEHIND);
+        let rpc = Rpc::new(&behind, Duration::from_secs(2)).expect("a valid client");
+        let error = rpc
+            .read_keys_at_head(&[word_key()], 150)
+            .await
+            .expect_err("head 100 is behind floor 150");
+        assert!(error.is_block_unavailable(), "{error}");
+        assert!(
+            matches!(error, Error::BlockMissing { n: 150, .. }),
+            "{error}"
+        );
+        server.join().expect("the server exits");
+    }
+
+    /// In a pool the read moves past the lagging member to one that has
+    /// reached the floor, and names the highest head it was answered at (the
+    /// next read's floor). At the member's own head the same body is its
+    /// answer: the refusal is the floor's, not the member's.
+    #[tokio::test]
+    async fn a_head_read_is_answered_at_or_past_its_floor() {
+        let (behind, first) = serve_once(BEHIND);
+        let (current, second) = serve_once(CURRENT);
+        let members = [behind, current].map(|url| {
+            let mut member = crate::pool::EndpointSpec::url(url);
+            member.roles.insert("batch".into());
+            member
+        });
+        let pool = EndpointPool::from_specs(members, Scheme::Http, PoolPolicy::default())
+            .expect("a valid pool");
+        let pool = Rpc::with_pool(pool, Duration::from_secs(2)).expect("a valid client");
+        let read = pool
+            .read_keys_at_head(&[word_key()], 150)
+            .await
+            .expect("the current member answers");
+        assert_eq!(read.values, vec![Value::Storage(U256::from(0xb))]);
+        assert_eq!(read.head, 201, "the higher of the two witnesses");
+        first.join().expect("the lagging server exits");
+        second.join().expect("the current server exits");
+
+        let (behind, server) = serve_once(BEHIND);
+        let rpc = Rpc::new(&behind, Duration::from_secs(2)).expect("a valid client");
+        let read = rpc
+            .read_keys_at_head(&[word_key()], 100)
+            .await
+            .expect("head 100 has reached floor 100");
+        assert_eq!(read.values, vec![Value::Storage(U256::from(0xa))]);
+        assert_eq!(read.head, 100);
+        server.join().expect("the server exits");
+    }
+
+    /// The head body's wire shape: the reads at `latest` (never a height a
+    /// latest-only member would ignore) between the two witnesses.
+    #[test]
+    fn a_head_read_asks_for_latest_between_two_witnesses() {
+        let keys = Rpc::key_calls_at(&[word_key()], BlockNumberOrTag::Latest).expect("calls");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].meta.method, "eth_getStorageAt");
+        let params: serde_json::Value = serde_json::from_str(keys[0].params.get()).unwrap();
+        assert_eq!(params[2], serde_json::json!("latest"));
+        // A height is still the hex quantity the batched reads always sent.
+        let at = Rpc::key_calls(&[word_key()], 200).expect("calls");
+        let params: serde_json::Value = serde_json::from_str(at[0].params.get()).unwrap();
+        assert_eq!(params[2], serde_json::json!("0xc8"));
     }
 
     /// A batch body answering a single call is corrupt, not a transport fault.
@@ -2202,5 +2841,39 @@ mod tests {
             .expect("filter serializes");
         rpc.check_log_range("eth_getBlockByNumber", &other_method)
             .expect("only eth_getLogs is range-bounded");
+    }
+
+    /// **A batch's admission requirement is the union of its items'** plus the
+    /// transport capability. Measured live 2026-11-12: the venue follow batched
+    /// four `eth_getSystemTxsByBlockNumber` items, the rotation admitted a pool
+    /// member that claimed `batch` but not `system_txs`, and every such pass
+    /// failed on the provider's `-32601`. One body carries one endpoint, so the
+    /// endpoint must serve every method in it — the batch transport capability
+    /// alone is never enough, and it is never skipped either (some providers
+    /// refuse batch bodies outright).
+    #[test]
+    fn a_batch_requires_every_capability_its_items_require() {
+        let gated = Rpc::batch_capabilities(&[
+            call("eth_getSystemTxsByBlockNumber", (U64::from(7u64),)).unwrap(),
+            call("eth_getSystemTxsByBlockNumber", (U64::from(8u64),)).unwrap(),
+        ]);
+        assert_eq!(gated, vec!["batch", "system_txs"]);
+
+        let mixed = Rpc::batch_capabilities(&[
+            call("eth_chainId", NO_PARAMS).unwrap(),
+            call("eth_getSystemTxsByBlockNumber", (U64::from(7u64),)).unwrap(),
+        ]);
+        assert_eq!(
+            mixed,
+            vec!["batch", "system_txs"],
+            "one gated item gates the body"
+        );
+
+        let plain = Rpc::batch_capabilities(&[call("eth_chainId", NO_PARAMS).unwrap()]);
+        assert_eq!(
+            plain,
+            vec!["batch"],
+            "an unqualified body still needs transport"
+        );
     }
 }

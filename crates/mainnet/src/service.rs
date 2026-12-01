@@ -29,6 +29,12 @@ enum Cmd {
         #[arg(long, default_value = diorama_config::boot::DEFAULT_INSTANCE_PATH)]
         config: PathBuf,
     },
+    /// Run the forwarder anvil T forks through (bounded attempts, failover
+    /// between the instance's fork sources).
+    ForkSource {
+        #[arg(long, default_value = diorama_config::boot::DEFAULT_INSTANCE_PATH)]
+        config: PathBuf,
+    },
     /// End-to-end self test against a public RPC + one scratch Anvil fork.
     Selftest {
         #[arg(long)]
@@ -72,6 +78,7 @@ pub async fn main_entry(args: Vec<String>) -> Result<()> {
     let cli: Cli = diorama_config::boot::parse_cli("diorama-mainnet-engine", args);
     match cli.cmd {
         Cmd::Run { config } => run(config).await,
+        Cmd::ForkSource { config } => diorama_devnet::fork_source::run(&config).await,
         Cmd::Selftest {
             rpc,
             anvil_t,
@@ -116,7 +123,7 @@ async fn selftest_cmd(
                             issues: vec!["profile \"mainnet\" requires [services.engine]".into()],
                         })
                     })?
-                    .reth
+                    .source
                     .request_timeout_secs = timeout_secs;
                 selftest::run(cfg, targets, blocks).await
             })
@@ -128,11 +135,11 @@ async fn selftest_cmd(
 /// The `rewind` subcommand: undo the last N applied parent blocks on T.
 async fn rewind_cmd(config: std::path::PathBuf, blocks: u64) -> Result<()> {
     let (cfg, unresolved) = Instance::inspect(&config)?;
-    let (reth, t) = cfg.mainnet_urls()?;
-    let mut endpoints: Vec<&str> = reth.iter().collect();
-    endpoints.push(&t);
+    let (source_urls, target_url) = cfg.mainnet_urls()?;
+    let mut endpoints: Vec<&str> = source_urls.iter().collect();
+    endpoints.push(&target_url);
     require_wiring(&cfg, &unresolved, "mainnet engine wiring", &endpoints)?;
-    let ctx = Ctx::new(cfg, &reth, &t)?;
+    let ctx = Ctx::new(cfg, &source_urls, &target_url)?;
     let out = ctx.admin().rewind(blocks).await?;
     println!(
         "rewound {blocks} block(s): {} values restored, cursor_t now {}",
@@ -174,8 +181,8 @@ impl diorama_devnet::engine::EngineService for Ctx {
 
     fn log_start(ctx: &Self) {
         tracing::info!(
-            reth = %ctx.reth.url(),
-            anvil_t = %ctx.anvil_t.url(),
+            source = %diorama_anvil::endpoint_label(ctx.source_rpc.url()),
+            anvil_t = %diorama_anvil::endpoint_label(ctx.target_rpc.url()),
             follow = ctx.follow_tag(),
             watchlist = ctx.mirror.scope().watch().accounts.len(),
             "mirror engine starting"

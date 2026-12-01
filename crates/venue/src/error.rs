@@ -42,8 +42,10 @@ pub enum Error {
     },
 
     // ---- the venue's public API boundary (market plane, passthrough) ------
+    /// Built only by the `From` below, which drops the request URL from
+    /// reqwest's own message: the venue's API upstream can be a keyed URL.
     #[error("the venue api transport failed")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] reqwest::Error),
 
     /// The venue refused the call (non-2xx); its body carries the reason.
     #[error("the venue api answered {status}: {body}")]
@@ -109,11 +111,24 @@ pub enum Error {
     #[error("the market plane is warming up (no venue data yet)")]
     Warming,
 
+    /// The arbitrageur could not move a pool: its inventory, the pool's
+    /// liquidity, a silent venue (`crate::arbitrage::Fault` names which).
+    #[error(transparent)]
+    Arbitrage(Box<crate::arbitrage::Fault>),
+
     /// A read (or an order) for a target the sim does not have (a coin with
     /// no book, a margin table id the meta lacks, an order on a coin the
     /// meta does not carry): named, 404 at the API.
     #[error("not found: {what}")]
     NotFound { what: String },
+}
+
+impl From<reqwest::Error> for Error {
+    /// reqwest prints the request URL in its own message, and the error chain
+    /// is what a fatal fault logs.
+    fn from(source: reqwest::Error) -> Self {
+        Self::Http(source.without_url())
+    }
 }
 
 /// The crate's result: `Result<T>` everywhere (the error is fixed).

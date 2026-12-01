@@ -28,20 +28,21 @@ spec:
         app.kubernetes.io/name: engine
         app.kubernetes.io/part-of: diorama-venue
     spec:
+      # The instance Secret is mode 0440; the image runs as uid 1000.
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
       terminationGracePeriodSeconds: 30
       containers:
         - name: engine
-          image: localhost/diorama-venue-engine:v9
+          image: localhost/diorama-venue-engine:f9e3b6a
           imagePullPolicy: IfNotPresent
           args: ["run", "--config", "/etc/mirror/instance.toml"]
-          # The wiring the instance TOML references as ${...} (HL_RPC_URLS,
-          # ANVIL_V_URL, STATE_DIR) — the same `envFrom` mechanism as the
-          # mainnet engine: the ConfigMap carries every key, the pod reads the
-          # ones its instance names, and a new wiring var needs no edit here.
-          # `HL_RPC_URLS` is the engine's read pool; `HL_RPC_URL` is anvil V's
-          # single fork source.
-          envFrom:
-            - configMapRef: { name: diorama-config }
+          # No env: the configuration is the mounted specialization file
+          # (/etc/mirror/specialization.toml beside the instance file). The
+          # keyed market-REST mirror lives in the specialization's
+          # [endpoints.hyperliquid_info] - gitignored, so the key never
+          # enters a cluster Secret.
           ports:
             - { name: http, containerPort: 8080 }
           volumeMounts:
@@ -55,30 +56,66 @@ spec:
           # startupProbe suspends the liveness/readiness probes through it, so
           # a coordinated rollout never kills a booting container (measured:
           # exit 137 at ~2 minutes when anvil-t restarted under a rolling
-          # engine). The 30 x 10 s window (5 min) was shorter than a reth
-          # restart; 90 x 10 s (15 min) covers the measured ~10 min outage.
+          # engine). This budget is the boot wait plus slack, not a second
+          # guess: the instance's boot_timeout_secs is 1200 (a re-forking V),
+          # so 150 x 10 s (25 min) lets the engine wait out V's own 20-minute
+          # startupProbe and then serve.
           startupProbe:
             httpGet: { path: /livez, port: 8080 }
             periodSeconds: 10
-            failureThreshold: 90
+            failureThreshold: 150
           readinessProbe:
+            # `/livez`, not `/healthz`: a gap-paused engine is still serving
+            # reads/writes (it is catching up, not dead), so it must stay in
+            # the Service. `/healthz` is the diagnostic state report (200 ok,
+            # 503 halted/gap-paused); probing it here took the engine out of
+            # rotation for the whole catch-up and starved its admin consumers.
+            #
+            # Readiness asks "does it answer promptly now". `/livez` returns a
+            # constant and waits on nothing. Measured 2026-11-26 under build
+            # load (load average 28-58 on 64 cores, io pressure `full` up to
+            # 15 %): a process that keeps its disk writes off the runtime's
+            # workers answered every one of 16,800 requests within 27 ms (the
+            # fork sources and the fixed save path), so the kubelet's smallest
+            # timeout, 1 s, is 37 times the worst case. Three misses in a row
+            # (30 s) take the pod out of its Service.
             httpGet: { path: /livez, port: 8080 }
             initialDelaySeconds: 5
             periodSeconds: 10
+            timeoutSeconds: 1
+            failureThreshold: 3
           livenessProbe:
+            # Liveness asks "is it dead", and a restart is an outage (this
+            # engine composes chain 999's blocks): the timeout is the whole
+            # period, so a probe fails only when the process gave no answer at
+            # all before the next probe was due, and three such periods in a row
+            # (90 s) restart it. A slow answer is an answer. The default 1 s
+            # timeout made three slow answers, 30 s apart, a death sentence: on
+            # 2026-11-26 13:56:21Z it restarted the mainnet engine while it was
+            # applying blocks (48 liveness misses in 3.5 h; every answer slower
+            # than 1 s was a runtime worker waiting on an fsync, for up to 12.3
+            # s when measured; fixed at the source in
+            # `diorama_config::boot::off_worker`). This engine missed 49
+            # liveness probes in the same hours and was never more than two
+            # misses from the same restart.
             httpGet: { path: /livez, port: 8080 }
             initialDelaySeconds: 30
             periodSeconds: 30
+            timeoutSeconds: 30
+            failureThreshold: 3
           resources:
             # No CPU limit (the follow's passes are latency-sensitive).
             # Measured 2026-10-31 (60 s sample): ~1-2m CPU, 8-10 MiB RSS. The
-            # request tracks the measured steady state; the limit stays the OOM
-            # ceiling for a wide catch-up window's composition state.
-            requests: { cpu: "5m", memory: 16Mi }
-            limits: { memory: 512Mi }
+            # request tracks the measured steady state. The 512Mi limit was
+            # measured OOM-killing the engine during the 2026-11-06 wide
+            # catch-up (the composition state grows with the window, and a
+            # restart resets the follow cursor to the pin). 2Gi is the OOM
+            # ceiling for a wide catch-up window; the steady state stays tiny.
+            requests: { cpu: "5m", memory: 64Mi }
+            limits: { memory: 2Gi }
       volumes:
         - name: instance
-          configMap: { name: venue-instance }
+          secret: { secretName: venue-instance, defaultMode: 288 }
         - name: state
           persistentVolumeClaim: { claimName: engine-state }
 ---

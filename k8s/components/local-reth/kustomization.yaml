@@ -1,0 +1,34 @@
+# local-reth: the fully local chain-1 source for the Mainnet Mirror.
+#
+# The default mainnet stack reads chain 1 from the source host's reth over the
+# LAN (`k8s/base/diorama-mainnet/kustomization.yaml`). That is one cross-host
+# tie — the source address is DHCP, and a re-pin needs it reachable. This
+# component closes the tie: the instance's own reth and lighthouse (their
+# manifests live here, beside the claims) plus its claims.
+#
+# Enable it from the mainnet overlay's kustomization:
+#
+#     components:
+#       - ../../components/local-reth
+#
+# then, once only:
+#     kubectl apply -f k8s/components/local-reth/pvcs.yaml
+#     make snapshot INSTANCE=diorama-mainnet      # reth download, ~266 GB, resumable
+#     # after reth serves: point specialization.toml [endpoints.evm] at
+#     # http://reth:8545 and `make deploy-engine`
+#
+# Not included by default on purpose: reth is a 400 Gi claim and a multi-hour
+# sync; the LAN source is the correct default until the local one is sourced.
+#
+# Disabling is a delete, not an un-apply: kustomize apply has no pruner, so a
+# component that was enabled once keeps running as unmanaged objects after the
+# overlay drops it (measured 2026-11-23: reth + lighthouse + their services ran
+# for two days against a LAN source that had already replaced them). The claims
+# survive (`mirror-retain`), so re-enabling resumes the existing sync:
+#   kubectl -n diorama-mainnet delete deploy,svc reth lighthouse
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - reth.yaml
+  - lighthouse.yaml
+  - reth-config.yaml

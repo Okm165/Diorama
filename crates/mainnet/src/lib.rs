@@ -29,6 +29,7 @@
 //! Clocks: `block` = the **L1 parent height** (the applied mainnet block);
 //! `head` = the compared chain's head (T); `block_txs` = a count, not a clock;
 //! `age_ms` = the feed bridge's confirmation-window age, not a clock.
+mod adopt;
 mod apply;
 mod ctx;
 mod driver;
@@ -49,12 +50,6 @@ pub use error::{Error, Result};
 pub use http::StatusResponse;
 pub use service::main_entry;
 
-/// Wall-clock milliseconds (the feed bridge's confirmation-window ages) — the
-/// shared definition lives in `diorama_config`'s boot module; this crate-root
-/// binding keeps `crate::now_ms()` the one spelling at the call sites. Not
-/// re-exported: the entry points are this crate's public surface.
-use diorama_config::boot::now_ms;
-
 #[cfg(test)]
 mod design_assertions {
     /// The Rust-for-Rustaceans pin: every public type is
@@ -66,13 +61,13 @@ mod design_assertions {
         is_normal::<crate::ctx::Ctx>();
         is_normal::<crate::metrics::MainnetMetrics>();
         is_normal::<crate::feed::FeedBridge>();
-        is_normal::<crate::feed::FeedStatus>();
+        is_normal::<diorama_devnet::named_feeds::FeedStatus>();
         is_normal::<crate::feed::FeedBridgeMetrics>();
         is_normal::<crate::source_sync::beacon::BeaconClient>();
         is_normal::<crate::source_sync::beacon::TopUpBody>();
         is_normal::<crate::source_sync::beacon::BeaconBlock>();
         is_normal::<crate::source_sync::engine_api::EngineClient>();
-        is_normal::<crate::source::RethSource>();
+        is_normal::<crate::source::NativeSource>();
         is_normal::<crate::reset::CursorHash>();
         is_normal::<crate::profile::Wiring>();
         is_normal::<crate::profile::Deps>();

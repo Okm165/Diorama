@@ -27,8 +27,15 @@ spec:
         app.kubernetes.io/name: anvil-t
         app.kubernetes.io/part-of: diorama-mainnet
     spec:
-      # Give anvil time to shut down cleanly on SIGTERM.
-      terminationGracePeriodSeconds: 90
+      # The instance Secret is mode 0440; the image runs as uid 1000.
+      securityContext:
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+      # Give anvil time to finish its exit dump on SIGTERM: a dump killed
+      # mid-write is exactly how a torn state file is made (measured on V
+      # 2026-11-22 at 180 s). T's dumps have reached 724 MB; 600 s is V's
+      # figure and the two anvils keep the same one.
+      terminationGracePeriodSeconds: 600
       initContainers:
         # Resolve a *fresh* fork pin on every start. That bounds the
         # post-restart re-fork to FORK_OFFSET (~128 blocks, minutes) instead
@@ -43,30 +50,41 @@ spec:
           args:
             - |
               set -eu
-              # Always wait for reth first, even when the pin is persisted:
-              # anvil forks at start-up, so restarting while reth is restarting
-              # would crash-loop (measured: "failed to fetch network chain ID").
+              # The anvil fork source is the specialization's [endpoints.evm]
+              # pool (its first URL) - the chain-1 source's single home. One
+              # fact, one spelling: a read of the mounted file, never an env.
+              # ...read through the instance's fork-source forwarder (bounded
+              # attempts on the group; fork-source.yaml says why anvil must not
+              # talk to a source directly).
+              EVM_URL=http://fork-source:8544
+              # Always wait for the fork source first, even when the pin is
+              # persisted: anvil forks at start-up, so restarting while the
+              # source is restarting would crash-loop (measured: "failed to
+              # fetch network chain ID").
               i=0; HEAD=""
               while [ -z "$HEAD" ] && [ "$i" -lt 240 ]; do
                 HEAD=$(wget -qO- --header='Content-Type: application/json' \
                   --post-data='{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}' \
-                  "$RETH_URL" 2>/dev/null \
+                  "$EVM_URL" 2>/dev/null \
                   | sed -n 's/.*"result":"\(0x[0-9a-fA-F]*\)".*/\1/p')
                 [ -n "$HEAD" ] || { i=$((i+1)); sleep 5; }
               done
-              [ -n "$HEAD" ] || { echo "ERROR: reth unreachable at $RETH_URL"; exit 1; }
-              # An explicit pin preserves the Daloc deployment epoch. The
-              # chain-1 mirror carries the only Daloc contract deployment;
+              [ -n "$HEAD" ] || { echo "ERROR: fork source unreachable at $EVM_URL"; exit 1; }
+              # A configured fork_pin preserves the deployment epoch. The
+              # chain-1 mirror carries the only project contract deployment;
               # re-resolving a fresh base on every restart makes the engine
               # treat the restart as a new epoch and clear its shadow
               # registry — the deployed CMs/Underwriter then vanish and the
               # books become codeless (measured 2026-11-02: all chain-1
-              # Daloc addresses returned 0x after the 07:40Z re-fork).
-              # A deployment that must keep its writes pins the block here.
-              if [ -n "${ANVIL_FORK_PIN:-}" ]; then
-                PIN="$ANVIL_FORK_PIN"
+              # project addresses returned 0x after the 07:40Z re-fork).
+              # A deployment that must keep its writes pins the block in the
+              # specialization TOML; the instance file is the fallback.
+              FORK_PIN=$(sed -n 's/^fork_pin[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' \
+                /etc/mirror/specialization.toml /etc/mirror/instance.toml 2>/dev/null | head -n1 | tr -d '_')
+              if [ -n "$FORK_PIN" ]; then
+                PIN="$FORK_PIN"
                 echo "$PIN" > /state/pin
-                echo "using explicit fork pin=$PIN (reth head not re-resolved)"
+                echo "using configured fork pin=$PIN (source head not re-resolved)"
                 chmod 0777 /state 2>/dev/null || true
                 chmod 0666 /state/pin 2>/dev/null || true
                 exit 0
@@ -75,7 +93,7 @@ spec:
               # this is a read of the mounted file, not a second definition.
               FORK_OFFSET=$(sed -n 's/^fork_offset[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' /etc/mirror/instance.toml | tr -d '_')
               [ -n "$FORK_OFFSET" ] || { echo "ERROR: fork_offset missing from /etc/mirror/instance.toml"; exit 1; }
-              echo "resolving pin: $RETH_URL head - $FORK_OFFSET"
+              echo "resolving pin: $EVM_URL head - $FORK_OFFSET"
               PIN=$((HEAD - FORK_OFFSET))
               echo "$PIN" > /state/pin
               # The container runs unprivileged and re-resolves the pin on every
@@ -85,14 +103,15 @@ spec:
               # aged with the pod (measured).
               chmod 0777 /state 2>/dev/null || true
               chmod 0666 /state/pin 2>/dev/null || true
-              echo "resolved pin=$PIN (reth head=$HEAD)"
-          env:
-            - name: RETH_URL
-              valueFrom: { configMapKeyRef: { name: diorama-config, key: RETH_URL } }
-            # Optional explicit epoch pin. Empty = resolve `reth head - offset`
-            # as before. A deployment that must preserve its Daloc contracts
-            # sets this to the persisted /state/pin.
-            - { name: ANVIL_FORK_PIN, value: "" }
+              echo "resolved pin=$PIN (source head=$HEAD)"
+          # No env: the fork source comes from the mounted specialization
+          # file, read above.
+          # Same bound as the venue's init (a short shell+wget loop): without
+          # a request the pod is BestEffort and the node's accounting misses
+          # it; the limit keeps a runaway loop from holding the node.
+          resources:
+            requests: {cpu: 5m, memory: 16Mi}
+            limits: {memory: 64Mi}
           volumeMounts:
             - { name: state, mountPath: /state }
             - { name: instance, mountPath: /etc/mirror, readOnly: true }
@@ -104,33 +123,64 @@ spec:
           command: ["/bin/sh", "-c"]
           args:
             - |
+              # The anvil fork source is the specialization's [endpoints.evm]
+              # pool (its first URL) - the chain-1 source's single home. One
+              # fact, one spelling: a read of the mounted file, never an env.
+              # ...read through the instance's fork-source forwarder (bounded
+              # attempts on the group; fork-source.yaml says why anvil must not
+              # talk to a source directly).
+              EVM_URL=http://fork-source:8544
               # Re-resolve the pin on *every container start*, not just every
               # pod start: k8s restarts only the container on OOM (T's normal
               # cycle), so the init container's pin would age with the pod and
               # the post-restart replay would grow to the whole pin age (~1.5 h
               # measured). The engine restores the devnet's writes from the
               # shadow registry after a same-pin re-fork. An explicit pin is
-              # required once the chain carries a Daloc deployment: a fresh base
-              # is a new epoch, and the engine clears the shadow registry — the
-              # 2026-11-02 07:40Z re-fork left every chain-1 Daloc address
-              # codeless for exactly this reason.
+              # required once the chain carries a project deployment: a fresh
+              # base is a new epoch, and the engine clears the shadow registry
+              # — the 2026-11-02 07:40Z re-fork left every chain-1 project
+              # address codeless for exactly this reason.
               # The offset's single home is the instance TOML:
               # this is a read of the mounted file, not a second definition.
               FORK_OFFSET=$(sed -n 's/^fork_offset[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' /etc/mirror/instance.toml | tr -d '_')
               [ -n "$FORK_OFFSET" ] || { echo "ERROR: fork_offset missing from /etc/mirror/instance.toml"; exit 1; }
-              if [ -n "${ANVIL_FORK_PIN:-}" ]; then
-                PIN="$ANVIL_FORK_PIN"
+              # The wire id (`[chains.l1] evm_chain_id`, the mirror rule's
+              # 900000001): a read of the mounted file, like fork_offset. No
+              # default: an anvil that answered chain 1 would make every
+              # transaction and signature on it valid on Ethereum.
+              EVM_CHAIN_ID=$(sed -n 's/^evm_chain_id[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' /etc/mirror/instance.toml | head -n1 | tr -d '_')
+              [ -n "$EVM_CHAIN_ID" ] || { echo "ERROR: evm_chain_id missing from /etc/mirror/instance.toml [chains.l1]"; exit 1; }
+              FORK_PIN=$(sed -n 's/^fork_pin[[:space:]]*=[[:space:]]*\([0-9_]*\).*/\1/p' \
+                /etc/mirror/specialization.toml /etc/mirror/instance.toml 2>/dev/null | head -n1 | tr -d '_')
+              if [ -n "$FORK_PIN" ]; then
+                PIN="$FORK_PIN"
               else
-                PIN=$(cast block-number --rpc-url "$RETH_URL" 2>/dev/null || echo 0)
+                PIN=$(cast block-number --rpc-url "$EVM_URL" 2>/dev/null || echo 0)
                 if [ "${PIN:-0}" -gt 0 ]; then
                   PIN=$((PIN - FORK_OFFSET))
                   echo "$PIN" > /state/pin
                 else
                   PIN=$(cat /state/pin 2>/dev/null || echo 0)
-                  echo "reth unreachable; keeping persisted pin $PIN" >&2
+                  echo "fork source unreachable; keeping persisted pin $PIN" >&2
                 fi
               fi
-              echo "anvil-t: fork-url=$RETH_URL pin=$PIN"
+              # The fork source is the archive group, always: anvil holds one
+              # fork URL for the session's life and has no failover inside it,
+              # so the source must be durable for the whole epoch. Measured
+              # 2026-11-19: a session forked from the LAN reth mid-broadcast
+              # when that node disappeared - the chain answered locally but
+              # every cold account read failed, and the deploy could not finish.
+              # The archive is the epoch's only dependable base; the pin is
+              # chosen so it stays inside the pool's serving depth.
+              echo "anvil-t: fork-url=$EVM_URL pin=$PIN chain-id=$EVM_CHAIN_ID"
+              # The forwarder first: anvil reads the fork block from it at start
+              # and exits if it is not there yet (both come up together on an
+              # apply), which would be a restart for no reason.
+              i=0
+              until cast chain-id --rpc-url "$EVM_URL" >/dev/null 2>&1; do
+                i=$((i+1)); [ "$i" -lt 150 ] || { echo "anvil-t: the fork source at $EVM_URL did not answer in 5 minutes" >&2; exit 1; }
+                sleep 2
+              done
               # The engine owns block production on both chains: without
               # --no-mining, every raw tx / cheatcode write would automine its
               # own block and the engine's mine(1) would produce empty blocks
@@ -141,17 +191,74 @@ spec:
               # client bringup parity (adopted at R4): their
               # entrypoint sets --code-size-limit 99999 deliberately (the
               # margin-agent deploys exceed EIP-170 — discover it now, not at
-              # runtime) and --transaction-block-keeper 1000000 (their failing-
-              # run forensics read the run's own chain; keeper 2 makes a run
-              # unreadable seconds after it ends). --hardfork stays bpo2 here
-              # (V takes cancun — the real HyperEVM's fork).
+              # runtime). --hardfork stays bpo2 here (V takes cancun — the real
+              # HyperEVM's fork).
+              # --transaction-block-keeper 100000 is the receipt window, the
+              # figure V settled on: the old 1e6 kept every transaction of
+              # every block for the pod's life and was V's OOM source
+              # (2026-11-02), and every one of them is re-serialized by each
+              # state dump. T mines one block per source block, so 100000
+              # blocks is ~14 days of receipts — longer than an epoch lives.
+              # Pre-launch mirror: the unoptimized creation code needs ~106.4M
+              # gas for the largest deploy, above the production 60M block
+              # limit. Raise the block limit until the optimized release build.
+              # The three fork-request flags, set against the forwarder's contract
+              # (anvil 1.8.6 defaults: 45000 ms, 5, 1000 ms). The forwarder
+              # answers a request - with the source's answer, or with 503 when
+              # no attempt got one - inside 18 s, so --timeout 20000 is never
+              # what ends a request; 503 is the refusal anvil retries. One retry:
+              # the forwarder has already tried three times, and anvil asks for
+              # an account twice over (one call, then its three-call fallback),
+              # so each retry here doubles how long a dead source holds the
+              # node - measured with --retries 2: 94 s before the read failed.
+              # The chain's content is the pod's own state file. The engine's pin
+              # does NOT restore a deployment made after it: a re-fork at the pin
+              # deletes every block above it and re-mines the same heights with
+              # different hashes (measured here 2026-11-23 17:36Z: a restart
+              # without a state file put chain 1 back on its pin, every receipt
+              # and log above it was gone, and the engine could never catch up
+              # again). A torn or absent file is therefore a **hard failure**,
+              # not a quiet rewind — the same guard as anvil-v, for the reasons
+              # measured there: refuse to serve a new history unless the
+              # operator says so with ALLOW_PIN_FALLBACK=1.
+              #
+              # **First boot is not the dangerous case.** A volume that has
+              # never booted has no history to replace, so it forks from the
+              # pin. The marker is written once the node has booted on this
+              # volume: absent marker + absent state = first boot; present
+              # marker + absent state = the state vanished after a boot, and
+              # that is the case that refuses. `make epoch` starts its one
+              # deliberate new history by clearing the marker together with
+              # the state file and the pin.
+              #
+              # `--state-interval 300` re-dumps while running (T mines one
+              # block per 12 s, so a kill loses at most 25 blocks); anvil also
+              # dumps on a clean SIGTERM, and the pod has 600 s for it.
+              if [ ! -f /state/anvil-state.json ]; then
+                if [ -f /state/.anvil-booted ] && [ "${ALLOW_PIN_FALLBACK:-0}" != "1" ]; then
+                  echo "anvil-t: no state file at /state/anvil-state.json, but this volume has booted before. Refusing to boot from the pin ($PIN): that would replace every block above it. Restore a dump from /state, start a new epoch (make epoch), or set ALLOW_PIN_FALLBACK=1 for a deliberate new history." >&2
+                  exit 1
+                fi
+                echo "anvil-t: no prior boot on this volume (or ALLOW_PIN_FALLBACK=1) — starting a new history from the pin ($PIN)" >&2
+              fi
+              if [ -f /state/anvil-state.json ] && [ "$(tail -c 64 /state/anvil-state.json | tr -d '[:space:]' | tail -c 1)" != "}" ]; then
+                CORRUPT="/state/anvil-state.json.corrupt-$(date -u +%Y%m%dT%H%M%SZ)"
+                mv /state/anvil-state.json "$CORRUPT"
+                if [ "${ALLOW_PIN_FALLBACK:-0}" != "1" ]; then
+                  echo "anvil-t: the state file was torn (parked at $CORRUPT). Refusing to boot from the pin: that would replace every block above $PIN. Inspect, restore a dump, start a new epoch (make epoch), or set ALLOW_PIN_FALLBACK=1 for a deliberate new history." >&2
+                  exit 1
+                fi
+                echo "anvil-t: ALLOW_PIN_FALLBACK=1 — starting a new history from the pin (parked $CORRUPT)" >&2
+              fi
+              # The boot marker: this volume now has a history to protect.
+              date -u +%Y-%m-%dT%H:%M:%SZ > /state/.anvil-booted 2>/dev/null || true
               exec anvil \
                 --host 0.0.0.0 --port 8545 \
-                --fork-url "$RETH_URL" \
+                --fork-url "$EVM_URL" \
                 --fork-block-number "$PIN" \
-                --chain-id 1 \
+                --chain-id "$EVM_CHAIN_ID" \
                 --hardfork bpo2 \
-                --gas-limit 60000000 \
+                --gas-limit 300000000 \
                 --enable-tx-gas-limit \
                 --code-size-limit 99999 \
                 --disable-pool-balance-checks \
@@ -159,18 +266,27 @@ spec:
                 --no-mining \
                 --auto-impersonate \
                 --prune-history 32 \
-                --transaction-block-keeper 1000000 \
+                --transaction-block-keeper 100000 \
+                --state /state/anvil-state.json \
+                --state-interval 300 \
+                --timeout 20000 \
+                --retries 1 \
+                --fork-retry-backoff 1000 \
                 --no-rate-limit \
                 --no-request-size-limit \
-                --no-fork-node-info \
+                --no-fork-node-info
+          # No config env: the fork source comes from the mounted
+          # specialization file, read above. Only container plumbing remains.
           env:
-            - name: RETH_URL
-              valueFrom: { configMapKeyRef: { name: diorama-config, key: RETH_URL } }
-            # Optional explicit epoch pin (see the init container's comment).
-            - { name: ANVIL_FORK_PIN, value: "" }
             # Fork RPC cache (~/.foundry/cache/rpc/...) lands on the PVC and is
             # flushed on SIGTERM, so restarts keep the read-through warm.
             - { name: HOME, value: /state }
+            # Two malloc arenas: each periodic state dump clones and serializes
+            # the whole chain on a worker thread, glibc allows 512 arenas on
+            # this 64-core host, and a dump that lands in a new arena is never
+            # handed back (measured on V 2026-11-24: +455 MB per dump, an OOM
+            # kill every ~2.5 h until this was set). T dumps every 300 s.
+            - { name: MALLOC_ARENA_MAX, value: "2" }
           ports:
             - { name: http, containerPort: 8545 }
           volumeMounts:
@@ -183,27 +299,70 @@ spec:
           startupProbe:
             tcpSocket: { port: 8545 }
             periodSeconds: 5
-            failureThreshold: 60 # up to 5 min to fork + catch up
+            # 240 x 5 s = 20 min, V's figure: the boot loads the state file
+            # before it listens, and a container killed mid-load restarts into
+            # the same load forever (measured on V 2026-11-14 at 60 x 5 s).
+            failureThreshold: 240
           readinessProbe:
-            tcpSocket: { port: 8545 }
-            periodSeconds: 5
+            # **Ready means the chain is live: a state read answers and the head
+            # is recent.** The TCP probe answered mid-fork (measured 2026-11-18:
+            # after an OOM kill the indexer's chain-1 scans failed for two
+            # hours against a Ready pod), and `eth_blockNumber` answers while
+            # state reads hang and no block comes (measured on V 2026-11-25:
+            # 3 ms answers through a 198 s stall). The probe reads the head's
+            # timestamp and one account's balance (the zero address: in every
+            # fork's cache after the first probe), each bounded at 4 s so a hung
+            # node fails the probe before the 10 s timeout kills it, and fails a
+            # head older than 90 s. T has no miner of its own: the engine stamps
+            # each block with its source block's time and follows two blocks
+            # behind, so the head trails the wall by 31-36 s (measured
+            # 2026-11-25), plus the source's slot gap, 12 s and 24 s on a missed
+            # slot; 90 s holds three missed slots in a row and fails when the
+            # source or the engine has stopped.
+            #
+            # The engine is what makes T's head recent, so it must reach a T that
+            # is not Ready: it talks to the `anvil-t-engine` Service below, which
+            # publishes not-ready addresses. Through this Service it would be
+            # cut off by the very check it is needed to pass (every epoch starts
+            # T at the pin's time, and every restart at its last block's).
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  now=$(date +%s)
+                  ts=$(cast block latest -f timestamp --rpc-url http://127.0.0.1:8545 --rpc-timeout 4) || exit 1
+                  cast balance 0x0000000000000000000000000000000000000000 --rpc-url http://127.0.0.1:8545 --rpc-timeout 4 >/dev/null || exit 1
+                  age=$((now - ts)); [ "$age" -le 90 ] || { echo "head is ${age} s old (bound 90 s)"; exit 1; }
+            # A state dump stops the RPC server while it serializes the chain
+            # (measured on V: 7.5 s for a 2 GB chain). A 5 s timeout counts a
+            # dump as a failure and every killed probe leaks a zombie `cast`
+            # (anvil is PID 1 and reaps nothing); 10 s clears the stall, so
+            # three failures mean 30 s of real unavailability.
+            periodSeconds: 10
+            timeoutSeconds: 10
+            failureThreshold: 3
           livenessProbe:
+            # TCP on purpose: an exec liveness would restart anvil mid-fork,
+            # which is the one state it cannot survive usefully.
             tcpSocket: { port: 8545 }
             periodSeconds: 30
           resources:
             # T never executes mainnet txs (BAL diffs only), so its state stays
             # small (measured ~2.5 GB on disk with --prune-history 32; the
-            # snapshots are the dominant term). Measured 2026-10-31 (60 s
-            # sample): ~14-15m CPU, 1.64 GiB RSS. The request covers the
-            # measured steady state; the limit stays the OOM ceiling for fork
-            # materialization spikes.
-            requests: { cpu: "25m", memory: 2Gi }
+            # snapshots are the dominant term). Measured 2026-11-18: 4.0 GiB
+            # RSS, 24 m CPU, and **two OOM kills at 21:14Z** — the node's
+            # memory-pressure sweep ranked T near-BestEffort because the request
+            # (2 Gi, the 2026-10-31 steady state) sat 2× under the working set.
+            # The request now covers the measured steady state with headroom;
+            # the limit stays the OOM ceiling for fork materialization spikes.
+            requests: { cpu: "100m", memory: 8Gi }
             limits: { memory: 16Gi }
       volumes:
         - name: state
           persistentVolumeClaim: { claimName: anvil-t-state }
         - name: instance
-          configMap: { name: mainnet-instance }
+          secret: { secretName: mainnet-instance, defaultMode: 288 }
 ---
 apiVersion: v1
 kind: Service
@@ -215,4 +374,20 @@ spec:
   ports:
     # anvil serves WebSocket upgrades on the same port as HTTP (the plan's A18:
     # "delivery is event-driven" - eth_subscribe over ws://...:8545).
+    - { name: http, port: 8545, targetPort: 8545 }
+---
+# The engine's door to T. T's readiness fails while its head is old, and the
+# engine is what makes the head recent (T mines only when the engine applies a
+# source block), so the engine reaches T through this Service, which lists the
+# pod whether or not it is Ready. Every other client keeps `anvil-t`, which
+# drops a stalled or frozen T.
+apiVersion: v1
+kind: Service
+metadata:
+  name: anvil-t-engine
+  labels: { app.kubernetes.io/name: anvil-t, app.kubernetes.io/part-of: diorama-mainnet }
+spec:
+  selector: { app.kubernetes.io/name: anvil-t }
+  publishNotReadyAddresses: true
+  ports:
     - { name: http, port: 8545, targetPort: 8545 }
