@@ -61,11 +61,16 @@ spec:
           # a coordinated rollout never kills a booting container (measured:
           # exit 137 at ~2 minutes when anvil-t restarted under a rolling
           # engine). The 30 x 10 s window (5 min) was shorter than a reth
-          # restart; 90 x 10 s (15 min) covers the measured ~10 min outage.
+          # restart; 90 x 10 s (15 min) covered the measured ~10 min outage —
+          # but the 2026-12-05 host crash froze the chain-1 mirror for ~6.5 h,
+          # and the boot wait (now 8 h) must outlast any outage the probe
+          # allows, or the probe kills a waiting boot and the pod crash-loops
+          # exactly as the 300 s wait did (15 restarts). 2880 x 10 s = 8 h,
+          # matched to `boot_timeout_secs`.
           startupProbe:
             httpGet: { path: /healthz, port: 8095 }
             periodSeconds: 10
-            failureThreshold: 90
+            failureThreshold: 2880
           readinessProbe:
             # Readiness asks "does it answer promptly now". `/healthz` returns a
             # constant and waits on nothing. Measured 2026-11-26 under build

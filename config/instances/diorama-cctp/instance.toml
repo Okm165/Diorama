@@ -20,6 +20,14 @@ profile = "cctp"
 project = "specialization"
 
 [services.cctp_bridge]
+# The boot wait for each chain. The default 300 s made a multi-hour dependency
+# outage a restart loop: after the 2026-12-05 host crash the chain-1 mirror was
+# frozen for ~6.5 h and this bridge exited every 5 minutes (15 restarts on the
+# pod, the stack's only high restart count). The bridge holds an in-flight
+# transfer across a restart-poor path, so waiting (warn every 30 s) is strictly
+# better than being restarted with backoff; 8 h outlives the measured outage,
+# and a longer one is still a deliberate exit, not a loop.
+boot_timeout_secs = 28800
 # The state root and the relay wallet's hex key are deployment facts; they
 # live in the specialization's [services.cctp_bridge] (the relay key is
 # secret material: the specialization is gitignored, a Secret would be a
